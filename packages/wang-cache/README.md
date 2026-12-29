@@ -8,8 +8,8 @@ This is not Redis. It has no cross-process locking or persistence. `NewBounded(n
 
 ## Status
 
-`implemented`: `set`, `set_forever`, `get`, `has`, `delete`,
-`purge_expired`, `size`, `hits`, `misses`, `clear`.
+`implemented`: `Set`, `SetForever`, `Get`, `Has`, `Delete`,
+`PurgeExpired`, `Size`, `Hits`, `Misses`, `Clear`.
 
 ## Use
 
@@ -22,10 +22,10 @@ cache = { git = "https://github.com/neko233-com/wang-cache", tag = "v0.1.0" }
 import cache;
 
 fn main() {
-    const c = cache.new_cache();
-    c.set("player:1", "Neko", 60000);
-    io.println(c.get("player:1"));
-    io.println(c.size());
+    const c = cache.NewCache();
+    c.Set("player:1", "Neko", 60000);
+    Io.Println(c.Get("player:1"));
+    Io.Println(c.Size());
 }
 ```
 

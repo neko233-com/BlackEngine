@@ -4,17 +4,17 @@
 
 ## 工作区接入
 
-在面板初始化时创建一次 `const t=tabs.strip();`，每个独立工具组持有自己的对象。布局前先扣除右侧菜单等固定区域。已经扣除的宽度可直接传入 `layout`。
+在面板初始化时创建一次 `const t=tabs.Strip();`，每个独立工具组持有自己的对象。布局前先扣除右侧菜单等固定区域。已经扣除的宽度可直接传入 `Layout`。
 
 ```wang
 import "TabStrip.wang" as tabs;
 @Version("1")
 
 fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
-    if(!tabs.layout(t,ids,active,available)){return false;}
+    if(!tabs.Layout(t,ids,active,available)){return false;}
     var i=t.first;
     while(i<t.last){
-        const r=tabs.at(t,i);
+        const r=tabs.At(t,i);
         // Draw at originX + r.x with width r.w. Use r.id for the label.
         i+=1;
     }
@@ -24,11 +24,11 @@ fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
 
 标签索引从 0 开始，可见区间为 `[t.first,t.last)`。非空 ID 必须唯一，长度上限为 128。每条最多 64 项。`active` 使用列表中的 ID，无选中时传空字符串。`t.selected` 是全列表索引，无选中时为 −1。布局失败返回 `false`，原因保存在 `t.error`，上次成功的坐标仍可读取。
 
-每个对象预分配 64 个标签槽和 64 个宽度配置槽。每次布局把 ID 复制到对应槽，调用者可以复用输入列表。`at(t,i)` 返回借用的槽位，重排后按新索引重新取值。隐藏项的宽度为 0，越界索引返回空标签。
+每个对象预分配 64 个标签槽和 64 个宽度配置槽。每次布局把 ID 复制到对应槽，调用者可以复用输入列表。`At(t,i)` 返回借用的槽位，重排后按新索引重新取值。隐藏项的宽度为 0，越界索引返回空标签。
 
 ## 宽度与溢出
 
-默认期望宽度依据 ID 长度估算，限制在 88 到 116 像素，标签间隔 1 像素。需要按实际显示文本排版时，在布局前调用 `prefer(t,id,width)` 提供测量值。宽度支持 66 到 65535，传 0 移除对应配置。配置随 ID 保留，适合切换语言后重新测量。
+默认期望宽度依据 ID 长度估算，限制在 88 到 116 像素，标签间隔 1 像素。需要按实际显示文本排版时，在布局前调用 `Prefer(t,id,width)` 提供测量值。宽度支持 66 到 65535，传 0 移除对应配置。配置随 ID 保留，适合切换语言后重新测量。
 
 空间不足时按各项超过 66 像素的部分等比例收缩。累计舍入使整行像素对齐。若仍放不下，`t.overflow` 为真，两侧保留导航按钮，居中区域只显示完整标签。极窄情况下至少保留一个标签，允许该项小于 66 像素。空列表可用宽度最低为 0，单项最低为 1，多项最低为 3，最大宽度均为 65535。
 
@@ -39,17 +39,17 @@ fn arrange(t:tabs.Strip,ids:List<string>,active:string,available:int64)->bool{
 | 236 | 5 | 显示两项，选中末项时可见索引为 3、4 |
 | 334 | 5 | 五项各 66 像素，无按钮 |
 
-左按钮区间是 `[0,t.button)`，右按钮区间是 `[t.width-t.button,t.width)`。依据 `t.canPrev` 和 `t.canNext` 显示启用状态。`previous(t)` 和 `next(t)` 返回对应方向最近的隐藏项 ID，到边界时返回空字符串。宿主可以直接激活该 ID 再布局。
+左按钮区间是 `[0,t.button)`，右按钮区间是 `[t.width-t.button,t.width)`。依据 `t.canPrev` 和 `t.canNext` 显示启用状态。`Previous(t)` 和 `Next(t)` 返回对应方向最近的隐藏项 ID，到边界时返回空字符串。宿主可以直接激活该 ID 再布局。
 
-想只浏览标签而保持当前面板时，调用 `scroll(t,dir)`，正数向后，负数向前，步长按标签计。移动成功返回 `true`。手动位置在同一宽度、ID 顺序和选中项下保留。上述条件改变会恢复自动显示选中项，也可调用 `reveal(t)` 主动恢复。
+想只浏览标签而保持当前面板时，调用 `Scroll(t,dir)`，正数向后，负数向前，步长按标签计。移动成功返回 `true`。手动位置在同一宽度、ID 顺序和选中项下保留。上述条件改变会恢复自动显示选中项，也可调用 `Reveal(t)` 主动恢复。
 
 ## 点击与插入
 
 先由宿主判断指针是否在标签行高度范围内，再用 `x=mouseX-originX` 换算水平坐标。
 
-- `hit(t,x)` 只命中标签本身。导航按钮、间隙和空白处均返回空字符串。
-- `insertion(t,x)` 返回移动前列表中的插槽索引。标签左半指向前方插槽，右半指向后方插槽。尾部空白指向最后一个可见标签之后。按钮和越界位置返回 −1。空条有可用宽度时可接收插槽 0。
-- `marker(t,slot)` 返回插入线的局部横坐标，位于可用区内。隐藏或无效插槽返回 −1。显示时加回面板原点。
+- `Hit(t,x)` 只命中标签本身。导航按钮、间隙和空白处均返回空字符串。
+- `Insertion(t,x)` 返回移动前列表中的插槽索引。标签左半指向前方插槽，右半指向后方插槽。尾部空白指向最后一个可见标签之后。按钮和越界位置返回 −1。空条有可用宽度时可接收插槽 0。
+- `Marker(t,slot)` 返回插入线的局部横坐标，位于可用区内。隐藏或无效插槽返回 −1。显示时加回面板原点。
 - 在同一列表内移动，若原索引小于插槽索引，删除原项后将目标索引减 1。跨组移动则直接使用目标组的插槽索引。
 
 回归用例见 [TabStrip.test.wang](../tests/TabStrip.test.wang)，包含紧凑布局、溢出导航、拖动目标、手动滚动、选中项恢复和错误回滚。

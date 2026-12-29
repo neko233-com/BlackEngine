@@ -16,7 +16,7 @@ $demo="$root/tests/FontUiDemo.wang"
 $source=[IO.File]::ReadAllText($demo)
 $metadata=[Collections.Generic.List[object]]::new()
 function Cook([string]$Name,[string]$Prefix,[string]$Family,[int]$Size) {
-    $pattern='(?m)^let '+$Prefix+'_[a-z]+: string = "([^"\\]+)";\r?$'
+    $pattern='(?m)^const '+$Prefix+'_[a-z]+: string = "([^"\\]+)";\r?$'
     $texts=[regex]::Matches($source,$pattern) | ForEach-Object { $_.Groups[1].Value }
     if (!$texts) {throw "No literal corpus for $Prefix"}
     $corpus="$out/$Name.txt"

@@ -40,18 +40,42 @@ fn Pool(size:int32)->List<Body>{
     }
     return out;
 }
-// Segment against disk, including shots that cross a target between ticks.
-pub fn Swept(x:int64,y:int64,vx:int64,vy:int64,cx:int64,cy:int64,r:int64)->bool{
+fn IntegerRoot(n:int64)->int64{
+    if(n<=0){return 0;}
+    var x=n;var y=x/2+x%2;
+    while(y<x){x=y;y=(x+n/x)/2;}
+    return x;
+}
+// First intersection with a disk, in units of 1/(vx²+vy²) ticks.
+// Compare the entry points, not the centers. Each shot has one denominator.
+// The cross-product bound keeps squares within int64 at arena speeds/radii.
+fn Entry(x:int64,y:int64,vx:int64,vy:int64,cx:int64,cy:int64,r:int64)->int64{
+    if(r<0){return -1;}
+    const dx=cx-x;const dy=cy-y;
+    if(dx*dx+dy*dy<=r*r){return 0;}
+    const dot=dx*vx+dy*vy;
+    if(dot<=0){return -1;}
     const den=vx*vx+vy*vy;
-    var t:int64=0;
-    if(den>0){t=((cx-x)*vx+(cy-y)*vy)*100000/den;}
-    if(t<0){t=0;}if(t>100000){t=100000;}
-    const dx=x+vx*t/100000-cx;const dy=y+vy*t/100000-cy;
-    return dx*dx+dy*dy<=r*r;
+    const cross=dx*vy-dy*vx;
+    const limit=r*(Math.Iabs(vx)+Math.Iabs(vy));
+    if(cross>limit || cross< -limit){return -1;}
+    const disc=r*r*den-cross*cross;
+    if(disc<0){return -1;}
+    const t=dot-IntegerRoot(disc);
+    if(t>den){return -1;}
+    return t;
+}
+pub fn Swept(x:int64,y:int64,vx:int64,vy:int64,cx:int64,cy:int64,r:int64)->bool{
+    return Entry(x,y,vx,vy,cx,cy,r)>=0;
 }
 fn Limit(x:int64,lo:int64,hi:int64)->int64{if(x<lo){return lo;}if(x>hi){return hi;}return x;}
 pub class Arena {
     host:Presenter;foes:List<Body>;shots:List<Body>;fx:List<Body>;
+    // One row per shot. Remember every enemy generation hit by a piercing
+    // shot, even if the shot remains inside several overlapping enemies.
+    pierced:List<int64>;
+    // Shared scratch for ordering pierce events by contact time, then ID.
+    contacts:List<int32>;times:List<int64>;
     px:int64;py:int64;clock:int64;score:int64;health:int64;shield:int64;
     weapon:int64;palette:int64;fired:int64;hits:int64;kills:int64;bounces:int64;emitted:int64;
     fxCursor:int32;nextId:int64;maxFx:int32;maxShots:int32;
@@ -67,6 +91,9 @@ pub class Arena {
         for i in 0..self.shots.Len(){
             const b=self.shots.Get(i);
             if(!b.active){
+                if(kind==1){
+                    for j in 0..self.foes.Len(){self.pierced.Set(i*self.foes.Len()+j,0);}
+                }
                 b.x=x;b.y=y;b.vx=dx;b.vy=dy;b.active=true;b.kind=kind;b.life=86;
                 b.id=self.nextId;self.nextId+=1;b.last=0;self.fired+=1;return true;
             }
@@ -112,35 +139,84 @@ pub class Arena {
         }
         self.Scatter(self.px,self.py,8,1);
     }
+    fn Impact(shot:int32,target:int32){
+        const b=self.shots.Get(shot);const e=self.foes.Get(target);
+        b.last=e.id;self.hits+=1;e.life-=1;e.last=6;
+        self.Scatter(e.x,e.y,13,0);
+        if(e.life<=0){
+            e.active=false;self.score+=10+e.kind*5;self.kills+=1;
+            self.Scatter(e.x,e.y,22,2);
+        }
+    }
+    // Contacts outside this segment must not win against the next wall.
+    // Preserve impact order even when enemy pool slots are recycled.
+    fn Segment(shot:int32,dx:int64,dy:int64)->bool{
+        const b=self.shots.Get(shot);
+        var count:int32=0;
+        for j in 0..self.foes.Len(){
+            const e=self.foes.Get(j);
+            const slot=shot*self.foes.Len()+j;
+            if(!e.active || (b.kind==1 && self.pierced.Get(slot)==e.id)){continue;}
+            const t=Entry(b.x,b.y,dx,dy,e.x,e.y,3400);
+            if(t<0){continue;}
+            var at=count;
+            while(at>0){
+                const prior=self.contacts.Get(at-1);
+                if(self.times.Get(prior)<t ||
+                    (self.times.Get(prior)==t && self.foes.Get(prior).id<e.id)){break;}
+                if(b.kind==1){self.contacts.Set(at,prior);}
+                at-=1;
+            }
+            if(b.kind!=1 && at!=0){continue;}
+            self.times.Set(j,t);
+            self.contacts.Set(at,j);
+            if(b.kind==1){self.pierced.Set(slot,e.id);count+=1;}else{count=1;}
+        }
+        for i in 0..count{self.Impact(shot,self.contacts.Get(i));}
+        return count>0 && b.kind!=1;
+    }
+    fn Advance(shot:int32){
+        const b=self.shots.Get(shot);
+        // An authored muzzle can sit outside the inset collision rectangle.
+        b.x=Limit(b.x,3700,156300);b.y=Limit(b.y,4400,85600);
+        var vx=b.vx;var vy=b.vy;
+        // A valid shot moves at most 32000 units per axis, shorter than
+        // either wall span. Thus it can cross at most two walls in a tick.
+        for leg in 0..3{
+            var dx=vx;var dy=vy;
+            var wallX=false;var wallY=false;
+            if(vx<0 && b.x+vx<=3700){dx=3700-b.x;wallX=true;}
+            if(vx>0 && b.x+vx>=156300){dx=156300-b.x;wallX=true;}
+            if(vy<0 && b.y+vy<=4400){dy=4400-b.y;wallY=true;}
+            if(vy>0 && b.y+vy>=85600){dy=85600-b.y;wallY=true;}
+            if(wallX && wallY){
+                const tx=Math.Iabs(dx*vy);const ty=Math.Iabs(dy*vx);
+                wallX=tx<=ty;wallY=ty<=tx;
+            }
+            if(wallX && !wallY){dy=vy*dx/vx;}
+            if(wallY && !wallX){dx=vx*dy/vy;}
+            if(self.Segment(shot,dx,dy)){b.active=false;return;}
+            b.x+=dx;b.y+=dy;
+            if(!wallX && !wallY){break;}
+            if(b.kind!=2){b.active=false;return;}
+            // Carry the integer remainder into the next sweep, including
+            // when one component rounds to zero at a nearly tangent wall.
+            vx-=dx;vy-=dy;
+            if(wallX){vx= -vx;b.vx= -b.vx;}
+            if(wallY){vy= -vy;b.vy= -b.vy;}
+            self.bounces+=1;self.Scatter(b.x,b.y,10,0);
+            if(vx==0 && vy==0){break;}
+        }
+        b.life-=1;
+        if(b.life<=0){b.active=false;return;}
+        if(self.clock%2==0){self.Scatter(b.x,b.y,1,1);}
+    }
     pub fn Projectiles(){
         var active:int32=0;
         for i in 0..self.shots.Len(){
-            const b=self.shots.Get(i);if(!b.active){continue;}
+            if(!self.shots.Get(i).active){continue;}
             active+=1;
-            for j in 0..self.foes.Len(){
-                const e=self.foes.Get(j);
-                if(!e.active || b.last==e.id){continue;}
-                if(Swept(b.x,b.y,b.vx,b.vy,e.x,e.y,3400)){
-                    b.last=e.id;self.hits+=1;e.life-=1;e.last=6;
-                    self.Scatter(e.x,e.y,13,0);
-                    if(e.life<=0){
-                        e.active=false;self.score+=10+e.kind*5;self.kills+=1;
-                        self.Scatter(e.x,e.y,22,2);
-                    }
-                    if(b.kind!=1){b.active=false;break;}
-                }
-            }
-            if(!b.active){continue;}
-            b.x+=b.vx;b.y+=b.vy;b.life-=1;
-            if(b.life<=0){b.active=false;continue;}
-            if(b.x<3700 || b.x>156300 || b.y<4400 || b.y>85600){
-                if(b.kind!=2){b.active=false;continue;}
-                if(b.x<3700 || b.x>156300){b.vx= -b.vx;}
-                if(b.y<4400 || b.y>85600){b.vy= -b.vy;}
-                b.x=Limit(b.x,3700,156300);b.y=Limit(b.y,4400,85600);
-                self.bounces+=1;self.Scatter(b.x,b.y,10,0);
-            }
-            if(self.clock%2==0){self.Scatter(b.x,b.y,1,1);}
+            self.Advance(i);
         }
         if(active>self.maxShots){self.maxShots=active;}
     }
@@ -183,9 +259,11 @@ pub class Arena {
     }
 }
 pub fn New()->Arena{
-    const a=new Arena{host:Host(),foes:Pool(18),shots:Pool(160),fx:Pool(512),
+    const a=new Arena{host:Host(),foes:Pool(18),shots:Pool(160),fx:Pool(512),pierced:List.New(),
+        contacts:List.New(),times:List.New(),
         px:80000,py:45000,clock:0,score:0,health:8,shield:0,weapon:0,palette:0,
         fired:0,hits:0,kills:0,bounces:0,emitted:0,fxCursor:0,nextId:1,maxFx:0,maxShots:0};
-    for i in 0..a.foes.Len(){a.Spawn(i);}
+    for i in 0..(a.foes.Len()*a.shots.Len()){a.pierced.Push(0);}
+    for i in 0..a.foes.Len(){a.contacts.Push(0);a.times.Push(0);a.Spawn(i);}
     return a;
 }

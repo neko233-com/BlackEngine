@@ -12,13 +12,13 @@ Guava 风格的小型工具集：字符串、前置条件、集合、秒表，�
 
 | 领域 | API |
 |---|---|
-| 字符串 | `is_blank`, `default_if_blank`, `repeat`, `pad_start`, `pad_end`, `truncate`, `capitalize`, `camel_to_snake`, `snake_to_camel`, `join_non_empty` |
-| 集合 | `distinct`, `count_occurrences` |
-| 前置条件 | `check_arg`, `check_state` |
-| 计时 | `Stopwatch`, `start_stopwatch` |
-| 限流 | `RateLimiter`, `new_rate_limiter`, `new_rate_limiter_at` |
+| 字符串 | `IsBlank`, `DefaultIfBlank`, `Repeat`, `PadStart`, `PadEnd`, `Truncate`, `Capitalize`, `CamelToSnake`, `SnakeToCamel`, `JoinNonEmpty` |
+| 集合 | `Distinct`, `CountOccurrences` |
+| 前置条件 | `CheckArg`, `CheckState` |
+| 计时 | `Stopwatch`, `StartStopwatch` |
+| 限流 | `RateLimiter`, `NewRateLimiter`, `NewRateLimiterAt` |
 
-`RateLimiter.try_acquire_at(now_ms, permits)` 接受显式时钟，使游戏循环和测试保持确定性。`try_acquire(permits)` 使用 `time.now_ms()`。
+`RateLimiter.TryAcquireAt(now_ms, permits)` 接受显式时钟，使游戏循环和测试保持确定性。`TryAcquire(permits)` 使用 `Time.NowMs()`。
 
 ## 使用
 
@@ -31,12 +31,12 @@ guava = { git = "https://github.com/neko233-com/wang-guava", tag = "v0.1.0" }
 import guava;
 
 fn main() {
-    io.println(guava.camel_to_snake("playerHp"));   // player_hp
-    io.println(guava.pad_start("7", 3, "0"));       // 007
+    Io.Println(guava.CamelToSnake("playerHp"));   // player_hp
+    Io.Println(guava.PadStart("7", 3, "0"));       // 007
 
-    const limiter = guava.new_rate_limiter(10.0, 5);
-    if limiter.try_acquire(1) {
-        io.println("allowed");
+    const limiter = guava.NewRateLimiter(10.0, 5);
+    if (limiter.TryAcquire(1)) {
+        Io.Println("allowed");
     }
 }
 ```
@@ -44,7 +44,7 @@ fn main() {
 ## 边界
 
 - 不做反射式空值处理；Wang 没有 `null`。
-- `camel_to_snake` 是面向 ASCII 的务实转换器，不是完整的 Unicode 大小写映射库。
+- `CamelToSnake` 是面向 ASCII 的务实转换器，不是完整的 Unicode 大小写映射库。
 - 限流器是进程内的，不是分布式限流器。
 
 ## 测试

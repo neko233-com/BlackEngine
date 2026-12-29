@@ -1,3 +1,5 @@
+import "Mac.wang" as mac;
+import "Gui.wang" as gui_inputs;
 import "Runtimes.wang" as runtimes;
 import "Windows.wang" as win;
 // Host-native Full assembly. Inventory is an explicit allowlist plus the
@@ -44,14 +46,21 @@ pub fn Allowed(name:string)->bool{
     return true;
 }
 pub class Plan{
-    target:string;name:string;bundle:string;ext:string;gui:string;launcher:string;
+    bundled:bool;target:string;name:string;bundle:string;ext:string;gui:string;launcher:string;
     files:List<string>;inputs:List<string>;native:List<string>;seen:Map<string,string>;
     fn Add(path:string,source:bool){
-        h.Need(Allowed(path),"Disallowed distribution member "+path);
+        const compiler=self.bundle+"/toolchain/wang"+self.ext;
+        h.Need(Allowed(path) || (self.bundled && !source && path==compiler),"Disallowed distribution member "+path);
         const key=path.ToLower();
         h.Need(!self.seen.Has(key),"Duplicate distribution member "+path);
         self.seen.Set(key,path);self.files.Push(path);
         if(source){h.Safe(path);h.Need(h.File(path),"Missing reviewed file "+path);self.inputs.Push(path);}
+    }
+    pub fn BundleCompiler(){
+        h.Need(!self.bundled && (self.target=="macos-arm64" || self.target=="windows-x64"),"Expected a native desktop bundle target");
+        self.bundled=true;
+        self.Add(self.bundle+"/toolchain/wang"+self.ext,false);
+        self.Add(self.bundle+"/toolchain/"+HostFile(self.target),false);
     }
     fn Input(path:string){
         if(!self.seen.Has(path.ToLower())){self.Add(path,true);}
@@ -91,7 +100,7 @@ pub fn Make(target:string)->Plan{
     const bundle="bootstrap/"+target;
     const gui="wang-gui-"+h.Str(build.GuiPin("editor"),"tag")+"-"+target+".zip";
     const native=tests.Closure(["tools/native/Desktop.wang","tools/native/SceneView.wang","tools/native/SpriteView.wang","tools/native/Static.wang"]);
-    const p=new Plan{target:target,name:"blackengine-"+h.Version()+"-"+target+"-Full",bundle:bundle,ext:ext,gui:gui,
+    const p=new Plan{bundled:false,target:target,name:"blackengine-"+h.Version()+"-"+target+"-Full",bundle:bundle,ext:ext,gui:gui,
         launcher:bundle+"/bin/Editor"+ext,files:List.New(),inputs:List.New(),native:native,seen:Map.New()};
     for name in h.Read("tools/source/full.txt").Split("\n"){
         const file=name.Trim();if(file==""){continue;}
@@ -154,21 +163,49 @@ pub fn Zip(dir:string,path:string,files:List<string>){
 fn Gui(p:Plan,stage:string,work:string)->json{
     const pin=build.GuiPin("editor");const source=build.GetBeGuiRoot(pin);
     const root=stage+"/"+p.bundle;const input=work+"/gui";
+    gui_inputs.Inputs(source,input);
     const listing=h.Git(["ls-files","--","src","wang.toml"],source);
     var tree="";const names:List<string> = List.New();
     for line in listing.Split("\n"){
         const name=line.Trim();if(!name.EndsWith(".wang") && name!="wang.toml"){continue;}
         h.Need(Allowed(name) && (name=="wang.toml" || name.StartsWith("src/")),"Unexpected GUI input");
-        build.External(source+"/"+name,input+"/"+name);
         tree+=name+" "+Hash(input+"/"+name)+"\n";names.Push(name);
     }
     h.Need(h.File(input+"/src/gui.wang") && h.File(input+"/wang.toml"),"Incomplete GUI package");
     Zip(input,root+"/"+p.gui,names);
     const result=Info(root,p.gui);h.Text(result,"tree",Crypto.Sha256(tree));
-    for key in ["git","tag","commit"]{h.Text(result,key,h.Str(pin,key));}
+    for key in ["git","selector","tag","commit"]{h.Text(result,key,h.Str(pin,key));}
     for font in Fonts(){build.External(source+"/fonts/private/"+font,root+"/bin/fonts/"+font);}
     build.GetBeGuiRoot(pin);
     return result;
+}
+fn HostFile(target:string)->string{
+    if(target=="windows-x64"){return "wang_host.dll";}
+    if(target=="macos-arm64"){return "libwang_host.dylib";}
+    return "libwang_host.so";
+}
+// Delivery describes where the binaries live. Provenance describes which
+// lock authorizes those exact bytes. A version label alone proves neither.
+pub fn WangProvenance(pin:json,target:string,engine:string,sha:string,hostSha:string)->string{
+    if(target!="macos-arm64" && target!="windows-x64"){return "";}
+    const version=h.Str(pin,"version");const asset=Json.Get(pin,"assets."+target);
+    const exe=h.Str(asset,"compilerSha256");const lib=h.Str(asset,"hostSha256");
+    if(h.Str(pin,"schema")!="be.editor-wang-release/1" || !h.SourceVersion("wang "+version) ||
+        h.Str(pin,"tag")!="v"+version || !h.Hex(h.Str(pin,"commit"),40) ||
+        !h.Hex(exe,64) || !h.Hex(lib,64) || !h.Hex(sha,64) || !h.Hex(hostSha,64)){return "";}
+    if(sha==exe && hostSha==lib){return "release";}
+    // Never turn a changed member of an official pair into a snapshot.
+    if(sha==exe || hostSha==lib || !engine.Contains("-preview.") || mac.AppVersion(engine)==""){return "";}
+    return "snapshot";
+}
+pub fn WangReceipt(pin:json,target:string,engine:string,row:json,sha:string,hostSha:string,snapshot:string)->bool{
+    const kind=WangProvenance(pin,target,engine,sha,hostSha);
+    var name="toolchain/wang";if(target=="windows-x64"){name+=".exe";}
+    if(kind=="" || h.Str(row,"delivery")!="bundled" || h.Str(row,"provenance")!=kind ||
+        h.Str(row,"file")!=name || h.Str(row,"sha256")!=sha || h.Str(row,"hostSha256")!=hostSha){return false;}
+    const commit=h.Str(row,"commit");const version=h.Str(row,"version");
+    if(kind=="release"){return commit==h.Str(pin,"commit") && version==h.Str(pin,"version");}
+    return h.Hex(snapshot,40) && snapshot!=h.Str(pin,"commit") && commit==snapshot && h.SourceVersion("wang "+version);
 }
 fn Manifest(p:Plan,stage:string)->json{
     const result=Json.Object();h.Text(result,"schema","be.desktop-distribution/1");h.Text(result,"release",h.Version());
@@ -203,9 +240,23 @@ pub fn Verify(p:Plan,stage:string)->json{
     h.Need(license=="87beca26fe32aab3f58a3bac3aa1c8e44bc2c04d216f7632039297a5a8f6a67c" ||
         license=="ffd3ea941cf05c1fdc562e318f4c72e5e0e297f593c29f93b0b943a24e965221","Changed Wang license");
     const gui=build.GuiPin("editor");
-    h.Need(h.Str(lock,"gui.file")==p.gui && h.Str(lock,"gui.commit")==h.Str(gui,"commit") &&
-        h.Str(lock,"gui.sha256")==Hash(stage+"/"+p.bundle+"/"+p.gui),"GUI archive does not match lock");
-    const hash=h.Str(h.Release(),"assets."+p.target+".compilerSha256");
+    for field in ["git","selector","tag","commit"]{
+        h.Need(h.Str(lock,"gui."+field)==h.Str(gui,field),"GUI dependency differs from the reviewed "+field);
+    }
+    h.Need(h.Str(lock,"gui.file")==p.gui && h.Str(lock,"gui.sha256")==Hash(stage+"/"+p.bundle+"/"+p.gui),"GUI archive does not match lock");
+    const pin=h.Release();var hash=h.Str(pin,"assets."+p.target+".compilerSha256");
+    if(p.bundled){
+        const file="toolchain/wang"+p.ext;const dir=stage+"/"+p.bundle+"/";
+        hash=Hash(dir+file);const hostSha=Hash(dir+"toolchain/"+HostFile(p.target));
+        var snapshot="";
+        if(h.Str(lock,"wang.provenance")=="snapshot"){snapshot=h.Read("tools/source/wang-main.lock").Trim();}
+        h.Need(WangReceipt(pin,p.target,h.Version(),Json.Get(lock,"wang"),hash,hostSha,snapshot) &&
+            Json.Type(Json.Get(lock,"wang.bytes"))=="int" && Json.AsI64(Json.Get(lock,"wang.bytes"))==h.Bytes(dir+file),
+            "Bundled Wang differs from its compiler or host lock");
+    }else{
+        h.Need(h.Str(lock,"wang.delivery")=="release" && h.Str(lock,"wang.version")==h.Str(pin,"version") &&
+            h.Str(lock,"wang.file")=="blackengine-wang-"+p.target+p.ext,"Unexpected compiler delivery");
+    }
     h.Need(h.Str(lock,"wang.sha256")==hash && h.Str(lock,"target")==p.target && h.Str(lock,"release")==h.Version(),"Unexpected runtime lock");
     for desc in Applications(p.target){
         const fields=desc.Split("|");const leaf=fields.Get(1)+p.ext;
@@ -214,69 +265,195 @@ pub fn Verify(p:Plan,stage:string)->json{
     const result=h.Report();h.Text(result,"target",p.target);h.Text(result,"version",h.Version());h.Text(result,"profile","Full");
     h.Text(result,"sha256",Hash(stage+"/distribution.json"));Json.Put(result,"files",Json.FromI64(count));return result;
 }
-pub fn Stage(p:Plan,stage:string,work:string){
-    h.Need(p.target==h.Target() && (p.target=="macos-arm64" || p.target=="windows-x64"),"Use the matching native desktop build host");
-    const compiler=h.GetWang(true);
-    const pin=h.Release();const platform=Json.Parse(h.Read("platforms/runtime.lock.json"));
-    h.Need(h.Str(pin,"version")==h.Str(platform,"version") && h.Str(pin,"commit")==h.Str(platform,"commit") &&
-        h.Str(pin,"headerSha256")==h.Str(platform,"headerSha256"),"Stale platform runtime lock");
+
+// Compiler and host always travel as one pair. Development receipts record
+// the selector and its physical target. Portable packages only record relative
+// filenames and the approved upstream revision, never a workstation path.
+fn DevelopmentWang(p:Plan,compiler:string)->json{
+    const leaf=HostFile(p.target);const lib=h.Parent(compiler)+"/"+leaf;
+    const result=Json.Object();
+    const version=h.Run(compiler,["--version"],h.Root());
+    h.Need(h.SourceVersion(version),"Not a current Wang compiler");
+    h.Text(result,"version",version.Substr(5,version.Len()-5));
+    h.Text(result,"sha256",h.Digest(compiler));h.Text(result,"file",compiler);
+    h.Text(result,"selectorPath",h.CompilerPath(os.env("WANG_EXE")));
+    h.Text(result,"delivery","source");
+    if(!p.target.StartsWith("linux-") || h.Success(Sys.Exec("/bin/test",["-f",lib],h.Root()))){
+        h.Text(result,"hostSha256",h.Digest(lib));
+    }
+    return result;
+}
+fn Snapshot(p:Plan,work:string,compiler:string,sha:string,hostSha:string)->string{
+    const commit=h.Read("tools/source/wang-main.lock").Trim();
+    h.Need(h.Hex(commit,40) && commit!=h.Str(h.Release(),"commit"),"Expected a distinct pinned Wang preview revision");
+    if(p.target=="macos-arm64"){
+        const revision=work+"/wang-revision.txt";
+        h.External(h.Parent(compiler)+"/revision.txt",revision);
+        h.Need(h.Read(revision).Trim()==commit,"Global Wang differs from the preview compiler lock");
+    }else{
+        h.Need(os.env("BE_WANG_COMMIT")==commit && os.env("BE_WANG_SHA256")==sha &&
+            os.env("BE_WANG_HOST_SHA256")==hostSha,"Use the native CI compiler and host built from the pinned Wang revision");
+    }
+    return commit;
+}
+pub fn BundleWang(p:Plan,stage:string,work:string,compiler:string)->json{
+    h.Need(p.bundled && p.target==h.Target(),"Expected a native bundled Wang target");
+    const pin=h.Release();const leaf=HostFile(p.target);const lib=h.Parent(compiler)+"/"+leaf;
+    const sha=h.Digest(compiler);const hostSha=h.Digest(lib);
+    const kind=WangProvenance(pin,p.target,h.Version(),sha,hostSha);
+    h.Need(kind!="","Wang compiler or host differs from the official release lock");
+    var commit=h.Str(pin,"commit");
+    if(kind=="snapshot"){commit=Snapshot(p,work,compiler,sha,hostSha);}
+    // Only a preview with independent source evidence may use a compiler
+    // outside the published pair. Validate the selected paths before use.
+    h.Need(h.GetWang(kind=="release")==compiler,"Wang selection changed before staging");
+    const result=Json.Object();const version=h.Run(compiler,["--version"],h.Root());
+    h.Need(h.SourceVersion(version),"Not a current Wang compiler");
+    h.Text(result,"version",version.Substr(5,version.Len()-5));
+    h.Text(result,"sha256",sha);h.Text(result,"provenance",kind);
+    const file="toolchain/wang"+p.ext;
+    const dest=stage+"/"+p.bundle+"/";
+    h.Text(result,"file",file);h.Text(result,"commit",commit);h.Text(result,"delivery","bundled");
+    h.Text(result,"hostSha256",hostSha);
+    h.External(compiler,dest+file);build.Executable(dest+file);
+    h.External(lib,dest+"toolchain/"+leaf);
+    h.Need(WangReceipt(pin,p.target,h.Version(),result,Hash(dest+file),Hash(dest+"toolchain/"+leaf),commit),
+        "Compiler or host changed during staging");
+    Json.Put(result,"bytes",Json.FromI64(h.Bytes(dest+file)));
+    return result;
+}
+fn StageInputs(p:Plan,stage:string,compiler:string){
     const sdk=build.SpineRoot(compiler,false);
-    h.Fresh(stage);h.Fresh(work);
     for line in SpineFiles(){
         const parts=line.Split("  ");const file=stage+"/packages/BlackEngine-Spine2D/"+parts.Get(1);
         build.External(sdk+"/"+parts.Get(1),file);
         h.Need(Hash(file)==parts.Get(0),"Modified Spine2D input "+file);
     }
+    var list="";for i in 0..p.native.Len(){list+=p.native.Get(i as int32)+"\n";}
+    h.Write(stage+"/tools/native/inputs.txt",list);
+}
+fn StagePrograms(p:Plan,stage:string,work:string,compiler:string,dev:bool,runtime:json){
+    const bin=stage+"/"+p.bundle+"/bin";const apps=Json.Object();
+    var patch="";
+    if(h.Win()){patch=build.Bin(compiler,"","tools/windows/LongPath.wang",work+"/long-path","blackengine");}
+    for desc in Applications(p.target){
+        const fields=desc.Split("|");const name=fields.Get(0);
+        var leaf=fields.Get(1)+p.ext;var dir=bin;
+        if(dev && name=="editor"){leaf="BlackEngine-Editor"+p.ext;dir=stage;}
+        const app=build.Bin(compiler,fields.Get(2),fields.Get(3),work+"/"+name,fields.Get(4));
+        h.Copy(app,dir+"/"+leaf);build.Executable(dir+"/"+leaf);build.LongPath(patch,dir+"/"+leaf);
+        Json.Put(apps,name,Info(dir,leaf));
+    }
+    const be=build.Bin(compiler,"editor","src/BeCli.wang",work+"/cli","BlackEngine-Editor");
+    h.Copy(be,stage+"/be"+p.ext);build.Executable(stage+"/be"+p.ext);build.LongPath(patch,stage+"/be"+p.ext);
+    Json.Put(runtime,"apps",apps);
+    h.Text(runtime,"cliSha256",Hash(stage+"/be"+p.ext));
+    h.Text(runtime,"inputsSha256",Hash(stage+"/tools/native/inputs.txt"));
+    h.Write(stage+"/"+p.bundle+"/runtime.json",Json.Stringify(runtime));
+    if(h.Win() && !dev){win.Stage(stage,work,compiler,patch,p.launcher);}
+}
+// A development editor and CLI share the same compiler and audited export
+// inputs. Keep user projects, local configuration and the installation intact.
+pub fn Develop()->json{
+    const compiler=h.GetWang(false);const p=Make(h.Target());
+    const work="build/source-work/editor-"+ToString(Time.NowMs());h.Fresh(work);
+    const stage=work+"/stage";h.Fresh(stage);
+    const root="build/source-editor";h.Safe(root);
+    const lock=Sys.FsLockExclusive("build/wang-editor.lock");h.Need(h.Ok(lock),"Source editor build in progress");
+    const runtime=Json.Object();h.Text(runtime,"schema","be.source-tools/1");h.Text(runtime,"target",p.target);h.Text(runtime,"release",h.Version());
+    Json.Put(runtime,"wang",DevelopmentWang(p,compiler));
+    StageInputs(p,stage,compiler);
+    Json.Put(runtime,"gui",Gui(p,stage,work));
+    for name in Fonts(){h.Copy(stage+"/"+p.bundle+"/bin/fonts/"+name,stage+"/fonts/"+name);}
+    StagePrograms(p,stage,work,compiler,true,runtime);
+    h.Need(h.GetWang(false)==compiler && h.Digest(compiler)==h.Str(runtime,"wang.sha256"),"Compiler changed during editor build");
+    // Publish generated files only. The receipt is published last, so a stale
+    // CLI or a partial publication fails validation before executing a project.
+    const manifest=p.bundle+"/runtime.json";
+    for file in h.Walk(stage){
+        if(file==manifest || !h.File(stage+"/"+file)){continue;}
+        h.Safe(root+"/"+file);h.Dir(h.Parent(root+"/"+file));
+        h.Need(h.Ok(Sys.FsRename(stage+"/"+file,root+"/"+file)),"Cannot publish "+file);
+    }
+    h.Safe(root+"/"+manifest);
+    h.Need(h.Ok(Sys.FsRename(stage+"/"+manifest,root+"/"+manifest)),"Cannot publish source editor receipt");
+    h.Need(h.Ok(Sys.FsRemoveAll(work)),"Cannot remove staging directory");
+    Sys.FsUnlock(Json.AsI64(Json.Get(lock,"value")));
+    const report=h.Report();h.Text(report,"executable",h.Absolute(root+"/BlackEngine-Editor"+p.ext));
+    h.Text(report,"cli",h.Absolute(root+"/be"+p.ext));h.Text(report,"compiler",compiler);
+    h.Text(report,"gui",h.Str(runtime,"gui.commit"));return report;
+}
+pub fn Stage(p:Plan,stage:string,work:string){
+    h.Need(p.target==h.Target() && (p.target=="macos-arm64" || p.target=="windows-x64"),"Use the matching native desktop build host");
+    const pin=h.Release();const platform=Json.Parse(h.Read("platforms/runtime.lock.json"));
+    h.Need(runtimes.ValidLock(platform,pin),"Stale or incomplete platform runtime lock");
+    const gui=build.GuiPin("editor");
+    h.Need(h.Str(gui,"selector")=="tag","Packaging requires an official wang-gui release tag. Run be update-gui.");
+    h.Fresh(stage);h.Fresh(work);
+    var compiler="";var artifact=Json.Object();
+    if(p.bundled){
+        const explicit=os.env("WANG_EXE");const selected=h.CompilerPath(explicit);
+        h.Need(selected!="","Invalid Wang compiler path");
+        compiler=h.RealCompiler(selected);
+        h.Need(explicit!="" || h.GlobalCandidate(compiler),"Expected a global Wang compiler");
+        artifact=BundleWang(p,stage,work,compiler);
+    }else{
+        compiler=h.GetWang(true);
+        h.Text(artifact,"file","blackengine-wang-"+p.target+p.ext);h.Text(artifact,"delivery","release");
+        h.Text(artifact,"version",h.Str(pin,"version"));h.Text(artifact,"sha256",h.Str(pin,"assets."+p.target+".compilerSha256"));
+        build.External(compiler,work+"/compiler"+p.ext);
+        Json.Put(artifact,"bytes",Json.FromI64(h.Bytes(work+"/compiler"+p.ext)));
+    }
+    StageInputs(p,stage,compiler);
     for i in 0..p.inputs.Len(){
         const path=p.inputs.Get(i as int32);const file=stage+"/"+path;
         if(path=="tools/android/PlayerActivity.java"){h.Write(file,StripActivity(h.Read(path)));}
         else if(path=="wang.toml" || path=="editor/wang.toml"){h.Write(file,LocalManifest(path));}
         else{h.Copy(path,file);}
     }
-    var list="";for i in 0..p.native.Len(){list+=p.native.Get(i as int32)+"\n";}
-    h.Write(stage+"/tools/native/inputs.txt",list);
     const license=stage+"/licenses/Wang-MIT.txt";build.External(h.Parent(h.Root())+"/wang/LICENSE",license);
     const digest=Hash(license);
     h.Need(digest=="87beca26fe32aab3f58a3bac3aa1c8e44bc2c04d216f7632039297a5a8f6a67c" ||
         digest=="ffd3ea941cf05c1fdc562e318f4c72e5e0e297f593c29f93b0b943a24e965221","Wang license changed");
     const runtime=Json.Object();h.Text(runtime,"schema","be.desktop/1");h.Text(runtime,"target",p.target);h.Text(runtime,"release",h.Version());
-    const artifact=Json.Object();h.Text(artifact,"file","blackengine-wang-"+p.target+p.ext);h.Text(artifact,"delivery","release");
-    h.Text(artifact,"version",h.Str(pin,"version"));h.Text(artifact,"sha256",h.Str(pin,"assets."+p.target+".compilerSha256"));
-    build.External(compiler,work+"/compiler"+p.ext);
-    Json.Put(artifact,"bytes",Json.FromI64(h.Bytes(work+"/compiler"+p.ext)));
     Json.Put(runtime,"wang",artifact);Json.Put(runtime,"gui",Gui(p,stage,work));
     build.GetBeGuiRoot(build.GuiPin("examples/ModelStudio"));
-    const bin=stage+"/"+p.bundle+"/bin";const apps=Json.Object();
-    var patch="";
-    if(h.Win()){patch=build.Bin(compiler,"","tools/windows/LongPath.wang",work+"/long-path","blackengine");}
-    for desc in Applications(p.target){
-        const fields=desc.Split("|");const name=fields.Get(0);const leaf=fields.Get(1)+p.ext;
-        const app=build.Bin(compiler,fields.Get(2),fields.Get(3),work+"/"+name,fields.Get(4));
-        h.Copy(app,bin+"/"+leaf);build.Executable(bin+"/"+leaf);build.LongPath(patch,bin+"/"+leaf);
-        Json.Put(apps,name,Info(bin,leaf));
+    StagePrograms(p,stage,work,compiler,false,runtime);
+    const pinned=!p.bundled || h.Str(runtime,"wang.provenance")=="release";
+    h.Need(h.GetWang(pinned)==compiler && h.Digest(compiler)==h.Str(runtime,"wang.sha256"),"Compiler changed");
+    if(p.bundled){
+        h.Need(h.Digest(h.Parent(compiler)+"/"+HostFile(p.target))==h.Str(runtime,"wang.hostSha256"),"Wang host changed");
     }
-    const be=build.Bin(compiler,"editor","src/BeCli.wang",work+"/cli","BlackEngine-Editor");
-    h.Copy(be,stage+"/be"+p.ext);build.Executable(stage+"/be"+p.ext);build.LongPath(patch,stage+"/be"+p.ext);
-    Json.Put(runtime,"apps",apps);h.Write(stage+"/"+p.bundle+"/runtime.json",Json.Stringify(runtime));
-    if(h.Win()){win.Stage(stage,work,compiler,patch,p.launcher);}
-    h.Need(h.GetWang(true)==compiler,"Compiler changed");
     h.Write(stage+"/distribution.json",Json.Stringify(Manifest(p,stage)));
+}
+pub fn Bundled(stage:string,target:string)->bool{
+    const file=stage+"/bootstrap/"+target+"/runtime.json";h.Safe(file);
+    return h.File(file) && h.Str(Json.Parse(h.Read(file)),"wang.delivery")=="bundled";
+}
+pub fn InstalledPlan(stage:string)->Plan{
+    const plan=Make(h.Target());
+    if(Bundled(stage,plan.target)){plan.BundleCompiler();}
+    return plan;
 }
 pub fn Run(args:List<string>){
     const action=h.Arg(args,0);
     var i:int32=1;
     while(i<args.Len()){
         const field=args.Get(i);i+=1;
-        if(field=="--plan"){continue;}
+        if(field=="--plan" || field=="--bundled-wang"){continue;}
         h.Need((field=="--target" || field=="--out" || (action=="pack" && field=="--modules")) && i<args.Len(),"Unexpected release option "+field);
         i+=1;
     }
     var target=h.Option(args,"--target");if(target==""){target=h.Target();}
     const p=Make(target);
+    if(h.Has(args,"--bundled-wang")){p.BundleCompiler();}
     if(action=="msi-plan"){h.Need(target=="windows-x64","Use --target windows-x64");Io.Println(win.Author(p.files,p.launcher));return;}
     if(action=="plan" || h.Has(args,"--plan")){h.Print(p.Summary());return;}
     var out=h.Option(args,"--out");if(out==""){out="dist/"+p.name;}out=h.Local(out);
-    if(action=="verify"){h.Print(Verify(p,out));return;}
+    if(action=="verify"){
+        if(!p.bundled && Bundled(out,p.target)){p.BundleCompiler();}
+        h.Print(Verify(p,out));return;
+    }
     h.Need(action=="stage" || action=="pack","Expected plan, stage, verify or pack");
     h.Need(!h.Exists(out),"Choose a new output directory");
     const work="build/source-work/"+ToString(Time.NowMs());
@@ -299,6 +476,16 @@ pub fn Run(args:List<string>){
         if(h.Win()){
             const msi=products+"/"+p.name+".msi";win.Installer(p.files,p.launcher,stage,work,msi);
             const hash=h.Digest(msi);sums+=hash+"  "+p.name+".msi\n";h.Text(report,"msiSha256",hash);
+        }
+        if(target=="macos-arm64"){
+            const dmg=products+"/"+p.name+".dmg";
+            mac.Installer(stage,work,dmg);
+            const hash=h.Digest(dmg);sums+=hash+"  "+p.name+".dmg\n";h.Text(report,"dmgSha256",hash);
+        }
+        for script in ["install.ps1","install.sh"]{
+            h.Copy(script,products+"/"+script);
+            if(script=="install.sh"){build.Executable(products+"/"+script);}
+            sums+=h.Digest(products+"/"+script)+"  "+script+"\n";
         }
         const mirror=h.Option(args,"--modules");
         if(mirror!=""){sums+=runtimes.Collect(h.Local(mirror),products,work+"/runtimes");}

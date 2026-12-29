@@ -1,7 +1,9 @@
 // VirtualCamera + CameraBrain tests. Small loops Only (interpreter speed).
 
 import "../src/camera/VirtualCamera.wang" as vcam;
+import "../src/camera/Occlusion.wang" as occlusion;
 import "../src/core/Bmath.wang" as bmath;
+import "../src/core/Scene.wang" as scene;
 
 @Version("1")
 
@@ -240,6 +242,28 @@ fn SmoothDampConvergesAndIsFrameRateIndependent() {
 }
 
 @Test
+fn MovingCameraSettlesAtTheDeadZoneInsteadOfCoastingThroughIt() {
+    const v = vcam.VcamNew(1, "stop");
+    vcam.VcamSetDeadZone(v, 0.5, 0.5);
+    vcam.VcamSetFollow(v, bmath.V3(10.0, -10.0, 0.0));
+    vcam.VcamTick(v, 0.05);
+    const x = v.pos.x;
+    const y = v.pos.y;
+    Assert(x > 0.0 && y < 0.0 && v.vel_pos.x > 0.0 && v.vel_pos.y < 0.0);
+    vcam.VcamSetFollow(v, bmath.V3(x + 0.1, y - 0.501, 0.0));
+    vcam.VcamTick(v, 0.05);
+    Assert(v.pos.x == x && Close(v.pos.y, y - 0.001, 1e-9));
+    Assert(v.vel_pos.x == 0.0 && v.vel_pos.y == 0.0);
+    const b = vcam.BrainNew();
+    vcam.BrainAdd(b, v);
+    const shot = vcam.BrainTick(b, 0.05);
+    const time = v.noise_time;
+    vcam.VcamSetFollow(v, bmath.V3(50.0, 0.0, 0.0));
+    const held = vcam.BrainTick(b, -0.05);
+    Assert(held.position.x == shot.position.x && v.noise_time == time);
+}
+
+@Test
 fn DeadZoneHoldsThenFollowsEdge() {
     const v = vcam.VcamNew(1, "dz");
     vcam.VcamSetFollow(v, bmath.V3(0.0, 0.0, 0.0));
@@ -281,6 +305,541 @@ fn PrioritySwitchBlendsOverTime() {
     Assert(Close(s2.position.x, 10.0, 1e-9));
     AssertEq(vcam.BrainBlending(b), false);
     AssertEq(b.switches, 1);
+}
+
+@Test
+fn OrbitBlendKeepsAntipodalShotsOffTheActorAndRespectsObstacles() {
+    const b = vcam.BrainNew();
+    b.blend_style = "orbit";
+    b.blend_time = 1.0;
+    const front = vcam.VcamNew(1, "front");
+    const back = vcam.VcamNew(2, "back");
+    front.pos.z = 8.0;
+    back.pos.z = -4.0;
+    vcam.BrainAdd(b, front);
+    vcam.BrainAdd(b, back);
+    const start = vcam.BrainTick(b, 0.0);
+    back.priority = 8;
+    const mid = vcam.BrainTick(b, 0.5);
+    Assert(Close(mid.position.x, 6.0, 1e-8) && Close(mid.position.z, 0.0, 1e-8));
+    const arc = vcam.ClearShotNew(start);
+    vcam.ClearShotStart(arc,start,vcam.VcamShot(back),1.0,"orbit");
+    Assert(Close(vcam.ClearShotUpdate(arc,0.5).position.x,mid.position.x,1e-8));
+    b.boom.AddBox(bmath.V3(3.0,-1.0,-1.0), bmath.V3(4.0,1.0,1.0));
+    const safe = vcam.BrainTick(b, 0.0);
+    Assert(b.boom.blocked && Close(safe.position.x, 2.84999, 1e-8));
+    Assert(start.position.z == 8.0 && mid.position.x > 5.99);
+    const end = vcam.BrainTick(b,0.5);
+    Assert(end.position.z == -4.0 && !b.boom.blocked && !vcam.BrainBlending(b));
+}
+
+@Test
+fn TimelineOrbitTakesTheShortArcAcrossTheYawSeam() {
+    const a = ShotAt(1.0);
+    const b = ShotAt(-1.0);
+    a.position.z = -5.0;
+    b.position.z = -5.0;
+    const path = vcam.TimelineNew("orbit");
+    vcam.TimelineAdd(path,0.0,a);
+    vcam.TimelineAdd(path,1.0,b);
+    const mid = vcam.TimelineSample(path,0.5);
+    Assert(Close(mid.position.z,-Math.Sqrt(26.0),1e-8) && Close(mid.position.x,0.0,1e-8));
+    Assert(Close(vcam.TimelineSample(path,0.25).position.x,-vcam.TimelineSample(path,0.75).position.x,1e-8));
+    Assert(Close(vcam.ShotLerp(a,b,0.5).position.z,-5.0,1e-8));
+    a.position = bmath.V3(0.0, 4.0, 0.0);
+    b.position = bmath.V3(0.0,-4.0, 0.0);
+    a.up = bmath.V3(0.0,0.0,-1.0);
+    b.up = bmath.V3(0.0,0.0, 1.0);
+    const vertical = vcam.ClearShotNew(a);
+    vcam.ClearShotStart(vertical,a,b,1.0,"orbit");
+    const horizon = vcam.ClearShotUpdate(vertical, 0.5);
+    Assert(Close(horizon.position.z,4.0,1e-8) && Close(horizon.up.y,1.0,1e-8));
+}
+
+@Test
+fn FirstActiveCameraWinsTiesAndAnEmptySelectionHoldsTheLastFrame() {
+    const b = vcam.BrainNew();
+    const a = vcam.VcamNew(1, "disabled");
+    const c = vcam.VcamNew(2, "live");
+    const d = vcam.VcamNew(3, "tie");
+    a.priority = 100;
+    a.active = false;
+    c.priority = -2;
+    d.priority = -2;
+    c.pos.z = 4.0;
+    vcam.BrainAdd(b, a);
+    vcam.BrainAdd(b, c);
+    vcam.BrainAdd(b, d);
+    const first = vcam.BrainTick(b, 0.25);
+    AssertEq(b.active_id, 2);
+    Assert(first.position.z == 4.0 && a.noise_time == 0.0 && d.noise_time == 0.0);
+    c.active = false;
+    d.active = false;
+    first.position.z = 30.0;
+    const held = vcam.BrainTick(b, 0.25);
+    Assert(held.position.z == 4.0 && c.noise_time == 0.25);
+}
+
+@Test
+fn OcclusionClipsAClosedSegmentAndPreservesTheWallContract() {
+    Assert(occlusion.WallBlocks(0.0, 2.0, 4.0, 0.0, 1.0, -4.0, 1.0, 0.0, -1.0, 0.0, 2.0, 0.0));
+    Assert(!occlusion.WallBlocks(0.0, 5.0, 2.0, 0.0, 1.0, -2.0, -1.0, 0.0, 1.0, 0.0, 2.0, 0.1));
+    Assert(!occlusion.WallBlocks(0.0, 1.0, 2.0, 0.0, 1.0, -2.0, -1.0, 0.0, 1.0, 0.0, -1.0, 0.0));
+    Assert(occlusion.BoxEntry(0.0, 10.0, 0.0, 0.0, 2.0, 0.0, -1.0, 3.0, -1.0, 1.0, 6.0, 1.0, 0.0) == 0.5);
+    Assert(occlusion.BoxEntry(0.0, 2.0, 0.0, 0.0, 2.0, 0.0, -1.0, 3.0, -1.0, 1.0, 6.0, 1.0, 0.0) < 0.0);
+}
+
+fn BoomReplay() -> float64 {
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "follow");
+    vcam.VcamSetFollow(v, bmath.V3(0.0, 2.0, 0.0));
+    vcam.VcamSetLookAt(v, v.follow);
+    vcam.VcamSetOffset(v, bmath.V3(0.0, 0.0, 10.0));
+    vcam.VcamSnap(v);
+    vcam.BrainAdd(b, v);
+    b.boom.radius = 0.25;
+    b.boom.return_speed = 4.0;
+    const far = b.boom.AddBox(bmath.V3(-1.0, 1.0, 7.0), bmath.V3(1.0, 3.0, 8.0));
+    const door = b.boom.AddBox(bmath.V3(1.0, 3.0, 5.0), bmath.V3(-1.0, 1.0, 4.0));
+    const first = vcam.BrainTick(b, 0.25);
+    Assert(b.boom.blocked && first.position.z < 3.75 && first.position.z > 3.749);
+    Assert(v.pos.z == 10.0 && first.look.z == 0.0);
+    b.boom.boxes.Get(door).enabled = false;
+    const release = vcam.BrainTick(b, 0.25);
+    Assert(Close(release.position.z, first.position.z + 1.0, 1e-9));
+    const moving = b.boom.boxes.Get(far);
+    moving.a.z = 2.0;
+    const nearer = vcam.BrainTick(b, 0.25);
+    Assert(nearer.position.z < 1.75 && nearer.position.z > 1.749);
+    moving.enabled = false;
+    const paused = vcam.BrainTick(b, 0.0);
+    Assert(!b.boom.blocked && paused.position.z == nearer.position.z);
+    const back = vcam.BrainTick(b, 0.25);
+    Assert(Close(back.position.z, nearer.position.z + 1.0, 1e-9));
+    const end = vcam.BrainTick(b, 3.0);
+    Assert(!b.boom.recovering && end.position.z == 10.0 && b.out.position.z == 10.0);
+    return first.position.z + release.position.z + nearer.position.z + back.position.z;
+}
+
+@Test
+fn BoomUsesNearestObstacleAndRecoversAtBoundedSpeedDeterministically() {
+    Assert(BoomReplay() == BoomReplay());
+}
+
+@Test
+fn BoomProtectsTheBlendedShotIncludingImpulseAndResetsOnCut() {
+    const b = vcam.BrainNew();
+    const a = vcam.VcamNew(1, "left");
+    const c = vcam.VcamNew(2, "right");
+    a.pos = bmath.V3(-4.0, 0.0, 8.0);
+    c.pos = bmath.V3(6.0, 0.0, 8.0);
+    c.impulse_decay = 0.0;
+    vcam.VcamAddImpulse(c, -2.0, 0.0, 0.0);
+    vcam.BrainAdd(b, a);
+    vcam.BrainAdd(b, c);
+    b.boom.radius = 0.0;
+    b.boom.AddBox(bmath.V3(-0.1, -1.0, 4.0), bmath.V3(0.1, 1.0, 5.0));
+    const left = vcam.BrainTick(b, 0.25);
+    Assert(left.position.x == -4.0 && !b.boom.blocked);
+    c.priority = 5;
+    const mid = vcam.BrainTick(b, 0.25);
+    Assert(mid.position.x == 0.0 && mid.position.z < 4.0 && b.boom.blocked);
+    Assert(c.pos.x == 6.0 && c.impulse.x == -2.0);
+    b.blend_time = 0.0;
+    a.priority = 6;
+    const cut = vcam.BrainTick(b, 0.0);
+    Assert(!b.boom.blocked && cut.position.z == 8.0 && cut.position.x == -4.0);
+}
+
+@Test
+fn BoomHandlesAnAimBesideOrInsideAWallAndACoincidentEye() {
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "tight");
+    v.pos.z = -6.0;
+    vcam.BrainAdd(b, v);
+    b.boom.AddBox(bmath.V3(-1.0, -1.0, 0.1), bmath.V3(1.0, 1.0, 1.0));
+    Assert(vcam.BrainTick(b, 0.1).position.z == -6.0);
+    v.look.z = 0.5;
+    const inside = vcam.BrainTick(b, 0.1);
+    Assert(b.boom.blocked && inside.position.z < inside.look.z && inside.position.z > 0.499);
+    v.pos.z = 0.5;
+    const same = vcam.BrainTick(b, 0.1);
+    Assert(same.position.z == 0.5 && !b.boom.recovering);
+}
+
+fn Cube(id: int64, x: float64, z: float64) -> scene.Entity {
+    const e = scene.EntityNew(id, "box", scene.MeshCube(), scene.MaterialDefault());
+    e.SetPosition(x, 0.0, z);
+    return e;
+}
+
+fn Point(m: bmath.Mat4, x: float64, z: float64) -> bmath.Vec3 {
+    const p = bmath.Mat4Point(m, bmath.V3(x, 0.0, z));
+    return bmath.V3(p.x, p.y, p.z);
+}
+
+@Test
+fn OrientedBoundsUseRenderTrsAndKeepWorldSpaceClearance() {
+    const world = scene.SceneNew();
+    const wall = Cube(23, 3.0, -5.0);
+    wall.SetRotation(0.31, -0.77, 0.45);
+    wall.SetScale(-4.0, 3.0, -2.0);
+    scene.SceneAdd(world, wall);
+    const t = wall.transform;
+    const m = bmath.Mat4Trs(t.position, t.rotation, t.scale);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(4, "orbit");
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    b.boom.radius = 0.25;
+    b.boom.return_speed = 0.0;
+    v.look = Point(m, 0.0, 3.0);
+    v.pos = Point(m, 0.0, -3.0);
+    const first = vcam.BrainTick(b, 0.1);
+    AssertEq(b.boom.world.blocker, 23);
+    Assert(Close(bmath.V3Len(bmath.V3Sub(first.position, first.look)), 4.74999, 0.000001));
+    // Parallel to the wall, inside its world AABB but outside the actual OBB.
+    v.look = Point(m, 0.7, 3.0);
+    v.pos = Point(m, 0.7, -3.0);
+    Assert(b.Advance(0.1));
+    Assert(!b.boom.blocked && Close(b.boom.distance, 12.0, 0.000001));
+    AssertEq(b.boom.world.measures, 1);
+    Assert(t.scale.z == -2.0 && t.rotation.x == 0.31);
+}
+
+fn SceneReplay() -> float64 {
+    const world = scene.SceneNew();
+    const player = Cube(42, 5.0, 0.0);
+    const door = Cube(39, 5.0, 5.0);
+    const glass = Cube(15, 5.0, 1.5);
+    glass.material.alpha = 120;
+    const floor = scene.EntityNew(11, "floor", scene.MeshPlane(1), scene.MaterialDefault());
+    floor.SetScale(50.0, 1.0, 50.0);
+    scene.SceneAdd(world, door);
+    scene.SceneAdd(world, player);
+    scene.SceneAdd(world, glass);
+    scene.SceneAdd(world, floor);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "hero");
+    vcam.VcamSetOffset(v, bmath.V3(0.0, 0.0, 10.0));
+    vcam.VcamSetDamping(v, 0.0, 0.0, 0.0);
+    vcam.BrainAdd(b, v);
+    Assert(!b.Track(1, 42));
+    b.BindScene(world);
+    Assert(!b.Track(9, 42));
+    Assert(b.Track(1, 42));
+    b.boom.radius = 0.25;
+    b.boom.return_speed = 4.0;
+    const first = vcam.BrainTick(b, 0.25);
+    Assert(first.look.x == 5.0 && first.position.x == 5.0);
+    Assert(Close(first.position.z, 4.24999, 1e-6) && v.pos.z == 10.0);
+    AssertEq(b.boom.world.blocker, 39);
+    AssertEq(b.boom.world.measures, 2);
+    door.SetPosition(5.0, 0.0, 3.0);
+    Assert(b.Advance(0.25));
+    Assert(Close(b.out.position.z, 2.24999, 1e-6));
+    door.SetVisible(false);
+    Assert(b.Advance(0.25));
+    Assert(!b.boom.blocked && Close(b.out.position.z, 3.24999, 1e-6));
+    door.SetVisible(true);
+    b.boom.world.Ignore(39, true);
+    Assert(b.Advance(0.25));
+    Assert(!b.boom.blocked && Close(b.out.position.z, first.position.z, 1e-6));
+    b.boom.world.Ignore(39, false);
+    Assert(b.Advance(0.25) && b.boom.blocked);
+    b.boom.world.collisions = false;
+    Assert(b.Advance(0.25) && !b.boom.blocked);
+    AssertEq(b.boom.world.measures, 2);
+    // The player's slot changes. Use the entity ID, never a stale list index.
+    Assert(world.RemoveAt(0));
+    b.boom.world.collisions = true;
+    player.SetPosition(-8.0, 0.0, 0.0);
+    Assert(b.Advance(0.25));
+    Assert(b.out.look.x == -8.0 && b.out.position.x == -8.0 && !b.boom.blocked);
+    Assert(first.look.x == 5.0 && first.position.x == 5.0);
+    Assert(player.transform.position.z == 0.0);
+    const time = v.noise_time;
+    Assert(world.RemoveAt(0));
+    Assert(!b.Advance(0.25));
+    Assert(b.out.look.x == -8.0 && v.noise_time == time);
+    // Stream a replacement object under the same scene ID. Snap to it
+    // without carrying a spring or occlusion limit from the previous actor.
+    vcam.VcamSetDamping(v, 1.0, 1.0, 1.0);
+    scene.SceneAdd(world, Cube(42, 80.0, -10.0));
+    Assert(b.Advance(0.0));
+    Assert(b.out.look.x == 80.0 && b.out.position.z == 0.0 && !b.boom.recovering);
+    return first.position.z + b.out.look.x + v.noise_time;
+}
+
+@Test
+fn TrackedSceneReplaysWithMovingAndStreamedEntities() {
+    Assert(SceneReplay() == SceneReplay());
+}
+
+@Test
+fn TrackedCameraFallsBackUntilSubjectBecomesAvailable() {
+    const world = scene.SceneNew();
+    const b = vcam.BrainNew();
+    const hero = vcam.VcamNew(1, "player");
+    const wide = vcam.VcamNew(2, "wide");
+    hero.priority = 10;
+    wide.pos.z = 20.0;
+    b.blend_time = 0.0;
+    vcam.VcamSetOffset(hero, bmath.V3(0.0, 0.0, 8.0));
+    vcam.BrainAdd(b, hero);
+    vcam.BrainAdd(b, wide);
+    b.BindScene(world);
+    Assert(b.Track(1, 50));
+    Assert(vcam.BrainTick(b, 0.2).position.z == 20.0 && b.active_id == 2);
+    scene.SceneAdd(world, Cube(50, 4.0, 0.0));
+    Assert(vcam.BrainTick(b, 0.2).position.z == 8.0 && b.active_id == 1);
+    Assert(hero.noise_time == 0.2 && wide.noise_time == 0.2);
+    const second = scene.SceneNew();
+    scene.SceneAdd(second, Cube(50, -9.0, 0.0));
+    b.BindScene(second);
+    Assert(vcam.BrainTick(b, 0.0).position.x == -9.0);
+    b.UnbindScene();
+    second.entities.Get(0).SetPosition(25.0, 0.0, 0.0);
+    Assert(vcam.BrainTick(b, 0.2).position.x == -9.0 && !b.boom.world.bound);
+}
+
+@Test
+fn SceneBoundsRefreshAndCombineWithManualObstacles() {
+    const world = scene.SceneNew();
+    const e = Cube(8, 0.0, 6.0);
+    scene.SceneAdd(world, e);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "shot");
+    v.pos.z = 10.0;
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    b.boom.radius = 0.0;
+    b.boom.return_speed = 0.0;
+    const manual = b.boom.AddBox(bmath.V3(-1.0, -1.0, 4.0), bmath.V3(1.0, 1.0, 5.0));
+    Assert(Close(vcam.BrainTick(b, 0.1).position.z, 3.99999, 1e-6));
+    Assert(b.boom.blocked && b.boom.world.blocker == -1);
+    b.boom.boxes.Get(manual).enabled = false;
+    Assert(Close(vcam.BrainTick(b, 0.1).position.z, 5.49999, 1e-6));
+    e.mesh.indices.Set(0, -1);
+    b.boom.world.Invalidate(e.id);
+    Assert(vcam.BrainTick(b, 0.1).position.z == 10.0);
+    e.SetMesh(scene.MeshCube());
+    Assert(Close(vcam.BrainTick(b, 0.1).position.z, 5.49999, 1e-6));
+    e.mesh.positions.Push(0.0);
+    e.mesh.positions.Push(0.0);
+    e.mesh.positions.Push(-5.9);
+    Assert(Close(vcam.BrainTick(b, 0.1).position.z, 5.49999, 1e-6));
+    AssertEq(b.boom.world.measures, 4);
+}
+
+// Check the actual projection used by the renderer, not the camera's fit
+// calculation. Cube vertices include every extremal point of its bounds.
+fn ProjectedExtent(e: scene.Entity, s: vcam.Shot, aspect: float64) -> float64 {
+    const t = e.transform;
+    const model = bmath.Mat4Trs(t.position, t.rotation, t.scale);
+    const view = bmath.Mat4LookAt(s.position, s.look, s.up);
+    const proj = bmath.Mat4Perspective(bmath.Rad(s.fov), aspect, s.near, s.far);
+    const m = bmath.Mat4Mul(proj, bmath.Mat4Mul(view, model));
+    const p = e.mesh.positions;
+    var extent = 0.0;
+    var i: int32 = 0;
+    while (i < p.Len()) {
+        const q = bmath.Mat4Point(m, bmath.V3(p.Get(i), p.Get(i+1), p.Get(i+2)));
+        Assert(q.w >= s.near-1e-9 && q.w <= s.far+1e-9);
+        extent = Math.Max(extent, Math.Max(Math.Abs(q.x), Math.Abs(q.y))/q.w);
+        i += 3;
+    }
+    return extent;
+}
+
+@Test
+fn FrameTargetFitsAnOffCenterRotatedActorAcrossOrientations() {
+    const world = scene.SceneNew();
+    const player = Cube(58, 1.0, -3.0);
+    player.SetScale(-4.5, 0.9, 1.2);
+    player.SetRotation(0.2, -0.18, 0.24);
+    scene.SceneAdd(world, player);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(3, "portrait");
+    v.fov = 51.0;
+    vcam.VcamSetOffset(v, bmath.V3(0.8, 0.5, 1.25));
+    vcam.VcamSetAimOffset(v, bmath.V3(0.2, -0.35, 0.1));
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    Assert(!b.FrameTarget(3, 1.0, 0.8));
+    Assert(b.Track(3, player.id));
+    Assert(b.FrameTarget(3, 16.0/9.0, 0.8));
+    const wide = vcam.BrainTick(b, 0.0);
+    Assert(b.framed && Close(ProjectedExtent(player, wide, 16.0/9.0), 0.8, 1e-8));
+    Assert(b.FrameTarget(3, 9.0/16.0, 0.8));
+    Assert(!b.FrameTarget(3, 0.0, 0.8) && !b.FrameTarget(3, 1.0, 1.1));
+    const tall = vcam.BrainTick(b, 0.0);
+    Assert(b.framed && Close(ProjectedExtent(player, tall, 9.0/16.0), 0.8, 1e-8));
+    Assert(tall.position.z > wide.position.z && wide.look.x == tall.look.x);
+    player.SetRotation(0.0, 0.0, 1.2);
+    const rotated = vcam.BrainTick(b, 0.1);
+    Assert(b.framed && Close(ProjectedExtent(player, rotated, 9.0/16.0), 0.8, 1e-8));
+    AssertEq(b.boom.world.measures, 1);
+    Assert(b.FrameTarget(3, 1.0, 0.0));
+    const plain = vcam.BrainTick(b, 0.0);
+    Assert(!b.framed && plain.position.z == v.pos.z && v.offset.z == 1.25);
+    Assert(player.transform.position.z == -3.0 && player.transform.scale.x == -4.5);
+}
+
+@Test
+fn FrameTargetHandlesVerticalAndUnpositionedMountsWithClipLimits() {
+    const world = scene.SceneNew();
+    const player = Cube(10, 0.0, 0.0);
+    scene.SceneAdd(world, player);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "default");
+    v.near = 2.0;
+    v.far = 10.0;
+    vcam.VcamSetDamping(v, 0.0, 0.0, 0.0);
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    Assert(b.Track(1, 10) && b.FrameTarget(1, 1.0, 0.9));
+    const facing = vcam.BrainTick(b, 0.0);
+    Assert(b.framed && Close(facing.position.z, 2.5, 1e-8));
+    Assert(ProjectedExtent(player, facing, 1.0) < 0.9);
+    vcam.VcamSetOffset(v, bmath.V3(0.0, 20.0, 0.0));
+    const top = vcam.BrainTick(b, 0.25);
+    Assert(b.framed && top.position.y == 9.5 && top.up.z == -1.0);
+    Assert(ProjectedExtent(player, top, 1.0) < 0.9);
+    v.far = 2.4;
+    const impossible = vcam.BrainTick(b, 0.0);
+    Assert(!b.framed && impossible.position.y == 20.0 && v.offset.y == 20.0);
+    v.ortho = true;
+    Assert(!b.FrameTarget(1, 1.0, 0.6));
+}
+
+@Test
+fn FrameTargetIncludesVisibleActorPartsWithoutCollidingWithItsOwnRig() {
+    const world = scene.SceneNew();
+    const torso = Cube(1, 0.0, 0.0);
+    const backpack = Cube(2, 0.0, 1.0);
+    const wing = Cube(3, 3.0, 0.5);
+    torso.actor = 12;
+    backpack.actor = 12;
+    wing.actor = 12;
+    wing.SetRotation(0.0, 0.4, 0.15);
+    scene.SceneAdd(world, torso);
+    scene.SceneAdd(world, backpack);
+    scene.SceneAdd(world, wing);
+    const v = vcam.VcamNew(3, "full rig");
+    vcam.VcamSetOffset(v, bmath.V3(0.0, 0.0, 3.0));
+    const b = vcam.BrainNew();
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    Assert(b.Track(3, 1) && b.FrameTarget(3, 1.0, 0.8));
+    const full = vcam.BrainTick(b, 0.1);
+    Assert(b.framed && !b.boom.blocked && full.position.z > 7.0);
+    Assert(Close(ProjectedExtent(wing, full, 1.0), 0.8, 1e-8));
+    Assert(ProjectedExtent(torso, full, 1.0) < 0.8);
+    Assert(ProjectedExtent(backpack, full, 1.0) < 0.8);
+    // The wing's required distance conflicts with the torso's far plane.
+    v.far = 5.0;
+    Assert(b.Advance(0.1) && !b.framed && b.out.position.z == 3.0);
+    wing.SetVisible(false);
+    Assert(b.Advance(0.1) && b.framed && b.out.position.z == 3.0);
+    backpack.actor = 13;
+    Assert(b.Advance(0.1) && b.boom.blocked && b.boom.world.blocker == 2);
+}
+
+@Test
+fn SceneObstructionTakesPriorityOverAutomaticFraming() {
+    const world = scene.SceneNew();
+    const player = Cube(6, 0.0, 0.0);
+    player.SetScale(4.0, 1.2, 1.0);
+    const door = Cube(23, 0.0, 4.0);
+    const second = Cube(9, 0.0, 4.0);
+    scene.SceneAdd(world, player);
+    scene.SceneAdd(world, door);
+    scene.SceneAdd(world, second);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(1, "follow");
+    vcam.VcamSetOffset(v, bmath.V3(0.0, 0.0, 2.0));
+    vcam.BrainAdd(b, v);
+    b.BindScene(world);
+    Assert(b.Track(1, 6) && b.FrameTarget(1, 1.0, 0.7));
+    const protected = vcam.BrainTick(b, 0.1);
+    Assert(!b.framed && b.boom.blocked && protected.position.z < 3.5);
+    AssertEq(b.boom.world.blocker, 9);
+    door.SetVisible(false);
+    second.SetVisible(false);
+    Assert(b.Advance(0.01) && !b.framed && b.boom.recovering);
+    const clear = vcam.BrainTick(b, 1.0);
+    Assert(b.framed && !b.boom.recovering);
+    Assert(Close(ProjectedExtent(player, clear, 1.0), 0.7, 1e-8));
+    Assert(v.pos.z == 2.0);
+}
+
+@Test
+fn CameraCanSkimTheSurfaceOfAFloorWithoutCollapsing() {
+    const world = scene.SceneNew();
+    const ground = Cube(7, 0.0, 0.0);
+    ground.SetPosition(0.0, -0.5, 0.0);
+    ground.SetScale(100.0, 1.0, 100.0);
+    scene.SceneAdd(world, ground);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(18, "surface");
+    v.pos.z = 6.0;
+    b.BindScene(world);
+    vcam.BrainAdd(b,v);
+    Assert(b.Advance(0.1) && !b.boom.blocked && b.out.position.z == 6.0);
+    v.pos.y = 1.0;
+    Assert(b.Advance(0.1) && !b.boom.blocked);
+    v.pos.y = -0.1;
+    Assert(b.Advance(0.1) && b.boom.blocked);
+    // Keep the underlying closed-slab API unchanged for non-camera callers.
+    Assert(occlusion.BoxEntry(0.0,0.0,0.0,0.0,0.0,6.0, -50.0,-1.0,-50.0,50.0,0.0,50.0,0.0) == 0.0);
+}
+
+@Test
+fn MergedRoomUsesActualInteriorSurfacesAndLeavesOpenDoorsClear() {
+    const world = scene.SceneNew();
+    const room = Cube(17, 0.0, 0.0);
+    room.SetScale(-14.0, 6.0, 10.0);
+    scene.SceneAdd(world, room);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(18, "room");
+    b.BindScene(world);
+    b.boom.radius = 0.25;
+    b.boom.return_speed = 0.0;
+    vcam.BrainAdd(b, v);
+    v.pos.z = 3.0;
+    Assert(b.Advance(0.1) && !b.boom.blocked && b.out.position.z == 3.0);
+    v.pos.z = 12.0;
+    Assert(b.Advance(0.1) && b.boom.blocked && Close(b.out.position.z,4.74999,1e-7));
+    // Remove both +Z triangles. All box extrema are still represented by
+    // the four other adjoining walls, but the line of sight is open.
+    const open = scene.MeshCube();
+    for i in 0..6 { open.indices.Remove(0); }
+    room.SetMesh(open);
+    Assert(b.Advance(0.1) && !b.boom.blocked && b.out.position.z == 12.0);
+    v.pos.z = -12.0;
+    Assert(b.Advance(0.1) && b.boom.blocked && Close(b.out.position.z,-4.74999,1e-7));
+}
+
+@Test
+fn MalformedSceneSamplesNeverPoisonFollowSprings() {
+    const bad = Math.Float64FromBits(0x7ff8000000000000);
+    const world = scene.SceneNew();
+    const actor = Cube(30, 2.0, 0.0);
+    scene.SceneAdd(world, actor);
+    const b = vcam.BrainNew();
+    const v = vcam.VcamNew(21, "recover");
+    vcam.VcamSetOffset(v, bmath.V3(0.0,2.0,5.0));
+    b.BindScene(world);
+    vcam.BrainAdd(b,v);
+    Assert(b.Track(21,30) && b.Advance(0.1));
+    Assert(!b.FrameTarget(21,bad,0.8) && !b.FrameTarget(21,1.0,bad));
+    actor.SetPosition(bad,0.0,0.0);
+    Assert(!b.Advance(0.1) && b.out.position.x == 2.0 && v.noise_time == 0.1);
+    actor.SetPosition(20.0,0.0,0.0);
+    Assert(!b.Advance(bad) && b.out.position.x == 2.0);
+    Assert(b.Advance(0.1) && b.out.position.x == 20.0);
+    Assert(occlusion.BoxEntry(0.0,0.0,0.0,0.0,0.0,6.0, bad,-1.0,-5.0,5.0,1.0,5.0,0.0) < 0.0);
 }
 
 @Test

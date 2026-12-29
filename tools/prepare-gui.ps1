@@ -8,39 +8,26 @@ $ErrorActionPreference='Stop'
 $projectRoot=(Resolve-Path -LiteralPath $Project -ErrorAction Stop).Path
 $manifest=[IO.File]::ReadAllText((Join-Path $projectRoot 'wang.toml'))
 $pin=Read-BeGuiPin $manifest ([IO.File]::ReadAllText((Join-Path $projectRoot 'wang.lock')))
-$homeDir=if($env:WANG_HOME){$env:WANG_HOME}else{"$HOME/.wang"}
-if(![IO.Path]::IsPathFullyQualified($homeDir)){throw 'WANG_HOME must be an absolute directory'}
-$slot=Join-Path "$homeDir/pkg" (Get-BeGuiSlot $pin)
-if(![IO.Directory]::Exists($slot)){
-    if($Offline){throw "Missing cached wang-gui $($pin.Tag) for $projectRoot"}
-    if(!$Wang){$Wang=Get-Wang}
-    $git=Get-BeGuiGit
-    $before=$env:PATH
-    $run=New-BeRunCache
+if($PSBoundParameters.ContainsKey('Wang') -and !(Test-Path -LiteralPath $Wang -PathType Leaf)){throw "Invalid Wang path: $Wang"}
+if(Get-BeInstalledBundle){
+    $null=Initialize-BeToolchain -Offline:$Offline
+}else{
+    if($env:WANG_HOME -and ![IO.Path]::IsPathFullyQualified($env:WANG_HOME)){throw 'WANG_HOME must be an absolute directory'}
+    # Only be prepares the engine's cache. Never resolve a project's dependencies.
+    $editor=Join-Path $PSScriptRoot '../editor'
+    $enginePin=Read-BeGuiPin ([IO.File]::ReadAllText("$editor/wang.toml")) ([IO.File]::ReadAllText("$editor/wang.lock"))
+    if($pin.Tag -cne $enginePin.Tag -or $pin.Commit -cne $enginePin.Commit){throw 'Project wang-gui release differs from editor/wang.lock'}
+    $compiler=Get-Wang -WangExe $Wang
+    $flags=@('run','tools/be.wang','--','prepare-gui')
+    if($Offline -or $env:BLACKENGINE_OFFLINE -ceq '1'){$flags+='--offline'}
+    $before=$env:WANG_EXE
+    Push-Location -LiteralPath "$PSScriptRoot/.."
     try {
-        $env:PATH="$(Split-Path $git)$([IO.Path]::PathSeparator)$before"
-        # The probe has no build scripts, local dependencies or game sources.
-        # Isolate --update so even a moved tag cannot rewrite the project lock.
-        $app=$run.FullName
-        $line=(Read-BeGuiBinding $manifest).Line
-        $probe=@"
-[package]
-name = "be-gui-prepare"
-version = "0.1.0"
-entry = "main.wang"
-
-[dependencies]
-$line
-"@
-        [IO.File]::WriteAllText("$app/wang.toml",$probe)
-        [IO.File]::WriteAllText("$app/main.wang",'fn main() {}')
-        Invoke-BeProcess $Wang @('get','--update',$app) 180 | Out-Host
-        $actual=Read-BeGuiPin $probe ([IO.File]::ReadAllText("$app/wang.lock"))
-        if($actual.Commit -cne $pin.Commit){throw 'Published tag differs from the project wang.lock. No project files changed.'}
-        if($actual.Typed -ne $pin.Typed){throw 'Incompatible Wang lock format. Use the project compiler or explicitly migrate the project lock.'}
+        $env:WANG_EXE=$compiler
+        Invoke-BeProcess $compiler $flags 180 | Out-Null
     } finally {
-        $env:PATH=$before
-        Close-BeRunCache $run
+        Pop-Location
+        $env:WANG_EXE=$before
     }
 }
 $root=Get-BeGuiRoot -Editor $projectRoot

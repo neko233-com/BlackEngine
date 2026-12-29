@@ -37,10 +37,10 @@ import "gameplay.wang" as play;
 @Version("1")
 
 fn Sample() {
-    let s = play.start(1);
-    let readout = s.info;
+    const s = play.start(1);
+    const readout = s.info;
     play.frame(s, 0, 0);
-    let before = readout.Get(4);
+    const before = readout.Get(4);
     play.frame(s, 8, 2);
     Assert(readout.Get(4) > before);
     play.sprites(s, 1920, 1080);
@@ -56,7 +56,7 @@ fn Sample() {
 
 - 缓冲归 Session 所有，`frame`/`sprites` **原位更新**；调用后从同一个实例读取，可在下次调用前保留局部引用。
 - 每次调用后读完本帧数据；不要跨 Session 共享引用；需要历史值时显式复制所需标量。
-- 旧工程返回列表（`let f = play.frame(...)`）在严格检查下触发 `E_BORROW_ESCAPE`。升级：新建同类型临时工程对照 `src/gameplay.wang`，把玩法逻辑保留在原状态更新位置，改为先调用再从会话字段读取，并更新自有测试/扩展；保留应用 ID、资源与 GUID。
+- 旧工程中，直接返回会话列表可能在严格检查下触发 `E_BORROW_ESCAPE`。升级时对照同类型新工程的 `src/gameplay.wang`，先调用 `play.frame(...)`，再从会话字段读取数据。保留原有玩法逻辑、应用 ID、资源与 GUID，并同步更新测试和扩展。
 - v1 列表返回接口与 v2 不能混用；导出/宿主按 `stage-game.ps1` 识别 `FrameApiVersion()`。
 
 ## 3. 输入契约

@@ -9,15 +9,82 @@ pub class Rect {x:int64;y:int64;w:int64;h:int64;
 class HandleRect { rect:Rc<Rect>; }
 class Placed {
     clipParent:int32;parent:int32;first:int32;next:int32;x:int64;y:int64;w:int64;h:int64;
-    full:Rc<Rect>;clipped:Rc<Rect>;
+    full:Rc<Rect>;clipped:Rc<Rect>;moving:bool;hidden:bool;
+}
+// Compare the pointer's unrounded motion in screen pixels. Keep both the
+// candidate and the preview in whole parent-local pixels, even at odd zoom.
+pub class Guide {
+    active:bool;pixel:int64;distance:int64;delta:int64;
+    origin:int64;scale:int64;motion:int64;low:int64;high:int64;
+    fn Reset(base:int64,start:int64,extent:int64,scale:int64,motion:int64,leading:bool,trailing:bool,limit:int64){
+        self.origin=base+start*scale;self.scale=scale;self.motion=motion;
+        self.distance=6;self.low= -4096-start;self.high=limit-start;
+        if(!trailing){
+            self.low=Math.Imax(self.low,extent-4096);self.high=Math.Imin(self.high,extent-1);
+        }else if(!leading){self.low=1-extent;self.high=4096-extent;}
+    }
+    fn Consider(change:int64,pixel:int64){
+        if(change<self.low || change>self.high){return;}
+        const miss=change*self.scale-self.motion;
+        const distance=Math.Imax(miss,-miss);
+        if(distance>=self.distance){return;}
+        self.distance=distance;self.active=true;self.delta=change;self.pixel=pixel;
+    }
+    fn Target(start:int64,size:int64,clip:int64,end:int64,extent:int64,leading:bool,trailing:bool){
+        const a=(start-self.origin)/self.scale;const b=a+size/self.scale;
+        if(start>=clip){
+            if(leading){self.Consider(a,start);}
+            if(trailing){self.Consider(a-extent,start);}
+        }
+        if(start+size<=end){
+            if(trailing){self.Consider(b-extent,start+size);}
+            if(leading){self.Consider(b,start+size);}
+        }
+        // Moving a rectangle can align two centres only if their parity
+        // agrees. A half-pixel translation would drift when saved as BECANVAS.
+        const mid=start+size/2;
+        if(mid<clip || mid>=end){return;}
+        if(leading && trailing){
+            if((a+b-extent)%2==0){self.Consider((a+b-extent)/2,mid);}
+        }else if((a+b)%2==0){
+            // Resize to an exact half of a container or a sibling.
+            if(leading){self.Consider((a+b)/2,mid);}
+            else{self.Consider((a+b)/2-extent,mid);}
+        }
+    }
 }
 pub class View {
     scale:int64;left:int64;top:int64;dragging:bool;changed:bool;
     index:int32;edge:int32;rect:Rect;
+    // Bounds in the common parent's coordinates at pointer down. Movement
+    // always uses this snapshot, never the previous rounded preview.
+    original:Rect;limitX:int64;limitY:int64;
     startX:int64;startY:int64;ox:int64;oy:int64;fitted:bool;
     viewport:Rect;canvas:Rc<Rect>;visible:Rc<Rect>;empty:Rc<Rect>;
     width:int64;height:int64;count:int32;items:List<Placed>;handles:List<HandleRect>;
-    order:List<int32>;
+    order:List<int32>;guideX:Guide;guideY:Guide;
+    fn Align(guide:Guide,horizontal:bool,motion:int64,leading:bool,trailing:bool)->int64{
+        if(motion==0 || (!leading && !trailing)){return motion;}
+        const p=self.original;const parent=self.items.Get(self.index).parent;const root=Full(self,parent);
+        var start=p.x;var extent=p.w;var base=root.x;
+        if(!horizontal){start=p.y;extent=p.h;base=root.y;}
+        var limit=self.limitX;if(!horizontal){limit=self.limitY;}
+        guide.Reset(base,start,extent,self.scale,motion,leading,trailing,limit);
+        // Stable tie order: parent first, then visible siblings in file order.
+        var i:int32= -1;
+        while(i<self.count){
+            var id=i;i+=1;
+            if(id<0){id=parent;}
+            else if(self.items.Get(id).moving || self.items.Get(id).parent!=parent){continue;}
+            const c=Clipped(self,id);if(c.w==0 || c.h==0){continue;}
+            const f=Full(self,id);
+            if(horizontal){guide.Target(f.x,f.w,c.x,c.x+c.w,extent,leading,trailing);}
+            else{guide.Target(f.y,f.h,c.y,c.y+c.h,extent,leading,trailing);}
+            if(guide.distance==0){break;}
+        }
+        if(guide.active){return guide.delta*self.scale;}
+        return motion;
+    }
     fn Project(){
         const s=self.scale;
         self.left=Nearest(self.ox*s,UNIT);self.top=Nearest(self.oy*s,UNIT);
@@ -27,7 +94,10 @@ pub class View {
         while(i<self.count){
             const item=self.items.Get(i);
             const root=Full(self,item.parent);
-            if(i==self.index && self.dragging){
+            if(self.dragging && item.moving && self.edge<0){
+                const dx=self.rect.x-self.original.x;const dy=self.rect.y-self.original.y;
+                Set(item.full.Get(),root.x+(item.x+dx)*s,root.y+(item.y+dy)*s,item.w*s,item.h*s);
+            }else if(i==self.index && self.dragging){
                 const r=self.rect;
                 Set(item.full.Get(),root.x+r.x*s,root.y+r.y*s,r.w*s,r.h*s);
             }else{
@@ -35,10 +105,12 @@ pub class View {
             }
             // The FULL parent defines the child's origin, never its clipped edge.
             Intersect(item.clipped.Get(),item.full.Get(),Clipped(self,item.clipParent));
+            if(item.hidden){Set(item.clipped.Get(),0,0,0,0);}
             i+=1;
         }
     }
     fn Stop(){
+        self.guideX.active=false;self.guideY.active=false;
         self.dragging=false;self.changed=false;self.index= -1;self.edge= -1;
         Set(self.rect,0,0,0,0);
     }
@@ -99,9 +171,10 @@ pub class View {
             const r=d.rows.Get(i);const p=self.items.Get(i);
             if(r.parent< -1 || r.parent>=i || r.x< -4096 || r.x>4096 || r.y< -4096 || r.y>4096 ||
                r.w<1 || r.w>4096 || r.h<1 || r.h>4096){return Invalid(self);}
-            if(self.dragging && (p.parent!=r.parent || p.x!=r.x || p.y!=r.y || p.w!=r.w || p.h!=r.h)){Stop(self);}
+            if(self.dragging && (p.moving!=d.Chosen(i) || p.parent!=r.parent || p.x!=r.x || p.y!=r.y || p.w!=r.w || p.h!=r.h)){Stop(self);}
             if(p.parent!=r.parent){rebuild=true;}
             p.clipParent=r.parent;
+            p.hidden=(i<d.shown.Len() && !d.shown.Get(i)) || (r.parent>=0 && self.items.Get(r.parent).hidden);
             if(r.parent>=0 && d.rows.Get(r.parent).kind=="RectTransform"){
                 p.clipParent=self.items.Get(r.parent).clipParent;
             }
@@ -135,25 +208,61 @@ pub class View {
         if(self.dragging || !Contains(self.viewport,x,y)){return false;}
         const v=self.viewport;
         if(!Arrange(self,d,v.x,v.y,v.w,v.h)){return false;}
-        const edge=Grip(self,d.selected,x,y);
-        if(edge<0){d.Select(Hit(self,x,y));}
+        var edge:int32= -1;
+        if(d.SelectionCount()<=1){edge=Grip(self,d.selected,x,y);}
+        if(edge<0){
+            const hit=Hit(self,x,y);
+            if(d.SelectionCount()<=1 || !d.Chosen(Peer(d,hit))){d.Select(hit);}
+        }
         if(d.selected<0){return false;}
         self.index=d.selected;self.edge=edge;self.startX=x;self.startY=y;
         self.changed=false;self.dragging=true;
         const p=self.items.Get(self.index);
-        Set(self.rect,p.x,p.y,p.w,p.h);
+        var x0=p.x;var x1=p.x+p.w;var y0=p.y;var y1=p.y+p.h;
+        var lastX=p.x;var lastY=p.y;
+        for i in 0..self.count{
+            const at=i as int32;const r=self.items.Get(at);
+            r.moving=d.Chosen(at);
+            if(!r.moving){continue;}
+            x0=Math.Imin(x0,r.x);x1=Math.Imax(x1,r.x+r.w);lastX=Math.Imax(lastX,r.x);
+            y0=Math.Imin(y0,r.y);y1=Math.Imax(y1,r.y+r.h);lastY=Math.Imax(lastY,r.y);
+        }
+        // The same delta must be legal for every root in the selection.
+        self.limitX=x0+4096-lastX;self.limitY=y0+4096-lastY;
+        Set(self.original,x0,y0,x1-x0,y1-y0);Set(self.rect,x0,y0,x1-x0,y1-y0);
         return true;
     }
-    pub fn Update(x:int64,y:int64,grid:int64)->bool{
+    pub fn CommitDrag(d:draft.Draft)->bool{
+        if(!self.dragging || !self.changed || self.index!=d.selected || d.rows.Len()!=self.count){return false;}
+        for i in 0..self.count{
+            const at=i as int32;const before=self.items.Get(at);const r=d.rows.Get(at);
+            if(before.moving!=d.Chosen(at) || before.parent!=r.parent ||
+               before.x!=r.x || before.y!=r.y || before.w!=r.w || before.h!=r.h){return false;}
+        }
+        const r=self.rect;
+        if(self.edge<0){return draft.Translate(d,r.x-self.original.x,r.y-self.original.y);}
+        return draft.SetRect(d,r.x,r.y,r.w,r.h);
+    }
+    pub fn Update(x:int64,y:int64,grid:int64)->bool{return self.Drag(x,y,grid,false,false);}
+    pub fn Drag(x:int64,y:int64,grid:int64,guides:bool,axisLock:bool)->bool{
         if(!self.dragging){return false;}
-        const p=self.items.Get(self.index);const k=self.edge;const r=self.rect;
-        const dx=Clamp(x,-BOUND*2,BOUND*2)-self.startX;
-        const dy=Clamp(y,-BOUND*2,BOUND*2)-self.startY;
-        const step=Clamp(grid,1,4096);
+        const p=self.original;const k=self.edge;const r=self.rect;
+        var dx=Clamp(x,-BOUND*2,BOUND*2)-self.startX;
+        var dy=Clamp(y,-BOUND*2,BOUND*2)-self.startY;
+        if(axisLock && k<0){
+            if(Math.Imax(dx,-dx)>=Math.Imax(dy,-dy)){dy=0;}else{dx=0;}
+        }
+        var step=Clamp(grid,1,4096);
+        self.guideX.active=false;self.guideY.active=false;
+        if(guides){
+            step=1;
+            dx=self.Align(self.guideX,true,dx,k<=0 || k>=6,k<0 || (k>=2 && k<=4));
+            dy=self.Align(self.guideY,false,dy,k<=2,k<0 || (k>=4 && k<=6));
+        }
         var left=p.x;var top=p.y;var w=p.w;var h=p.h;
         if(k<0){
-            left=Clamp(Snap(p.x,dx,self.scale,step),-4096,4096);
-            top=Clamp(Snap(p.y,dy,self.scale,step),-4096,4096);
+            left=Clamp(Snap(p.x,dx,self.scale,step),-4096,self.limitX);
+            top=Clamp(Snap(p.y,dy,self.scale,step),-4096,self.limitY);
         }else{
             const right=p.x+p.w;const bottom=p.y+p.h;
             if(k==0 || k==6 || k==7){
@@ -180,6 +289,9 @@ const UNIT:int64=720720;
 const BOUND:int64=100000000;
 
 fn Blank()->Rect{return new Rect{x:0,y:0,w:0,h:0};}
+fn NewGuide()->Guide{
+    return new Guide{active:false,pixel:0,distance:0,delta:0,origin:0,scale:1,motion:0,low:0,high:0};
+}
 fn Set(r:Rect,x:int64,y:int64,w:int64,h:int64){r.Set(x,y,w,h);}
 fn Clamp(n:int64,lo:int64,hi:int64)->int64{return Math.Imax(lo,Math.Imin(hi,n));}
 fn Nearest(n:int64,d:int64)->int64{
@@ -196,11 +308,11 @@ fn Contains(r:Rect,x:int64,y:int64)->bool{
     return x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h;
 }
 pub fn View()->View{
-    const g=new View{scale:1,left:0,top:0,dragging:false,changed:false,index: -1,edge: -1,
-        rect:Blank(),startX:0,startY:0,ox:0,oy:0,fitted:true,viewport:Blank(),canvas:Rc.New(Blank()),
+    const g=new View{guideX:NewGuide(),guideY:NewGuide(),scale:1,left:0,top:0,dragging:false,changed:false,index: -1,edge: -1,
+        rect:Blank(),original:Blank(),limitX:4096,limitY:4096,startX:0,startY:0,ox:0,oy:0,fitted:true,viewport:Blank(),canvas:Rc.New(Blank()),
         visible:Rc.New(Blank()),empty:Rc.New(Blank()),width:0,height:0,count:0,items:List.New(),handles:List.New(),order:List.New()};
     while(g.items.Len()<256){
-        g.items.Push(new Placed{clipParent: -1,parent: -1,first: -1,next: -1,x:0,y:0,w:0,h:0,full:Rc.New(Blank()),clipped:Rc.New(Blank())});
+        g.items.Push(new Placed{clipParent: -1,parent: -1,first: -1,next: -1,x:0,y:0,w:0,h:0,moving:false,hidden:false,full:Rc.New(Blank()),clipped:Rc.New(Blank())});
         g.order.Push(0);
     }
     g.order.Clear();
@@ -237,6 +349,40 @@ pub fn Zoom(g:View,x:int64,y:int64,steps:int64)->bool{return g.Zoom(x,y,steps);}
 
 pub fn Hit(g:View,x:int64,y:int64)->int32{
     return HitBelow(g,x,y,-1);
+}
+// A button's text or icon can cover most of it. During multi-selection a
+// descendant hit resolves to the sibling that owns it, not the inner label.
+pub fn Peer(d:draft.Draft,hit:int32)->int32{
+    if(hit<0 || hit>=d.rows.Len()){return -1;}
+    if(d.SelectionCount()==0){return hit;}
+    const parent=d.rows.Get(d.selected).parent;
+    var at=hit;
+    while(at>=0){
+        const p=d.rows.Get(at).parent;
+        if(p==parent){return at;}
+        if(p>=at){break;}
+        at=p;
+    }
+    return hit;
+}
+// Ordinary clicks still select editable captions. Ctrl-clicking the caption
+// on a second button selects both buttons, even when each caption fills its
+// parent. Keep a pair of labels inside one button individually selectable.
+pub fn ToggleAt(d:draft.Draft,hit:int32){
+    if(d.SelectionCount()==1 && hit>=0 && hit<d.rows.Len()){
+        const active=d.rows.Get(d.selected);const other=d.rows.Get(hit);
+        const owner=active.parent;
+        if(owner>=0 && other.parent!=owner && (active.kind=="text" || active.kind=="Image") &&
+           d.rows.Get(owner).kind=="button"){
+            var target=hit;
+            if((other.kind=="text" || other.kind=="Image") && other.parent>=0){target=other.parent;}
+            const peer=d.rows.Get(target);
+            if(peer.kind=="button" && target!=owner && peer.parent==d.rows.Get(owner).parent){
+                d.Select(owner);d.Pick(target,true,false);return;
+            }
+        }
+    }
+    d.Pick(Peer(d,hit),true,false);
 }
 pub fn HitBelow(g:View,x:int64,y:int64,previous:int32)->int32{
     var i=g.count;

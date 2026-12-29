@@ -119,17 +119,8 @@ function Assert-BeWasmHost {
 function Test-BeWangGuiHostBackend {
     param([string]$GuiRoot,[string]$Platform='auto')
     $resolved=Resolve-BePlatform $Platform
-    if(Test-Path -LiteralPath (Join-Path $GuiRoot "src/$resolved.wang") -PathType Leaf){return $true}
-    # Current wang-gui keeps all OS boundaries in src/windows.wang while the
-    # public module keeps its historical name. Detect the host implementation
-    # before declaring the native backend unavailable.
-    $single=Join-Path $GuiRoot 'src/windows.wang'
-    if(!(Test-Path -LiteralPath $single -PathType Leaf)){return $false}
-    $source=[IO.File]::ReadAllText($single)
-    switch($resolved){
-        'windows' { return $source -match 'CreateWindowExW' }
-        'macos' { return $source -match '(?m)^fn mac_open\(' }
-        'linux' { return $source -match '(?m)^fn linux_open\(' }
-    }
-    return $false
+    # The actual native smoke/readback establishes backend support. Internal
+    # filenames and private entry points can change between GUI revisions.
+    return ($resolved -eq (Get-BeHostPlatform) -and $resolved -ne 'unknown' -and
+        (Test-Path -LiteralPath (Join-Path $GuiRoot 'src/gui.wang') -PathType Leaf))
 }

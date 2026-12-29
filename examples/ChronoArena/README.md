@@ -28,7 +28,7 @@
 
 用 `pwsh -NoProfile -File ./examples/ChronoArena/run.ps1 -Mode demo3d` 在原生窗口游玩 [Demo3D 庭院](Orbit.md)。`-Mode demo3d-proof` 验证近墙锁定、转向和两种宽高比的 HUD。另用 `-Mode demo3d-quality` 复验庭院 HD 与 4K 原生缓冲。默认决斗入口保持不变。
 
-在 BlackEngine 根目录运行。需要同级 Wang 的本机编译器、pwsh 7.7+ 和能打开 OpenGL 窗口的 macOS 桌面。首次使用显式解析并核验 wang-gui v0.4.0，锁定提交 `d5f037eefcd5cc2ed35bdf85750c167936e8bda3`。后续读取本例 build 目录的缓存。决斗与 Demo3D 的默认窗口均为横屏 1920×1080，期限 600 秒。普通录制和截图跟随玩家窗口。显式基准与固定像素校验保留各自的测试尺寸。
+在 BlackEngine 根目录运行。需要最新全局 Wang 编译器、pwsh 7.7+ 和能打开 OpenGL 窗口的 macOS 桌面。开发前用 `be update-gui` 与编辑器同步 wang-gui 稳定版标签和提交，运行 `be gui check` 检查兼容性。后续读取本例 build 目录的缓存。决斗与 Demo3D 的默认窗口均为横屏 1920×1080，期限 600 秒。普通录制和截图跟随玩家窗口。显式基准与固定像素校验保留各自的测试尺寸。
 
 ```powershell
 pwsh -NoProfile -File ./examples/ChronoArena/run.ps1 -Prepare

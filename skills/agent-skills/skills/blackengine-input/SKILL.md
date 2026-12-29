@@ -16,12 +16,12 @@ metadata:
 ## 1. 动作绑定与路由（`src/input/Actions.wang`）
 
 ```wang
-let router = input.RouterNew();
-let mapSlot = input.RouterPush(router, "game");
-let map = router.maps.Get(mapSlot);
-let binding = input.BindKey("J");
-let slot = input.MapBind(map, "attack", binding);
-let changed = input.MapSetBindingScale(map, "attack", slot, 0.75);
+const router = input.RouterNew();
+const mapSlot = input.RouterPush(router, "game");
+const map = router.maps.Get(mapSlot);
+const binding = input.BindKey("J");
+const slot = input.MapBind(map, "attack", binding);
+const changed = input.MapSetBindingScale(map, "attack", slot, 0.75);
 ```
 
 - `RouterPush(router, "游戏")` 创建并持有动作表，返回槽位；用 `router.maps.Get(mapSlot)` 取活动实例。旧的先 `MapNew` 再 `RouterPush(router, map)` 写法需迁移。

@@ -1,0 +1,226 @@
+// Explicit, data-only PSD ingestion. A complete sibling directory is
+// promoted atomically. No project entry, editor extension or shell runs.
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+import "CanvasDraft.wang" as draft;
+import "PanelStorage.wang" as files;
+import "PsdMerge.wang" as merge;
+import "ProjectPaths.wang" as paths;
+import "../../src/ui/PsdReader.wang" as psd;
+import "../../src/ui/PsdCanvas.wang" as convert;
+import "../../src/ui/CanvasAsset.wang" as asset;
+import "../../src/core/PngDecode.wang" as png;
+@Version("1")
+
+fn Fail(reason:string)->json{
+    const reply=Json.Object();Json.Put(reply,"ok",Json.FromBool(false));
+    store.Text(reply,"error",reason);return reply;
+}
+fn Safe(path:string)->bool{
+    if(path=="" || path.Len()>4096 || path.Contains("\\") || path.EndsWith("/")){return false;}
+    for c in path.AsBytes(){if(c<32 || c==127){return false;}}
+    if(host.IsWindows() && paths.Local(path)==""){return false;}
+    return store.Safe(path);
+}
+fn Read(input:string)->bytes{
+    const blob=host.BoundedSnapshot(input,33554432,true,26);
+    if(Ptr.IsNull(blob.data)){
+        return Bytes.New(0);
+    }
+    const data=Bytes.New(blob.size as int32);
+    for i in 0..data.Len(){data[i]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+    Ptr.Free(blob.data);return data;
+}
+fn Write(path:string,raw:bytes)->bool{
+    if(!Safe(path) || !host.Absent(path) || raw.Len()<1 || raw.Len()>16777216){return false;}
+    const data=Ptr.Alloc(raw.Len()+4);if(Ptr.IsNull(data)){return false;}
+    var i:int32=0;
+    while(i+4<=raw.Len()){
+        const value=raw[i]+raw[i+1]*256+raw[i+2]*65536+(raw[i+3] as int64)*16777216;
+        Ptr.StoreI32(Ptr.Add(data,i),value);i+=4;
+    }
+    while(i<raw.Len()){Ptr.StoreI32(Ptr.Add(data,i),raw[i]);i+=1;}
+    const ok=host.ExclusiveBlob(path,data,raw.Len());Ptr.Free(data);
+    return ok;
+}
+pub fn SafeFolder(name:string)->bool{return convert.SafeFolder(name);}
+fn Keys(doc:psd.Document)->List<string>{
+    const keys:List<string> = List.New();
+    for layer in doc.layers{
+        var parent="root";if(layer.parent>=0){parent=keys.Get(layer.parent);}
+        if(layer.persistent){keys.Push("id"+ToString(layer.id));}
+        else if(layer.name.Trim()=="" || layer.name=="Layer "+ToString(layer.id)){keys.Push("");}
+        else{keys.Push("name"+Crypto.Sha256(parent+"\t"+layer.name));}
+    }
+    return keys;
+}
+fn Snapshot(path:string)->string{
+    if(!Safe(path)){return "";}
+    const blob=host.BoundedSnapshot(path,524400,true,1);
+    if(Ptr.IsNull(blob.data)){return "";}
+    const value=host.DecodeText(blob,true);Ptr.Free(blob.data);
+    if(value.AsBytes().Len()!=blob.size){return "";}return value;
+}
+fn VersionImages(out:convert.Result,prefix:string)->string{
+    const lines=out.body.Split("\n");var next:int32=0;
+    for i in 1..lines.Len(){
+        const at=i as int32;const f=lines.Get(at).Split("\t");
+        if(f.Get(0)=="Image"){
+            const file=ToString(next)+".png";
+            f.Set(7,prefix+file);lines.Set(at,f.Join("\t"));next+=1;
+        }
+    }
+    return lines.Join("\n");
+}
+pub fn Import(input:string,destination:string)->json{return Publish(input,destination,false,"");}
+pub fn Reimport(input:string,destination:string)->json{return Publish(input,destination,true,"");}
+pub fn Upgrade(input:string,destination:string,original:string)->json{
+    if(original=="" || !original.ToLower().EndsWith(".psd")){return Fail("Expected an original PSD");}
+    return Publish(input,destination,true,original);
+}
+fn Intact(root:string,folder:string,current:string,state:string)->bool{
+    if(!merge.ValidState(state)){return false;}
+    var budget:int32=16777216;
+    for name in merge.Managed(state,draft.Open(current)){
+        if(!name.StartsWith("assets/"+folder+"/") || !Safe(root+"/"+name)){return false;}
+        const blob=host.BoundedSnapshot(root+"/"+name,16777216,true,1);
+        if(Ptr.IsNull(blob.data)){return false;}
+        const raw=Bytes.New(blob.size as int32);
+        for i in 0..raw.Len(){raw[i as int32]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+        Ptr.Free(blob.data);
+        const img=png.Decode(raw,budget);if(!img.ok){return false;}
+        budget-=img.width*img.height;
+    }
+    return true;
+}
+fn Publish(input:string,destination:string,update:bool,original:string)->json{
+    var src=input;var dst=destination;
+    if(host.IsWindows()){src=store.Path(input);dst=store.Path(destination);}
+    if(!src.ToLower().EndsWith(".psd") || !Safe(src) || !store.File(src) || !host.Safe(src)){
+        return Fail("Expected a regular .psd at a safe absolute path");
+    }
+    if(!Safe(dst)){return Fail("Invalid PSD output path");}
+    const parent=store.Parent(dst);
+    if(!parent.EndsWith("/assets") || !host.Safe(parent) || !host.PlainDirectory(parent)){
+        return Fail("Expected an existing assets directory");
+    }
+    const folder=dst.Substr(parent.Len()+1,dst.Len()-parent.Len()-1);
+    if(!SafeFolder(folder)){return Fail("Choose one ASCII folder using letters, digits, - or _");}
+    const root=store.Parent(parent);const relative="assets/"+folder+"/screen.canvas";
+    const nonce=host.NewRoom();if(nonce.Len()!=32){return Fail("Cannot reserve PSD staging directory");}
+    const rev="r"+nonce.Substr(0,12);
+    var current="";var prior="";var previousHash="";
+    if(!update){
+        if(!host.Absent(dst)){return Fail("Choose a new folder. Use reimport-psd to update an existing import.");}
+    }else{
+        if(!host.PlainDirectory(dst)){return Fail("Expected the original PSD asset folder");}
+        const old=files.ReadCanvas(root,relative);if(!old.ok || old.text==""){return Fail("Cannot open original screen.canvas. "+old.error);}
+        current=old.text;const d=draft.Open(current);const last=merge.Revision(d);
+        if(last==""){
+            if(original=="" || !Safe(original) || !original.ToLower().EndsWith(".psd")){
+                return Fail("Legacy canvas needs reimport-psd INPUT FOLDER --original ORIGINAL.psd");
+            }
+            const base=psd.Read(Read(original));if(base.error!=""){return Fail(base.error);}
+            const converted=convert.Convert(base,folder);if(converted.error!=""){return Fail(converted.error);}
+            const first=merge.Initial(converted.body,Keys(base),rev);if(first.error!=""){return Fail(first.error);}
+            prior=first.state;
+        }else{
+            if(original!=""){return Fail("Canvas already has a PSD baseline");}
+            const record=Snapshot(dst+"/"+last+"/source.bestate");
+            if(record.Len()<66 || record.Substr(64,1)!="\n"){return Fail("PSD revision missing or invalid. Preserve the current canvas");}
+            previousHash=record.Substr(0,64);prior=record.Substr(65,record.Len()-65);
+        }
+    }
+    const raw=Read(src);if(raw.Len()==0){return Fail("Expected a single-link PSD file up to 32 MiB");}
+    const hash=Crypto.Sha256Hex(Crypto.HexEncode(raw));
+    if(update && previousHash==hash && Intact(root,folder,current,prior)){
+        const same=Json.Object();Json.Put(same,"ok",Json.FromBool(true));Json.Put(same,"unchanged",Json.FromBool(true));
+        store.Text(same,"asset",relative);store.Text(same,"canvas",dst+"/screen.canvas");Json.Put(same,"labels",Json.FromI64(0));return same;
+    }
+    const doc=psd.Read(raw);if(doc.error!=""){return Fail(doc.error);}
+    const out=convert.Convert(doc,folder);if(out.error!=""){return Fail(out.error);}
+    const keys=Keys(doc);var merged=merge.Initial(out.body,keys,rev);
+    if(merged.error!=""){return Fail(merged.error);}
+    var target=dst;var stage=parent+"/.be-psd-"+nonce;
+    if(update){
+        merged=merge.Merge(prior,current,VersionImages(out,"assets/"+folder+"/"+rev+"/"),keys,rev);
+        if(merged.error!=""){return Fail(merged.error);}
+        target=dst+"/"+rev;stage=dst+"/.be-psd-"+nonce;
+    }
+    const reason=asset.Decode(merged.body).error;if(reason!=""){return Fail(reason);}
+    if(!Safe(stage) || !host.PlainDirectory(parent) || !host.NewPrivateDirectory(stage)){
+        return Fail("Cannot create private PSD staging directory");
+    }
+    var meta=stage;var ok=true;
+    if(!update){meta=stage+"/"+rev;ok=host.NewPrivateDirectory(meta);}
+    const names=Json.Array();const written:List<string> = List.New();
+    if(ok){
+        for i in 0..out.files.Len(){
+            var leaf=out.files.Get(i);if(update){leaf=ToString(i)+".png";}
+            const path=stage+"/"+leaf;
+            if(!Write(path,out.pngs.Get(i))){ok=false;break;}
+            written.Push(path);if(update){leaf=rev+"/"+leaf;}Json.Push(names,Json.FromString(leaf));
+        }
+    }
+    if(ok){
+        const path=meta+"/source.bestate";ok=Write(path,(hash+"\n"+merged.state).AsBytes());if(ok){written.Push(path);}
+    }
+    if(ok){
+        var path=stage+"/screen.canvas";var body=merged.body;
+        if(update){path=stage+"/previous.bebackup";body=current;}
+        ok=Write(path,body.AsBytes());if(ok){written.Push(path);}
+    }
+    if(!ok || !Safe(stage) || !host.PlainDirectory(stage) || !Safe(target) ||
+       !host.Absent(target) || !host.PublishDirectory(stage,target)){
+        if(Safe(stage) && host.PlainDirectory(stage)){
+            for path in written{if(Safe(path)){host.RemoveStageEntry(path,false);}}
+            if(!update){host.RemoveStageEntry(meta,true);}
+            host.RemoveStageEntry(stage,true);
+        }
+        return Fail("Could not publish PSD revision. The active canvas was not changed");
+    }
+    // Publish immutable textures and metadata first. Only the atomic
+    // compare-and-swap of screen.canvas activates the new revision.
+    if(update){
+        const saved=files.SaveCanvas(root,relative,current,merged.body);
+        if(!saved.ok){return Fail("Reimport did not replace screen.canvas. "+saved.error+" Inactive revision "+rev);}
+    }
+    const reply=Json.Object();Json.Put(reply,"ok",Json.FromBool(true));
+    store.Text(reply,"revision",rev);Json.Put(reply,"updated",Json.FromBool(update));
+    Json.Put(reply,"keptOverrides",Json.FromI64(merged.kept));Json.Put(reply,"added",Json.FromI64(merged.added));
+    Json.Put(reply,"orphaned",Json.FromI64(merged.removed));Json.Put(reply,"keptDeleted",Json.FromI64(merged.skipped));
+    if(update){store.Text(reply,"backup",target+"/previous.bebackup");}
+    store.Text(reply,"destination",dst);store.Text(reply,"canvas",dst+"/screen.canvas");
+    store.Text(reply,"asset","assets/"+folder+"/screen.canvas");
+    Json.Put(reply,"width",Json.FromI64(out.width));Json.Put(reply,"height",Json.FromI64(out.height));
+    Json.Put(reply,"layers",Json.FromI64(doc.layers.Len()));Json.Put(reply,"images",Json.FromI64(out.files.Len()));
+    Json.Put(reply,"labels",Json.FromI64(out.labels));store.Text(reply,"warning",out.warning);
+    Json.Put(reply,"files",names);return reply;
+}
+
+class Job {task:Task;reply:Channel<string>;}
+fn Worker(input:string,destination:string,update:bool,reply:Channel<string>){
+    reply.Send(Json.Stringify(Publish(input,destination,update,"")));
+}
+pub class Session {
+    root:string;source:string;jobs:List<Job>;
+    pub fn Running()->bool{return self.jobs.Len()>0;}
+    pub fn Ready()->bool{return self.Running() && self.jobs.Get(0).task.IsDone();}
+    pub fn Start(root:string,source:string,folder:string)->bool{return self.Begin(root,source,folder,false);}
+    pub fn Begin(root:string,source:string,folder:string,update:bool)->bool{
+        if(self.Running() || root=="" || !source.StartsWith("assets/") || !paths.Fits(source,0) || source.Contains("/.") ||
+           !source.ToLower().EndsWith(".psd") || !SafeFolder(folder)){return false;}
+        self.root=root;self.source=source;
+        const reply:Channel<string> = Channel.Create(1);
+        const task=Task.Launch(Worker,root+"/"+source,root+"/assets/"+folder,update,reply);
+        self.jobs.Push(new Job{task:task,reply:reply});return true;
+    }
+    pub fn Finish()->json{
+        if(!self.Running()){return Fail("No active PSD import");}
+        const job=self.jobs.Get(0);const joined=job.task.Join();job.reply.Close();
+        var result=Fail("PSD import did not complete");
+        if(joined && job.reply.Len()==1){result=Json.Parse(job.reply.Receive());}
+        self.jobs.Clear();return result;
+    }
+}
+pub fn New()->Session{return new Session{root:"",source:"",jobs:List.New()};}

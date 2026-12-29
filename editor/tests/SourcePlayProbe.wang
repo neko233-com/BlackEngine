@@ -1,0 +1,82 @@
+// Run at the checkout root after be editor build. The probe accepts no game
+// paths and only launches the disposable, authored fixture below.
+import os;
+import "../src/Host.wang" as host;
+import "../src/DownloadStore.wang" as store;
+import "../src/SourceTools.wang" as tools;
+import "../src/InstalledStartup.wang" as startup;
+import "../src/PlaySession.wang" as play;
+import "../src/PlayWire.wang" as wire;
+@Version("1")
+
+fn Fixture(root:string,id:string){
+    Assert(store.Safe(root) && store.Ok(Sys.FsMkdir(root)));
+    Assert(store.Ok(Sys.FsMkdir(root+"/assets")) && store.Ok(Sys.FsMkdir(root+"/src")));
+    const names=startup.Files();const files=startup.BlankFiles(id,"Source editor QA\n");
+    for i in 0..names.Len(){
+        const name=names.Get(i as int32);var body=files.Get(i as int32);
+        if(name=="blackengine.project.json"){
+            const meta=Json.Parse(body);store.Text(meta,"gameplay","src/gameplay.wang");body=Json.Stringify(meta);
+        }
+        Assert(store.Ok(Sys.FsWriteTextAtomic(root+"/"+name,body)));
+    }
+    const source=r#"@Version("1")
+pub fn FrameApiVersion()->int64{return 2;}
+pub class Session{
+    poses:List<float64>;tick:int64;
+    fn Update(ticks:int64,keys:int64){
+        self.tick+=ticks;
+        for i in 0..68{self.poses.Set(i as int32,(self.tick+i*keys) as float64);}
+    }
+}
+pub fn start(speed:int64)->Session{
+    const s=new Session{poses:List.New(),tick:0};
+    for i in 0..68{s.poses.Push(0.0);}
+    return s;
+}
+pub fn frame(s:Session,ticks:int64,keys:int64){s.Update(ticks,keys);}
+"#;
+    Assert(store.Ok(Sys.FsWriteTextAtomic(root+"/src/gameplay.wang",source)));
+}
+
+fn Sample(port:wire.Port,seq:int32)->bool{
+    const objects=wire.Stream();objects.Begin(port,false);
+    if(!objects.ok || objects.Take()!=0 || !objects.ok){return false;}
+    const tick=seq*(seq+1)/2;
+    for i in 0..68{if(port.Read(i as int32)!=(tick+i*42) as float64){return false;}}
+    return true;
+}
+
+fn main(){
+    Assert(os.args().Len()==0);
+    const engine=store.Path(os.cwd());const bin=engine+"/build/source-editor";
+    const cli=bin+"/be"+store.Exe();
+    const file=bin+"/bootstrap/"+store.Target()+"/runtime.json";
+    Assert(store.Safe(file) && store.File(file));
+    const lock=Json.Parse(store.Read(file));
+    Assert(store.Str(lock,"schema")=="be.source-tools/1" && tools.Matches(cli,store.Str(lock,"cliSha256")));
+    const id=host.NewRoom();AssertEq(id.Len(),32);
+    const root=engine+"/build/Play QA "+id;
+    Sys.FsGrant("delete");Fixture(root,id);
+    const identity=store.Read(root+"/player.settings.json");
+    const token=id.Substr(0,24);const port=wire.New();Assert(port.Open(token,true));
+    const job=play.StartJob(cli,engine,root,token,"");
+    const start=os.monotonic_ms();var seq:int32=1;
+    while(seq<=3){
+        port.Request(seq,seq,42);
+        while(!port.Ready(seq) && !job.task.IsDone() && os.monotonic_ms()-start<90000){
+            port.Pulse(os.monotonic_ms());Time.SleepMs(10);
+        }
+        if(!port.Ready(seq) || !Sample(port,seq)){break;}
+        seq+=1;
+    }
+    port.Stop();const joined=job.task.Join();port.Close();
+    var issue="Missing Play worker response";
+    if(joined && job.reply.Len()==1){issue=job.reply.Receive();}
+    job.reply.Close();
+    Assert(identity!="" && store.Read(root+"/player.settings.json")==identity);
+    Assert(store.Ok(Sys.FsRemoveAll(root)));
+    if(issue!=""){Panic(issue);}
+    AssertEq(seq,4);
+    Io.Println("Source Play passed 3 frames with 68 poses per frame");
+}

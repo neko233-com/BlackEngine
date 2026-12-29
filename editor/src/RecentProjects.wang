@@ -1,0 +1,175 @@
+// A small per-user MRU. Opening the hub reads metadata only. Forgetting a
+// project never writes to that directory or removes project data.
+import "ProjectLocator.wang" as locator;
+import "Host.wang" as host;
+import "Source.wang" as src;
+@Version("1")
+
+const LIMIT:int32=32;
+const MAX_BYTES:int32=1048576;
+pub class Item {
+    root:string;name:string;demo:string;opened:int64;available:bool;
+    directoryId:string;parentId:string;
+}
+fn Key(path:string)->string{
+    if(host.IsWindows()){return path.ToLower();}
+    return path;
+}
+fn Missing(path:string)->bool{
+    // A disconnected mount, a missing parent or permission trouble is not
+    // proof of deletion. Also keep broken symlinks out of the "missing" case.
+    if(!host.Absent(path)){return false;}
+    return host.IsWindows() || host.LStatKind(path)=="missing";
+}
+fn SameDirectory(path:string,id:string)->bool{
+    if(id!=""){return host.DirectoryIdentity(path)==id;}
+    // Rows saved before directory identities were introduced will acquire
+    // them on the next successful lookup. Avoid guessing on removable media.
+    for prefix in ["/Volumes","/mnt","/media","/run/media"]{
+        if(path==prefix || path.StartsWith(prefix+"/")){return false;}
+    }
+    return true;
+}
+fn Gone(root:string,directoryId:string,parentId:string)->bool{
+    if(!locator.Allowed(root)){return false;}
+    if(locator.Directory(root)){
+        return Missing(root+"/blackengine.project.json") && SameDirectory(root,directoryId);
+    }
+    const parent=locator.Parent(root);
+    if(parent=="/Volumes" || parent=="/mnt" || parent=="/media"){return false;}
+    return locator.Allowed(parent) && locator.Directory(parent) && Missing(root) && SameDirectory(parent,parentId);
+}
+fn Valid(name:string,demo:string)->bool{
+    return name.Trim()!="" && name.Len()<=256 && !name.Contains("\n") && !name.Contains("\r")
+        && (demo=="demo2d" || demo=="demo3d");
+}
+fn StoredId(row:json,key:string)->string{
+    const value=Json.Get(row,key);
+    if(Json.Type(value)!="string"){return "";}
+    const id=Json.AsString(value);
+    if(id.Len()>80){return "";}
+    for c in id.AsBytes(){if((c<48 || c>57) && c!=58 && c!=45){return "";}}
+    return id;
+}
+pub class History {
+    rows:List<Item>;profile:string;error:string;
+
+    fn Add(root:string,name:string,demo:string,opened:int64,directoryId:string,parentId:string){
+        if(self.rows.Len()>=LIMIT || root=="" || !Valid(name,demo) || opened<0){return;}
+        const key=Key(root);
+        for row in self.rows{if(Key(row.root)==key){return;}}
+        if(Gone(root,directoryId,parentId)){return;}
+        const found=locator.Resolve(root);
+        const item=new Item{root:root,name:name,demo:demo,opened:opened,available:false,
+            directoryId:directoryId,parentId:parentId};
+        if(found.error==""){
+            item.available=true;
+            item.name=found.name;item.demo=found.demo;
+            const current=host.DirectoryIdentity(root);
+            if(current!=""){item.directoryId=current;}
+            const parent=locator.Parent(root);
+            if(locator.Allowed(parent)){
+                const owner=host.DirectoryIdentity(parent);
+                if(owner!=""){item.parentId=owner;}
+            }
+        }
+        self.rows.Push(item);
+    }
+    fn Encode()->string{
+        const list=Json.Array();
+        for item in self.rows{
+            const row=Json.Object();
+            Json.Put(row,"root",Json.FromString(item.root));
+            Json.Put(row,"name",Json.FromString(item.name));
+            Json.Put(row,"demo",Json.FromString(item.demo));
+            Json.Put(row,"opened",Json.FromI64(item.opened));
+            if(item.directoryId!=""){Json.Put(row,"directoryId",Json.FromString(item.directoryId));}
+            if(item.parentId!=""){Json.Put(row,"parentId",Json.FromString(item.parentId));}
+            Json.Push(list,row);
+        }
+        const data=Json.Object();
+        Json.Put(data,"format",Json.FromString("be.recent-projects/1"));
+        Json.Put(data,"items",list);
+        return Json.Stringify(data);
+    }
+    fn Decode(text:string,skip:string)->bool{
+        if(!host.ProjectJson(text) || !src.Valid(text) || src.Str(text,"format")!="be.recent-projects/1"){return false;}
+        const list=Json.Get(Json.Parse(text),"items");
+        if(Json.Type(list)!="array" || Json.Len(list)>256){return false;}
+        for i in 0..Json.Len(list){
+            if(self.rows.Len()>=LIMIT){break;}
+            const item=Json.Get(list,"["+ToString(i)+"]");
+            if(Json.Type(item)!="object"){continue;}
+            const root=Json.Get(item,"root");const name=Json.Get(item,"name");
+            const demo=Json.Get(item,"demo");const opened=Json.Get(item,"opened");
+            if(Json.Type(root)!="string" || Json.Type(name)!="string" || Json.Type(demo)!="string" ||
+               Json.Type(opened)!="int"){continue;}
+            const path=locator.Canonical(Json.AsString(root),host.IsWindows());
+            if(path!="" && Key(path)!=skip){
+                self.Add(path,Json.AsString(name),Json.AsString(demo),Json.AsI64(opened),
+                    StoredId(item,"directoryId"),StoredId(item,"parentId"));
+            }
+        }
+        return true;
+    }
+    // Re-read under the lock even when this instance is already populated.
+    // A second editor can open another project while the hub remains visible.
+    fn Sync(root:string,name:string,demo:string,opened:int64)->bool{
+        self.error="";
+        if(!locator.Allowed(self.profile) || !locator.Directory(self.profile)){self.error="profile";return false;}
+        const folder=self.profile+"/BlackEngine";
+        const path=folder+"/recent-projects.json";
+        const gate=host.Lock(path);
+        if(Ptr.IsNull(gate)){self.error="busy";return false;}
+        const ok=self.Locked(folder,path,root,name,demo,opened);
+        host.Release(gate);
+        return ok;
+    }
+    fn Locked(folder:string,path:string,root:string,name:string,demo:string,opened:int64)->bool{
+        const hasDir=!Missing(folder);
+        if(hasDir && !locator.Directory(folder)){self.error="profile";return false;}
+        const exists=hasDir && !Missing(path);
+        const next=Empty(self.profile);
+        if(root!="" && name!=""){next.Add(root,name,demo,opened,"","");}
+        var original="";
+        if(exists){
+            original=locator.Read(path,MAX_BYTES);
+            if(!next.Decode(original,Key(root))){self.error="invalid-history";return false;}
+        }
+        const encoded=next.Encode();
+        if((exists || next.rows.Len()>0) && encoded!=original){
+            if(encoded.AsBytes().Len()>MAX_BYTES || !host.WriteRecentProjects(self.profile,encoded)){
+                self.error="write";
+                // A read-only profile should still show the accessible rows.
+                if(root==""){self.rows=next.rows;}
+                return false;
+            }
+        }
+        self.rows=next.rows;
+        return true;
+    }
+    pub fn Forget(root:string)->bool{
+        const path=locator.Canonical(root,host.IsWindows());
+        return path!="" && self.Sync(path,"","",0);
+    }
+    pub fn Record(root:string,name:string,demo:string,opened:int64)->bool{
+        if(!Valid(name,demo) || opened<0){return false;}
+        const selected=locator.Resolve(root);
+        if(selected.error!=""){return false;}
+        // File associations, a directory pick and a recent row all refer to
+        // one project, even if the optional descriptor is later removed.
+        return self.Sync(selected.root,name,demo,opened);
+    }
+}
+fn Empty(profile:string)->History{
+    return new History{profile:profile,rows:List.New(),error:""};
+}
+pub fn LoadAt(profile:string)->History{
+    const h=Empty(locator.Canonical(profile,host.IsWindows()));
+    h.Sync("","","",0);
+    return h;
+}
+pub fn Load()->History{return LoadAt(locator.Profile());}
+pub fn Remember(root:string,name:string,demo:string)->bool{
+    return Empty(locator.Profile()).Record(root,name,demo,Time.NowMs());
+}

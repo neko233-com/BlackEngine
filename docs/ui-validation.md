@@ -1,5 +1,14 @@
 # UI 2D 验证：超长聊天 + RPG 战斗
 
+## 配装界面、场景交互和混合负载
+
+在根目录用 `be build --entry tests/UiShowcase.wang --out build/ui-showcase` 构建并运行 `build/ui-showcase/blackengine`。检查 `build/shots/ui-loadout.png` 和 `build/shots/ui-world-loadout.png`，两张均为 1920×1080。角色和图标使用仓库已记录授权的现有素材。示例实际切换选中项、渲染 3D 提灯并检查投影命中。
+
+- `be test UiDocument CollectionView LayoutGroup Navigation Sprite2D UiStress PsdReader PsdCanvas` 覆盖绑定、翻译、缩放、滚动复用、模态输入、拾取、混合帧重放和分层导入。
+- `be unit CanvasDraft CanvasGeometry Browser WorkspaceState` 验证手工操作与 JSON 编辑共用同一套坐标、UID、分支、显隐与历史记录。
+- `be ui verify-designer` 在临时工程内通过编辑器命中区域执行点击和文本事件，检查锚点、中文改名、字体样式、撤销、保存与重载。需要本地桌面 GL 上下文，输出 6 张 1080p PNG 和渲染诊断。此测试注入的是已提交文本，不覆盖系统输入法的候选窗口。
+- `be ui verify-mixed` 和 `be spine verify-gpu` 独立记录原生 GPU 数据。UiStress 的静止帧检查只统计绘制准备与缓存复用。实际帧耗时应查原生报告的 benchmarks。
+
 默认视觉验收输出两套 1920 × 1080 图。欧美卡通聊天界面和二次元战斗界面使用[现成 CC0 美术资源](../tests/fixtures/ui/README.md)及 OFL 字体。小尺寸逻辑测试保留位图字形回归，以便独立检查虚拟列表、事件、批次和可重放性。
 
 ## 1. 状态

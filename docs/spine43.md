@@ -20,52 +20,52 @@ import spine;
 @Version("1")
 
 @Test
-fn resident_spine_package() {
+fn ResidentSpinePackage() {
     const raw = Sys.FsReadText("assets/courier.spine.json");
-    const rig = spine.skeleton_load(Json.AsString(Json.Get(raw, "value")));
+    const rig = spine.SkeletonLoad(Json.AsString(Json.Get(raw, "value")));
     if (!rig.ok) { Io.Println(rig.error); }
     Assert(rig.ok);
     AssertEq(rig.skel.bones.Len(), 8);
-    const st = spine.state_new(rig.skel);
-    Assert(spine.state_set_track(st, rig.skel, 0, "walk", 0.0, true, 1.0));
-    Assert(spine.state_sample(st, rig.skel));
-    const first = spine.world_matrix(st.pose, rig.skel, 7).m.Get(1);
-    Assert(spine.state_set_track(st, rig.skel, 0, "walk", 0.3, true, 1.0));
-    Assert(spine.state_sample(st, rig.skel));
-    Assert(first < 0.0 && spine.world_matrix(st.pose, rig.skel, 7).m.Get(1) > 0.0);
+    const st = spine.StateNew(rig.skel);
+    Assert(spine.StateSetTrack(st, rig.skel, 0, "walk", 0.0, true, 1.0));
+    Assert(spine.StateSample(st, rig.skel));
+    const first = spine.WorldMatrix(st.pose, rig.skel, 7).m.Get(1);
+    Assert(spine.StateSetTrack(st, rig.skel, 0, "walk", 0.3, true, 1.0));
+    Assert(spine.StateSample(st, rig.skel));
+    Assert(first < 0.0 && spine.WorldMatrix(st.pose, rig.skel, 7).m.Get(1) > 0.0);
 }
 ```
 
-实际游戏应检查读取与采样结果，加载失败时报告错误而不是依赖测试断言。其他骨架可用 `bone_index` 按名称定位。25D 的 `src/actors.wang` 读取 region，逐帧采样后调用 `pose_update_world`，将姿态用于游戏自己的纹理精灵和 wang-gui OpenGL 场景。这条 GPU 路径不调用库内的软件光栅器。
+实际游戏应检查读取与采样结果，加载失败时报告错误而不是依赖测试断言。其他骨架可用 `BoneIndex` 按名称定位。25D 的 `src/actors.wang` 读取 region，逐帧采样后调用 `PoseUpdateWorld`，将姿态用于游戏自己的纹理精灵和 wang-gui OpenGL 场景。这条 GPU 路径不调用库内的软件光栅器。
 
 ## 从项目文件采样纹理四边形
 
-`bounded_load`、`atlas_load` 和 `regions` 仍由同一个 `import spine;` 提供，不引入文件、窗口或 GPU 依赖。下面是把已读取的两个字符串交给包的例子。**外部工程数据使用 `bounded_load`，不要回退到旧的可信数据入口 `skeleton_load`。**
+`BoundedLoad`、`AtlasLoad` 和 `Regions` 仍由同一个 `import spine;` 提供，不引入文件、窗口或 GPU 依赖。下面是把已读取的两个字符串交给包的例子。**外部工程数据使用 `BoundedLoad`，不要回退到旧的可信数据入口 `SkeletonLoad`。**
 
 ```wang
 fn preview(json_text: string, atlas_text: string) {
-    const loaded = spine.bounded_load(json_text);
+    const loaded = spine.BoundedLoad(json_text);
     if (!loaded.ok) { Io.Println(loaded.error); return; }
-    const sheet = spine.atlas_load(atlas_text);
+    const sheet = spine.AtlasLoad(atlas_text);
     if (!sheet.ok) { Io.Println(sheet.error); return; }
     const rig = loaded.skel;
-    const state = spine.state_new(rig);
-    if (!spine.state_set_track(state, rig, 0, "wave", 0.5, true, 1.0)) {
+    const state = spine.StateNew(rig);
+    if (!spine.StateSetTrack(state, rig, 0, "wave", 0.5, true, 1.0)) {
         Io.Println(state.error);
         return;
     }
-    if (!spine.state_sample(state, rig)) { Io.Println(state.error); return; }
-    const batch = spine.regions(rig, state.pose, sheet);
+    if (!spine.StateSample(state, rig)) { Io.Println(state.error); return; }
+    const batch = spine.Regions(rig, state.pose, sheet);
     if (!batch.ok) { Io.Println(batch.error); return; }
     Io.Println(sheet.page + " quads=" + ToString(batch.items.Len()));
 }
 ```
 
-示例中的 `wave` 来自 [测试骨架](../tests/SpineAtlas.test.wang)。无动画时跳过 `state_set_track`，直接 `state_sample` 得到初始姿态。更新轨道时间后重新采样，再调用 `spine.regions_into(rig, state.pose, sheet, batch)`，返回 `bool`，原位复用 `batch.items` 和 `Quad`；保留前一帧数值时要自行复制。没有共享全局缓存。
+示例中的 `wave` 来自 [测试骨架](../tests/SpineAtlas.test.wang)。无动画时跳过 `StateSetTrack`，直接 `StateSample` 得到初始姿态。更新轨道时间后重新采样，再调用 `spine.RegionsInto(rig, state.pose, sheet, batch)`，返回 `bool`，原位复用 `batch.items` 和 `Quad`；保留前一帧数值时要自行复制。没有共享全局缓存。
 
 ### 两个加载入口的时间轴语义
 
-`bounded_load` 返回 `setup_relative=true` 的骨架。按 [Spine JSON 的 Bone timelines](https://en.esotericsoftware.com/spine-json-format#Bone-timelines)，每条通道先在关键帧间线性插值，然后以骨骼初始局部姿态（setup）为基准计算目标值：
+`BoundedLoad` 返回 `setup_relative=true` 的骨架。按 [Spine JSON 的 Bone timelines](https://en.esotericsoftware.com/spine-json-format#Bone-timelines)，每条通道先在关键帧间线性插值，然后以骨骼初始局部姿态（setup）为基准计算目标值：
 
 | 通道 | 每帧目标值 | 键内省略分量 |
 |---|---|---|
@@ -76,7 +76,7 @@ fn preview(json_text: string, atlas_text: string) {
 
 例如初始 X 为 10、X 缩放为 2，首帧在第 1 秒，平移 X 键值 4、缩放 X 键值 −2。第 0.5 秒仍为 10、2，第 1 秒为 14、−4。再次采样不会累加上一帧。多轨按编号从低到高混合；高轨缺少某通道、通道为空或未到首帧时，保留低轨已采样的值；没有低轨则保留初始姿态。过末帧保持最后的目标值（启用循环时先折回动画时长）。
 
-旧 `skeleton_load` 用于可信的历史项目（含 25D），`setup_relative=false`，继续使用绝对局部关键帧、首帧前钳制和原有矩阵算法。两者不能当成同一份数据的互换入口。`skeleton_to_json` 保留原始键值，不烘焙初始姿态，不写入加载模式；往返时使用原入口。
+旧 `SkeletonLoad` 用于可信的历史项目（含 25D），`setup_relative=false`，继续使用绝对局部关键帧、首帧前钳制和原有矩阵算法。两者不能当成同一份数据的互换入口。`SkeletonToJson` 保留原始键值，不烘焙初始姿态，不写入加载模式；往返时使用原入口。
 
 ### 两种 atlas 写法
 
@@ -103,7 +103,7 @@ cap
 
 ### 输出契约
 
-`regions(skel: Skeleton, pose: Pose, sheet: Sheet) -> Batch` 从当前局部姿态更新世界矩阵，按 slot 顺序输出 `items: List<Quad>`。无附件的 slot 跳过。已有的 `attachment_at` 按皮肤声明顺序取首个匹配；先按 slot 的附件名查找，再按附件 `path` 精确匹配 atlas 区域（省略时用附件 `name`，再回退到附件字典键）。绑定缺失、姿态尺寸不匹配或输出超界时 `ok=false`、`error` 非空、列表清空，不保留部分画面。
+`Regions(skel: Skeleton, pose: Pose, sheet: Sheet) -> Batch` 从当前局部姿态更新世界矩阵，按 slot 顺序输出 `items: List<Quad>`。无附件的 slot 跳过。已有的 `AttachmentAt` 按皮肤声明顺序取首个匹配；先按 slot 的附件名查找，再按附件 `path` 精确匹配 atlas 区域（省略时用附件 `name`，再回退到附件字典键）。绑定缺失、姿态尺寸不匹配或输出超界时 `ok=false`、`error` 非空、列表清空，不保留部分画面。
 
 | Quad 字段 | 含义 |
 |---|---|
@@ -117,11 +117,11 @@ cap
 
 ### 骨骼蒙皮和三角网格
 
-对混排矩形和网格的骨架，将上例的 `regions` / `regions_into` 换为 `surfaces` / `surfaces_into`。调用前用 `state_sample` 或 `pose_reset` 填好局部姿态。批次顺序、源矩形、颜色与错误处理保持不变。每个附件占一项：
+对混排矩形和网格的骨架，将上例的 `Regions` / `RegionsInto` 换为 `Surfaces` / `SurfacesInto`。调用前用 `StateSample` 或 `PoseReset` 填好局部姿态。批次顺序、源矩形、颜色与错误处理保持不变。每个附件占一项：
 
 - `indices` 为空时按四边形画。非空时每三个下标组成一面，按序访问 `points`，使用世界坐标 x/y 与矩形内从左上起的归一化 u/v。此时不要使用中心和半轴。点和下标会随下一次采样被覆盖，`influence(point, boneIndex)` 返回该点的骨骼权重，未绑定返回 0。
 - 受限入口按 [Spine JSON 的 mesh 定义](https://esotericsoftware.com/spine-json-format) 读取 `type: mesh`。普通顶点给出局部 x/y，跟随 slot 骨骼；加权数据按每点影响数和若干组（骨骼编号、局部 x、局部 y、权重）排列。先各自变换到世界坐标再加权。每点最多 8 根不同骨骼，权重和允许与 1 相差 0.001，不额外归一化。
-- 每个数组仍限 512 项，因此普通网格最多 256 点、170 面；权重流含所有计数和元组，可容纳的点更少。仅支持范围 0–1 的 UV，未实现 linkedmesh、deform 时间轴或编辑器 hull/edges 元数据保真。旧 `regions` 遇到 mesh 返回错误；历史 `render` 软件矩形演示跳过 mesh，不代替真实图集路径。
+- 每个数组仍限 512 项，因此普通网格最多 256 点、170 面；权重流含所有计数和元组，可容纳的点更少。仅支持范围 0–1 的 UV，未实现 linkedmesh、deform 时间轴或编辑器 hull/edges 元数据保真。旧 `Regions` 遇到 mesh 返回错误；历史 `Render` 软件矩形演示跳过 mesh，不代替真实图集路径。
 
 ### 受限读取边界
 
@@ -146,8 +146,8 @@ cap
 | attachments | 仅 `type: "region"`：`x`/`y`/`width`/`height`/`rotation`/`scaleX`/`scaleY`/`path`/`color`。旧软件绘制 UV 映射到固定 64×64 逻辑页。 |
 | 动画 | `bones` 下 `translate` / `rotate` / `scale` / `shear`，`linear` 曲线，key time 必须非降。前后关键帧线性插值，首帧前行为与加载入口有关。 |
 | 采样 | 8 条 track；`time`、`loop`（按动画时长取模）、`alpha`（量化到 1/1000 整数定点）；旋转按最短角差混合；低 index 先混合。纯 `(state, time)`，无时钟/随机。 |
-| 矩阵 | 局部 2D 变换写入 `bmath.Mat4`（只读引用），父子累乘用 `bmath.mat4_mul`，结果复制进预分配 `Pose.world`。 |
-| 出图 | 每个 region 两个三角形走最小软件光栅：重心坐标 + UV 采样 + slot/attachment 颜色相乘 + `image.blend`；写入调用方 `image.Image`，`image.frame_hash` 可复现。UI batch 仅支持矩形/glyph，不承载任意三角形，故未走 batch。 |
+| 矩阵 | 局部 2D 变换写入 `bmath.Mat4`（只读引用），父子累乘用 `bmath.Mat4Mul`，结果复制进预分配 `Pose.world`。 |
+| 出图 | 每个 region 两个三角形走最小软件光栅：重心坐标 + UV 采样 + slot/attachment 颜色相乘 + `image.Blend`；写入调用方 `image.Image`，`image.FrameHash` 可复现。UI batch 仅支持矩形/glyph，不承载任意三角形，故未走 batch。 |
 
 ## 显式拒绝（错误文本清晰，不静默忽略）
 
@@ -174,11 +174,11 @@ cap
 
 ## 边界
 
-- 软件绘制的 `atlas_new(64, 64)` 生成测试纹理，不消费 `Sheet`。单页 `.atlas` 读取只输出矩形与几何，不是 PNG 解码器或官方 SDK。25D 自有纹理映射不是通用 atlas 加载实现。
+- 软件绘制的 `AtlasNew(64, 64)` 生成测试纹理，不消费 `Sheet`。单页 `.atlas` 读取只输出矩形与几何，不是 PNG 解码器或官方 SDK。25D 自有纹理映射不是通用 atlas 加载实现。
 - 测试数据是引擎内嵌样例与独立游戏原创骨架。未验证官方示例、完整编辑器导出文件、跨平台 GPU 绘制或长动画性能。
 
-其他公开入口：`skeleton_to_json`、`skeleton_summary`、`bone_index`、`slot_index`、
-`animation_index`、`attachment_at`、`world_matrix`、`alpha_to_fixed`。
+其他公开入口：`SkeletonToJson`、`SkeletonSummary`、`BoneIndex`、`SlotIndex`、
+`AnimationIndex`、`AttachmentAt`、`WorldMatrix`、`AlphaToFixed`。
 
 ## 单页与受限读取复验
 

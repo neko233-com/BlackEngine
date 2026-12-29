@@ -16,16 +16,16 @@ BlackEngine 源码、测试与工具一律用 **Wang**（`*.wang`）。引擎内
 ## 1. 模块与命名
 
 ```wang
-import fs;
-import "../math/Fixed.wang" as fixed;
+import "../packages/wang-fixed/src/lib.wang" as fixed;
 @Version("1")
 
-pub fn NewState() -> State { ... }
+pub fn StartSpeed() -> int64 { return fixed.FromFloat(1.5); }
 ```
 
 - 文件与测试用 PascalCase：`Physics2d.wang`、`SaveCodec.test.wang`。
 - 公共函数 / 类型 / 字段 / 常量用 **PascalCase**（`Get-Wang` 时代的旧 snake_case API 只用于兼容既有导出，不新增）。
-- 局部变量 `let` / `var` 小写驼峰；不可变常量用模块级 `let`；**禁止模块级可变全局**（mutable global）。
+- 局部变量用小写驼峰命名。不可变绑定用 `const`，需要重新赋值时用 `var`。常量可在模块级声明，跨帧可变状态由实例持有。
+- 注解的每一段都用 PascalCase，如 `@Version`、`@Test`、`@Editor.Button`。迁移时同步检查反射查询中的注解名。
 - 受限公开面：`pub fn` / `pub class` 只导出真正需要跨模块使用的内容；内部 helper 不导出。
 - 包命名：二方库 `wang-*`（如 `wang-json`），三方库 `*-wang`；官方引擎库目录用 `BlackEngine-<Name>`，包名小写。
 
@@ -63,7 +63,7 @@ pub fn NewState() -> State { ... }
 ```wang
 @Test
 fn FixedPointRoundTrip() {
-    let a = fixed.FromFloat(1.5);
+    const a = fixed.FromFloat(1.5);
     AssertEq(fixed.ToFloat(a), 1.5);
     Assert(a > fixed.FromFloat(1.0));
 }

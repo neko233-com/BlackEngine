@@ -279,7 +279,7 @@ $libraries=[Collections.Generic.List[object]]::new()
 $publisherHeaderSha256=''
 $timer=[Diagnostics.Stopwatch]::StartNew()
 try{
-    & $git.Source -C $wangRepo archive '--format=tar' "--output=$archive" $releaseCommit
+    & $git.Source --no-replace-objects -C $wangRepo -c core.autocrlf=false archive '--format=tar' "--output=$archive" $releaseCommit
     if($LASTEXITCODE -or !(Test-RegularFile $archive)){throw "Could not archive matching Wang Release source $releaseTag"}
     $tar=Get-Command tar -CommandType Application -ErrorAction SilentlyContinue|Select-Object -First 1
     if(!$tar){throw 'tar is required to materialize the pinned Wang Release source archive'}

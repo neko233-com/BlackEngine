@@ -1,0 +1,132 @@
+import "../src/ProjectLocator.wang" as locator;
+import "../src/InstalledStartup.wang" as startup;
+import "../src/Project.wang" as project;
+import "../src/Host.wang" as host;
+import "../src/Source.wang" as source;
+import "../src/NativeBuild.wang" as build;
+import "../src/NativeTools.wang" as cli;
+@Version("1")
+
+fn Done(result:json){
+    if(!Json.AsBool(Json.Get(result,"ok"))){Panic(Json.Stringify(result));}
+}
+fn LocalRoot()->string{return Json.AsString(Json.Get(Sys.FsRoot(),"value")).Replace("\\","/");}
+fn Fixture()->string{
+    const temp=Sys.FsTempDir("project-selector");Done(temp);
+    Done(Sys.FsSetRoot(Json.AsString(Json.Get(temp,"value"))));
+    const root=LocalRoot();
+    Done(Sys.FsMkdirAll("engine/templates"));
+    Done(Sys.FsWriteTextAtomic("engine/templates/PROJECT-DESKTOP-AGENTS.md","Project authoring guide\n"));
+    return root;
+}
+
+@Test
+fn DescriptorOnlyAddressesSiblingProject(){
+    Assert(locator.Descriptor(startup.ProjectToml()));
+    Assert(locator.Descriptor("# entry\r\n[project]\r\nmanifest='blackengine.project.json'  # local\r\n"));
+    for bad in ["", "[project]\n", "[project]\nmanifest='other.json'", "[project]\nmanifest='../blackengine.project.json'",
+                "[project]\nmanifest=\"blackengine.project.json\"\nexec=\"run\"",
+                "manifest='blackengine.project.json'",startup.ProjectToml()+startup.ProjectToml()]{
+        Assert(!locator.Descriptor(bad));
+    }
+}
+@Test
+fn LocalPathsOnly(){
+    AssertEq(locator.Canonical("/Users/开发/示例 工程/",false),"/Users/开发/示例 工程");
+    AssertEq(locator.Canonical("D:\\用户\\我的 游戏\\project.toml",true),"D:/用户/我的 游戏/project.toml");
+    for bad in ["./Mine","//host/share","/tmp/../other","/a//b","/a/./b","/a\nb","/a\tb","/a\u{0000}b","/a/\"b","/a\\b"]{
+        AssertEq(locator.Canonical(bad,false),"");
+    }
+    for bad in ["C:relative","D:/a/../../b","D:/a/NUL","D:/folder:name","\\\\network\\share","\\\\?\\C:\\repo"]{
+        AssertEq(locator.Canonical(bad,true),"");
+    }
+}
+@Test
+fn OpenFolderAndBothFilesNeverRunsCodeOrChangesIdentity(){
+    const prior=LocalRoot();const root=Fixture();const engine=root+"/engine";const game=root+"/游戏 🌤";
+    const created=locator.CreateKind(engine,game,"demo2d");
+    AssertEq(created.error,"");AssertEq(created.name,"游戏 🌤");AssertEq(created.root,game);
+    const player=locator.Read(game+"/player.settings.json",4096);
+    Assert(source.Str(player,"applicationId").StartsWith("com.neko233.games.g"));
+    const manifest=host.Manifest(game);
+    AssertEq(source.Str(manifest,"template"),"demo2d");
+    AssertEq(locator.Read(game+"/project.toml",4096),startup.ProjectToml());
+    Done(Sys.FsWriteTextAtomic(game+"/src/main.wang","fn main() \{Sys.FsWriteTextAtomic(\"opened\",\"bad\");Panic(\"never execute\");}"));
+    for path in [game+"/",game+"/project.toml",game+"/blackengine.project.json"]{
+        const choice=locator.Inspect(path);AssertEq(choice.error,"");AssertEq(choice.root,game);
+        AssertEq(choice.demo,"demo2d");AssertEq(LocalRoot(),root);
+        AssertEq(cli.Project(path),game);
+        const p=project.Open(path,engine);
+        AssertEq(p.root,game);AssertEq(p.name,created.name);AssertEq(p.demo,"demo2d");
+        AssertEq(p.scene.path,"assets/main.scene");AssertEq(LocalRoot(),game);
+        Done(Sys.FsSetRoot(root));
+        AssertEq(locator.Read(game+"/player.settings.json",4096),player);
+        AssertEq(host.Manifest(game),manifest);Assert(host.Absent(game+"/opened"));
+    }
+    AssertEq(locator.Create(engine,game).error,"exists");
+    AssertEq(locator.Read(game+"/player.settings.json",4096),player);
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn ExplicitCreationIsExclusiveAndLegacyFoldersStayReadOnly(){
+    const prior=LocalRoot();const root=Fixture();const engine=root+"/engine";const game=root+"/Demo";
+    AssertEq(build.Create(engine,game),"");AssertEq(locator.Inspect(game+"/project.toml").error,"");
+    Assert(build.Create(engine,game)!="");
+    AssertEq(locator.Create(engine,engine+"/Inside").error,"invalid-path");
+    AssertEq(locator.Create(engine,root+"/missing/Inside").error,"unavailable");
+    Done(Sys.FsMkdir(root+"/Existing"));
+    AssertEq(locator.Create(engine,root+"/Existing").error,"exists");
+    Assert(host.Absent(root+"/Existing/project.toml"));
+    Done(Sys.FsRename(game+"/project.toml",game+"/saved.entry"));
+    AssertEq(locator.Inspect(game).error,"");AssertEq(locator.Inspect(game+"/blackengine.project.json").error,"");
+    AssertEq(locator.Inspect(game+"/project.toml").error,"invalid-toml");
+    Assert(host.Absent(game+"/project.toml"));
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn ErrorsReturnToTheHubWithoutMovingTheFilesystemRoot(){
+    const prior=LocalRoot();const root=Fixture();const game=root+"/Probe";
+    AssertEq(locator.Create(root+"/engine",game).error,"");
+    Done(Sys.FsWriteTextAtomic(game+"/project.toml","[project]\nmanifest = \"../blackengine.project.json\"\n"));
+    AssertEq(locator.Inspect(game+"/project.toml").error,"invalid-toml");
+    Done(Sys.FsWriteTextAtomic(game+"/assets/main.scene","invalid data"));
+    AssertEq(locator.Inspect(game).error,"invalid-scene");AssertEq(LocalRoot(),root);
+    Done(Sys.FsWriteTextAtomic(game+"/game.settings.json","invalid data"));
+    AssertEq(locator.Inspect(game).error,"invalid-settings");AssertEq(LocalRoot(),root);
+    Done(Sys.FsRename(game+"/src/main.wang",game+"/src/other.wang"));
+    AssertEq(locator.Inspect(game).error,"invalid-entry");AssertEq(LocalRoot(),root);
+    Done(Sys.FsSetRoot(prior));
+}
+
+@Test
+fn InvalidEscapesReturnErrorsAndCanBeRepairedInPlace(){
+    const prior=LocalRoot();const root=Fixture();const game=root+"/Repaired";
+    AssertEq(locator.Create(root+"/engine",game).error,"");
+    const entry=game+"/project.toml";
+    const meta=game+"/blackengine.project.json";
+    const settings=game+"/game.settings.json";
+    const scene=game+"/assets/main.scene";
+    for file in [meta,settings,scene]{
+        const original=locator.Read(file,1048576);
+        var expected="invalid-project";var token="Repaired";
+        if(file==settings){expected="invalid-settings";}
+        if(file==scene){expected="invalid-scene";token="Ground";}
+        for malformed in [r#"bad\q"#,r#"bad\uD800"#]{
+            const body=original.Replace(token,malformed);
+            Assert(body!=original);
+            Done(Sys.FsWriteTextAtomic(file,body));
+            AssertEq(locator.Inspect(entry).error,expected);
+            AssertEq(locator.Read(file,1048576),body);
+            AssertEq(LocalRoot(),root);
+        }
+        Done(Sys.FsWriteTextAtomic(file,original));
+        AssertEq(locator.Inspect(entry).error,"");
+    }
+    const broken=Bytes.New(4096);
+    for i in 0..4096{broken.Set(i as int32,128);}
+    Done(Sys.FsWriteByteBuf(entry,broken));
+    AssertEq(locator.Inspect(entry).error,"invalid-toml");
+    Done(Sys.FsWriteTextAtomic(entry,startup.ProjectToml()));
+    AssertEq(locator.Inspect(entry).root,game);
+    Done(Sys.FsSetRoot(prior));
+}

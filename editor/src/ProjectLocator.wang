@@ -1,0 +1,159 @@
+// Project selection is a data-only operation. The TOML entry points to the
+// sibling manifest. Neither a second root nor a command can be supplied.
+import "Host.wang" as host;
+import "InstalledStartup.wang" as startup;
+import "Models.wang" as models;
+import "ProjectPaths.wang" as limits;
+import "Source.wang" as src;
+import os;
+@Version("1")
+
+pub class Selection {
+    root:string;name:string;demo:string;error:string;
+}
+fn Fail(code:string)->Selection{
+    return new Selection{root:"",name:"",demo:"",error:code};
+}
+pub fn Profile()->string{
+    var home=host.Getenv("HOME");
+    if(host.IsWindows()){home=host.Getenv("USERPROFILE").Replace("\\","/");}
+    if(!Allowed(home) || !Directory(home)){return "";}
+    return home;
+}
+pub fn DefaultFolder()->string{
+    const home=Profile();
+    if(home==""){return "";}
+    const projects=home+"/BlackEngine/Projects";
+    if(Directory(projects)){return projects;}
+    return home;
+}
+pub fn Allowed(path:string)->bool{
+    if(path==""){return false;}
+    if(host.Getenv("WANG_SANDBOX")==""){return true;}
+    const result=Sys.FsRoot();
+    if(!Json.AsBool(Json.Get(result,"ok"))){return false;}
+    var base=Json.AsString(Json.Get(result,"value")).Replace("\\","/");
+    var candidate=path;
+    if(host.IsWindows()){
+        if(base.StartsWith("//?/")){base=base.Substr(4,base.Len()-4);}
+        base=base.ToLower();candidate=candidate.ToLower();
+    }
+    if(base==""){return false;}
+    return candidate==base || candidate.StartsWith(base+"/") || (base.EndsWith("/") && candidate.StartsWith(base));
+}
+pub fn Parent(path:string)->string{
+    const parts=path.Split("/");
+    const n=path.Len()-parts.Get(parts.Len()-1).Len()-1;
+    if(n<=0){return "";}
+    return path.Substr(0,n);
+}
+pub fn Label(path:string)->string{
+    const parts=path.Split("/");return parts.Get(parts.Len()-1);
+}
+pub fn Canonical(path:string,windows:bool)->string{
+    var p=path;
+    if(windows){p=p.Replace("\\","/");}
+    if(p.EndsWith("/") && p.Len()>1){p=p.Substr(0,p.Len()-1);}
+    if(p.Len()<2 || p.Contains("//") || p.Contains("..") || p.Contains("/./") || p.EndsWith("/.") ||
+       p.Contains("\"") || p.Contains("\\") || p.EndsWith("/") || p.Trim()!=p){return "";}
+    if(windows){
+        if(limits.Local(p)=="" || limits.Units(p)>32512){return "";}
+    }else if(!p.StartsWith("/") || p.Contains(":") || p.AsBytes().Len()>4000){return "";}
+    for c in p.AsBytes(){if(c<32 || c==127){return "";}}
+    return p;
+}
+pub fn Directory(path:string)->bool{
+    if(Canonical(path,host.IsWindows())!=path || path==""){return false;}
+    if(host.IsWindows()){return host.Safe(path) && host.PlainDirectory(path);}
+    return host.PhysicalPath(path,"dir");
+}
+fn File(path:string)->bool{
+    if(host.IsWindows()){return host.Safe(path) && !host.PlainDirectory(path);}
+    return host.LStatKind(path)=="file" && host.LStatNlink(path)==1;
+}
+pub fn Read(file:string,limit:int64)->string{
+    const b=host.BoundedSnapshot(file,limit,true,1);
+    if(Ptr.IsNull(b.data)){return "";}
+    const text=host.DecodeText(b,true);
+    Ptr.Free(b.data);
+    if(text.AsBytes().Len()!=b.size){return "";}
+    return text;
+}
+pub fn Descriptor(text:string)->bool{
+    if(text=="" || text.AsBytes().Len()>4096){return false;}
+    var table=false;var seen=false;
+    for row in text.Split("\n"){
+        const line=row.Split("#").Get(0).Trim();
+        if(line==""){continue;}
+        if(line=="[project]" && !table){table=true;continue;}
+        const pair=line.Split("=");
+        if(!table || seen || pair.Len()!=2 || pair.Get(0).Trim()!="manifest"){return false;}
+        const value=pair.Get(1).Trim();
+        if(value!="\"blackengine.project.json\"" && value!="'blackengine.project.json'"){return false;}
+        seen=true;
+    }
+    return seen;
+}
+// One path resolver for be editor open, the native picker, and --project.
+// A missing optional descriptor does not change an existing JSON project.
+pub fn Resolve(path:string)->Selection{
+    const selection=Canonical(path,host.IsWindows());
+    if(selection==""){return Fail("invalid-path");}
+    if(!Allowed(selection)){return Fail("outside-sandbox");}
+    var file=Label(selection);
+    if(host.IsWindows()){file=file.ToLower();}
+    if(host.PlainDirectory(selection)){file="";}
+    var root=selection;
+    if(file=="project.toml" || file=="blackengine.project.json"){root=Parent(selection);}
+    if(root==""){return Fail("invalid-path");}
+    if(!Allowed(root)){return Fail("outside-sandbox");}
+    if(!Directory(root)){return Fail("unavailable");}
+    if(file=="project.toml" && !Descriptor(Read(selection,4096))){return Fail("invalid-toml");}
+    const meta=host.Manifest(root);
+    if(!src.Valid(meta) || src.Str(meta,"format")!="blackengine.project/1"){return Fail("invalid-project");}
+    const name=src.Str(meta,"name");const demo=src.Str(meta,"template");
+    if(name.Trim()=="" || name.Len()>256 || name.Contains("\n") || name.Contains("\r") ||
+       (demo!="demo2d" && demo!="demo3d") || src.Str(meta,"entry")!="src/main.wang" ||
+       src.Str(meta,"graph")!="assets/game.graph.json"){return Fail("invalid-project");}
+    if(!Directory(root+"/src") || !Directory(root+"/assets") || !File(root+"/assets/game.graph.json") ||
+       !File(root+"/src/main.wang") || host.GameplayPath(root,meta)=="invalid"){return Fail("invalid-entry");}
+    return new Selection{root:root,name:name,demo:demo,error:""};
+}
+pub fn Inspect(path:string)->Selection{
+    const item=Resolve(path);
+    if(item.error!=""){return item;}
+    const root=item.root;
+    const game=Read(root+"/game.settings.json",16384);
+    if(game.Len()>4096 || !host.ProjectJson(game) || !src.GameOk(game)){return Fail("invalid-settings");}
+    const scene=host.CurrentScene(root);
+    if(scene==""){return Fail("invalid-scene");}
+    const data=Read(root+"/"+scene,1048576);
+    if(!host.ProjectJson(data)){return Fail("invalid-scene");}
+    // Models with GUIDs use the project-scoped asset index. Restore the
+    // caller's root so a failed selection cannot affect the next attempt.
+    const previous=Sys.FsRoot();
+    if(!Json.AsBool(Json.Get(previous,"ok")) || !Json.AsBool(Json.Get(Sys.FsSetRoot(root),"ok"))){return Fail("unavailable");}
+    const library=models.Empty();
+    const ok=models.Prepare(library,root,data,true);
+    models.Release(library);
+    if(!Json.AsBool(Json.Get(Sys.FsSetRoot(Json.AsString(Json.Get(previous,"value"))),"ok"))){return Fail("unavailable");}
+    if(!ok){return Fail("invalid-scene");}
+    return item;
+}
+pub fn CreateKind(engine:string,path:string,demo:string)->Selection{
+    const out=Canonical(path,host.IsWindows());
+    if(out=="" || engine=="" || (demo!="demo2d" && demo!="demo3d")){return Fail("invalid-path");}
+    const name=Label(out);const parent=Parent(out);
+    const dest=out.ToLower();const install=engine.Replace("\\","/").ToLower();
+    if(name.Len()>80 || name.Trim()!=name || name=="" || name.ToLower()=="project.toml" || name.ToLower()=="blackengine.project.json" ||
+       dest==install || dest.StartsWith(install+"/") || install.StartsWith(dest+"/")){return Fail("invalid-path");}
+    if(!Allowed(out)){return Fail("outside-sandbox");}
+    if(!Directory(parent)){return Fail("unavailable");}
+    if(!host.Absent(out)){return Fail("exists");}
+    const guide=Read(engine+"/templates/PROJECT-DESKTOP-AGENTS.md",65536);
+    const id=host.NewRoom();
+    if(guide=="" || id.Len()!=32){return Fail("create-failed");}
+    if(!host.PublishProject(parent,name,startup.Files(),startup.NamedFiles(id,guide,name,demo))){return Fail("create-failed");}
+    return new Selection{root:out,name:name,demo:demo,error:""};
+}
+pub fn Create(engine:string,path:string)->Selection{return CreateKind(engine,path,"demo3d");}

@@ -88,13 +88,13 @@ try {
         if (![IO.File]::Exists("$bin/PackageInspect$ext")) {throw 'Missing installed PackageInspect'}
         $snapshot=Get-ProjectTestInventory $project
         $list=& $be package list | ConvertFrom-Json
-        if (!$list.ok -or 'tween' -cnotin $list.packages.alias -or 'wjson' -cnotin $list.packages.alias) {
+        if (!$list.ok -or 'input' -cnotin $list.packages.alias -or 'tween' -cnotin $list.packages.alias -or 'wjson' -cnotin $list.packages.alias) {
             throw 'Incomplete installed package catalog'
         }
-        $plan=& $be package plan $project tween | ConvertFrom-Json
-        if (!$plan.ok -or $plan.lockVerified -or $plan.cacheVerified -or ($plan.lockOrder -join ',') -cne 'tween,wjson' -or
-            $plan.dependencyToml -cnotmatch '(?m)^tween = ' -or $plan.lockCandidate -cnotmatch 'name = "wjson"') {
-            throw 'Expected an offline tween plan with the wjson dependency and no installed lock or cache'
+        $plan=& $be package plan $project input | ConvertFrom-Json
+        if (!$plan.ok -or $plan.lockVerified -or $plan.cacheVerified -or ($plan.lockOrder -join ',') -cne 'input,wjson' -or
+            $plan.dependencyToml -cnotmatch '(?m)^input = ' -or $plan.lockCandidate -cnotmatch 'name = "wjson"') {
+            throw 'Expected an offline input plan with the wjson dependency and no installed lock or cache'
         }
         if ((Get-ProjectTestInventory $project) -cne $snapshot) {throw 'Package preview changed the project'}
     } finally { Pop-Location }

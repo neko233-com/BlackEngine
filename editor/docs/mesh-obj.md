@@ -1,13 +1,13 @@
 # 编辑器 OBJ 几何导入
 
-[MeshObj.wang](../src/MeshObj.wang) 直接解析 Wavefront OBJ 文本，无需引擎包或图形后端。宿主读取文件后调用 `decode(text)`，返回 [mesh_data.Mesh](../src/MeshData.wang)。调用者应先检查 `ok`。若解析失败，`error` 给出原因，记录错误附带从 1 开始的行号，两组几何数组都为空。
+[MeshObj.wang](../src/MeshObj.wang) 直接解析 Wavefront OBJ 文本，无需引擎包或图形后端。宿主读取文件后调用 `Decode(text)`，返回 [mesh_data.Mesh](../src/MeshData.wang)。调用者应先检查 `ok`。若解析失败，`error` 给出原因，记录错误附带从 1 开始的行号，两组几何数组都为空。
 
 ```wang
 import "MeshObj.wang" as obj;
 @Version("1")
 
 fn example()->bool{
-    const mesh=obj.decode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n");
+    const mesh=obj.Decode("v 0 0 0\nv 1 0 0\nv 0 1 0\nf -3 -2 -1\n");
     return mesh.ok && mesh.indices.Len()==3;
 }
 ```

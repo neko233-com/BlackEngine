@@ -1,5 +1,7 @@
 # BlackEngine project
 
+- Follow the current Wang specification. Declare immutable bindings with `const`, mutable bindings with `var`, and write each annotation segment in PascalCase, including `@Version`, `@Test` and `@Editor.Button`. Use the GUI release tag and locked commit reviewed with the engine.
+
 - Follow the system UI language on startup unless the player has chosen a language. Localize window titles, menus, hints, controls and results. Include Simplified Chinese, Traditional Chinese and English, declare a fallback, and check font coverage.
 
 - Optional Framework233: use only the explicitly installed vendor/Framework233-BlackEngine copy. Code Live also watches that copy; compatible method edits can preserve the running session. Stop preview before an upgrade. Never overwrite local edits, treat remote code as an asset, or modify the upstream repository. See docs/project-framework.md in the engine.

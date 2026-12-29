@@ -12,7 +12,7 @@
 | 规范 | 落实方式 |
 |---|---|
 | 定点优先 | 位置/速度/尺寸/角度/接触/流形/统计全部 `int64` **Q16.16**（`FixedScaleOf() = 65536`）。`float64` 只在 Component prop bag 边界出现一次并立即转成定点；不参与模拟决策。 |
-| tick 唯一时间源 | `Step(world, dt_ticks)` 是唯一推进入口；不读墙钟、不读随机源。同初始状态 + 同 tick 序列 = 同像素/同 `frame_hash`。 |
+| tick 唯一时间源 | `Step(world, dt_ticks)` 是唯一推进入口；不读墙钟、不读随机源。同初始状态 + 同 tick 序列 = 同像素/同 `FrameHash`。 |
 | 帧率解耦 | 物理只吃固定 `dt_ticks`。渲染循环自己维护 accumulator，`alpha` 喂给 `WorldSampleInto` / `WorldDrawInterp` 在相邻快照间插值。**可变帧 dt（秒）绝不进入 Step**。 |
 | 按语义选 dt | API 名区分 `dt_ticks`（Step）与 `alpha`（渲染插值，Q16.16）；没有隐式秒→tick 转换。动画/UI/Tween 的可变 dt 与本模块无关。 |
 | 帧同步 / 状态同步 / 单机 | `WorldRecord` + `Step` = 输入重放；`Rollback` + `SnapshotCompare` = 状态快照对账；alpha 插值 = 状态同步渲染；单机 = dt=1 的回放特例。 |
@@ -30,7 +30,7 @@ pdbg.WorldRecord(world, fixedScene);        // 从物理世界导出 Q16.16 快�
 pdbg.Step(world, 1);                        // 唯一时间源：推进 1 tick
 pdbg.Rollback(world, 0);                    // 回滚任意 tick
 
-const img = image.image_new(96, 72);
+const img = image.ImageNew(96, 72);
 const stats = pdbg.StatsNew();
 pdbg.WorldDraw(world, img,
     pdbg.ViewNew(pdbg.FixedFromUnits(-4), pdbg.FixedFromUnits(-3),
@@ -38,14 +38,14 @@ pdbg.WorldDraw(world, img,
     pdbg.Cam3DNew(800, 80),
     pdbg.ScratchNew(16), stats);
 pdbg.PhysicsDebugSavePng(img, "build/shots/physics-debug.png");
-const h = image.frame_hash(img);              // 双端一致的可复制验收数字
+const h = image.FrameHash(img);              // 双端一致的可复制验收数字
 ```
 
 渲染循环（60/120/144/240 Hz、可变刷新率、VSync）应改用插值入口：
 
 ```Wang
 const sample = pdbg.RenderSampleNew();        // 复用，不在每帧新建
-// accumulator += dt_seconds; while accumulator >= fixed_tick { Step(world, 1); accumulator -= fixed_tick; }
+// accumulator += dt_seconds; while (accumulator >= fixed_tick) { Step(world, 1); accumulator -= fixed_tick; }
 const alpha = pdbg.FixedFromF64(accumulator / fixed_tick); // Q16.16, 自动 clamp 0..1
 pdbg.WorldDrawInterp(world, img, alpha, view, cam3d, scratch, stats, sample);
 ```
@@ -87,7 +87,7 @@ cursor**，也不把可变 dt 喂进物理。`WorldDraw` 画出左半幅 2D 俯�
 - `SnapshotCompare(a,b)` / `DiffText` / `DiffEqualZero`：逐字段定点比较，输出确定性差异。
 - `WorldEventAdd` / `WorldEventsText`：事件稳定排序，双跑逐字节一致。
 - `WorldHash(w)`：tick、cursor、全部定点快照与事件的确定性 FNV。**这是 NetSync 对账数字**：
-  两台本机 editor 实例跑同一输入序列，比较 `WorldHash` 与 PNG `frame_hash` 即可证明一致。
+  两台本机 editor 实例跑同一输入序列，比较 `WorldHash` 与 PNG `FrameHash` 即可证明一致。
 - `WorldText(w)`：`tick / cursor / frames / events / bodies / rejected` 一行摘要。
 
 ## 4. Stats
@@ -99,10 +99,10 @@ cursor**，也不把可变 dt 喂进物理。`WorldDraw` 画出左半幅 2D 俯�
 ## 5. Component / Prefab / Animator 接线（“挂上去就能用”）
 
 - `PhysicsComponentBridge`：`BridgeAttach` / `BridgeDetach` / `BridgeBodyOf` / `BridgeEntityOf`
-  保存显式 `entity → body` 映射。`BridgeSyncFromRegistry` **只读**调用 `reg_get` /
-  `prop_count` / `prop_name` / `prop_f64`，float64 在边界转 Q16.16 写入 `BodyTransform`；
+  保存显式 `entity → body` 映射。`BridgeSyncFromRegistry` **只读**调用 `RegGet` /
+  `PropCount` / `PropName` / `PropF64`，float64 在边界转 Q16.16 写入 `BodyTransform`；
   不 tick、不写回。
-- Prefab：`BridgeAttachPrefab` 用 `instance_find` 把模板 local id 解析成实例 live id；
+- Prefab：`BridgeAttachPrefab` 用 `InstanceFind` 把模板 local id 解析成实例 live id；
   `BridgeCloneForInstance` 复用同一 body id 映射到另一实例。无全局可变。
 - `AnimatorBridgeSample` / `AnimatorBridgeSetCapsule` 把 Animator root 位移与胶囊参数变成
   定点 `KinematicTarget`；真实 kinematic body 写回 **[planned]**。

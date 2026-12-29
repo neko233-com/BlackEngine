@@ -1,103 +1,170 @@
 // Explicit project actions only. No shell interpolation or implicit Git at startup.
 import os;
+import "Vcs.wang" as vcs;
+import "VcsGit.wang" as git;
 import "NativeTools.wang" as cli;
 import "NativeBuild.wang" as build;
 import "DownloadStore.wang" as store;
 import "Host.wang" as host;
 @Version("1")
 fn Git(root:string,args:List<string>,conflicts:bool)->string{
-    const argv:List<string> = ["--no-pager","--literal-pathspecs","-c","core.fsmonitor=false","-c","core.quotePath=false","-c","credential.interactive=false"];
-    for arg in args{argv.Push(arg);}
-    var program="/usr/bin/git";
-    if(host.IsWindows()){program=store.Path(host.Getenv("ProgramFiles"))+"/Git/cmd/git.exe";}
-    const r=Sys.Exec(program,argv,root);
-    if(Json.Type(Json.Get(r,"code"))!="int"){cli.Fail("Git is not installed");return "";}
-    const code=Json.AsI64(Json.Get(r,"code"));
-    if(code!=0 && !(conflicts && code==1)){cli.Fail("Git command failed. Check the repository, ref or credentials.");return "";}
-    return store.Str(r,"stdout");
+    const r=git.Exec(root,args);
+    if(git.Code(r)!=0 && !(conflicts && git.Code(r)==1)){cli.Fail(git.Failure(r));return "";}
+    return git.Output(r);
+}
+fn Outcome(process:json)->json{
+    if(git.Code(process)!=0){return vcs.Error(git.Failure(process));}
+    const result=cli.Result();store.Text(result,"output",git.Output(process));return result;
 }
 fn State(root:string,path:string)->string{
-    const listing=Git(root,["ls-files","--unmerged","--",path],false);
-    if(listing==""){cli.Fail("No conflict at this path");return "";}
+    const list=git.Exec(root,["ls-files","--unmerged","--",path]);
+    if(git.Code(list)!=0 || git.Output(list)==""){return "";}
     const rows:List<string> = List.New();
-    for line in listing.Trim().Split("\n"){
+    for line in git.Output(list).Trim().Split("\n"){
         const fields=line.Split("\t").Get(0).Split(" ");
-        if(fields.Len()!=3 || (fields.Get(0)!="100644" && fields.Get(0)!="100755")){cli.Fail("Unsupported Git entry");return "";}
+        if(fields.Len()!=3 || (fields.Get(0)!="100644" && fields.Get(0)!="100755")){return "";}
         rows.Push(fields.Get(2)+" "+fields.Get(0)+" "+fields.Get(1));
     }
     const hash=store.Digest(root+"/"+path).ToUpper();
+    if(hash=="" && !host.Absent(root+"/"+path)){return "";}
     return Crypto.Sha256(path+"\n"+hash+"\n"+rows.Join("\n"));
 }
-fn Side(root:string,path:string,n:string)->string{
+fn Side(root:string,path:string,n:string,present:bool)->string{
     const rev=":"+n+":"+path;
-    if(Git(root,["ls-files","--unmerged","--",path],false).Contains(" "+n+"\t")){
-        const length=Git(root,["cat-file","-s",rev],false).Trim().ToI64();
-        if(length>262144){return "";}
-        return Git(root,["cat-file","blob",rev],false);
-    }
-    return "";
+    if(!present){return "";}
+    const size=git.Exec(root,["cat-file","-s",rev]);
+    if(git.Code(size)!=0 || git.Output(size).Trim().ToI64()>262144){return "\0";}
+    const blob=git.Exec(root,["cat-file","blob",rev]);
+    if(git.Code(blob)!=0){return "\0";}
+    return git.Output(blob);
 }
-pub fn Run(args:List<string>){
-    const action=cli.Arg(args,1).ToLower();const root=cli.Project(cli.Arg(args,2));
-    const value=cli.Arg(args,3);
-    if(store.Path(Git(root,["rev-parse","--show-toplevel"],false).Trim())!=root){cli.Fail("Open the Git repository root");return;}
-    const r=cli.Result();store.Text(r,"action",action);
-    if(action=="status"){
-        store.Text(r,"status",Git(root,["status","--short","--branch","--untracked-files=normal"],false));
-        const text=Git(root,["status","--porcelain=v1","--no-renames","--untracked-files=normal"],false);
-        const paths=Json.Array();const conflicts=Json.Array();
-        for line in text.Split("\n"){
-            if(line.Len()<4){continue;}
-            const state=line.Substr(0,2);const name=line.Substr(3,line.Len()-3);
-            if(name.StartsWith("\"")){continue;}
-            const item=Json.Object();store.Text(item,"state",state);store.Text(item,"path",name);Json.Push(paths,item);
-            if(state.Contains("U") || state=="AA" || state=="DD"){Json.Push(conflicts,Json.FromString(name));}
-        }
-        Json.Put(r,"paths",paths);Json.Put(r,"conflicts",conflicts);
-    }else if(action=="fetch" || action=="push"){
-        const argv:List<string> = [action];if(action=="fetch"){argv.Push("--no-tags");}
-        store.Text(r,"output",Git(root,argv,false));
-    }else if(action=="commit"){
-        if(value.Trim()==""){cli.Fail("Commit message required");return;}
-        store.Text(r,"output",Git(root,["commit","--message",value],false));
-    }else if(action=="merge"){
-        const rev=Git(root,["rev-parse","--verify","--end-of-options",value+"^\{commit}"],false).Trim();
-        if(!cli.Hex(rev,40) && !cli.Hex(rev,64)){cli.Fail("Invalid merge ref");return;}
-        store.Text(r,"output",Git(root,["merge","--no-edit","--",rev],true));
+fn ResultFile(token:string)->string{return ".git/blackengine-result-"+token+".tmp";}
+fn InvalidText(value:string)->bool{return value.Contains("\0") || value.Contains("�");}
+fn Preview(root:string,path:string)->json{
+    const token=State(root,path);
+    if(token==""){return vcs.Error("No supported conflict at this path.");}
+    // A missing stage means deletion. An empty blob is still a real file.
+    const listing=git.Exec(root,["ls-files","--unmerged","--",path]);
+    if(git.Code(listing)!=0){return vcs.Error(git.Failure(listing));}
+    const stages=git.Output(listing);
+    const mine=stages.Contains(" 2\t");const incoming=stages.Contains(" 3\t");
+    if(!mine && !incoming){return vcs.Error("Conflict changed. Reopen the preview.");}
+    const ours=Side(root,path,"2",mine);const theirs=Side(root,path,"3",incoming);
+    const file=root+"/"+path;var body="";
+    if(!host.Absent(file)){
+        const data=Sys.FsReadHexLimited(file,262144);
+        if(!store.Ok(data)){body="\0";}else{body=Crypto.HexDecode(store.Str(data,"value"));}
+    }
+    if(State(root,path)!=token){return vcs.Error("Conflict changed. Reopen the preview.");}
+    const result=cli.Result();
+    store.Text(result,"path",path);store.Text(result,"token",token);
+    store.Text(result,"resultFile",ResultFile(token));store.Text(result,"mergeError","");
+    vcs.Flag(result,"oursExists",mine);vcs.Flag(result,"theirsExists",incoming);
+    if(InvalidText(ours) || InvalidText(theirs) || InvalidText(body)){
+        store.Text(result,"kind","binary");
     }else{
-        const file=root+"/"+value;
-        if(!cli.Relative(value) || !store.Safe(file)){cli.Fail("Unsafe repository path");return;}
-        if(action=="diff"){store.Text(r,"diff",Git(root,["diff","--no-ext-diff","--no-textconv","HEAD","--",value],false));}
-        else if(action=="stage"){Git(root,["add","--",value],false);}
-        else if(action=="preview"){
-            const token=State(root,value);
-            const ours=Side(root,value,"2");const theirs=Side(root,value,"3");
-            var kind="text";
-            if(ours=="" && theirs==""){kind="binary";}
-            store.Text(r,"path",value);store.Text(r,"token",token);store.Text(r,"kind",kind);
-            store.Text(r,"ours",ours);store.Text(r,"theirs",theirs);store.Text(r,"result",store.Read(file));
-            store.Text(r,"mergeError","");
-        }else if(action=="resolve"){
-            const choice=cli.Arg(args,4);const token=cli.Arg(args,5);
-            if(token=="" || State(root,value)!=token){cli.Fail("Conflict changed. Reopen the preview.");return;}
-            if(choice=="ours" || choice=="theirs"){
-                var stage="2";if(choice=="theirs"){stage="3";}
-                if(!Git(root,["ls-files","--unmerged","--",value],false).Contains(" "+stage+"\t")){
-                    Git(root,["rm","--",value],false);
-                }else{Git(root,["restore","--"+choice,"--worktree","--",value],false);}
-            }else if(choice=="result"){
-                const input=build.Absolute(cli.Arg(args,6));
-                if(!store.Safe(input) || !store.File(input)){cli.Fail("Missing resolution file");return;}
-                const data=Sys.FsReadHexLimited(input,262144);
-                if(!store.Ok(data)){cli.Fail("Invalid resolution file");return;}
-                cli.Write(file,Crypto.HexDecode(store.Str(data,"value")));
-            }else{cli.Fail("Choose ours, theirs or result");return;}
-            if(host.Exists(file)){Git(root,["add","--",value],false);}
-        }else{cli.Fail("Expected status, diff, preview, resolve, stage, commit, fetch, merge or push");return;}
+        store.Text(result,"kind","text");store.Text(result,"ours",ours);
+        store.Text(result,"theirs",theirs);store.Text(result,"result",body);
     }
-    Io.Println(Json.Stringify(r));
+    return result;
 }
-
+fn Resolve(root:string,path:string,args:List<string>,legacy:bool)->json{
+    const choice=cli.Arg(args,1);const token=cli.Arg(args,2);
+    if(token=="" || State(root,path)!=token){return vcs.Error("Conflict changed. Reopen the preview.");}
+    if((choice=="ours" || choice=="theirs") && args.Len()==3){
+        var stage="2";if(choice=="theirs"){stage="3";}
+        const listing=git.Exec(root,["ls-files","--unmerged","--",path]);
+        if(git.Code(listing)!=0){return vcs.Error(git.Failure(listing));}
+        if(!git.Output(listing).Contains(" "+stage+"\t")){
+            return Outcome(git.Exec(root,["rm","--",path]));
+        }
+        const restore=git.Exec(root,["restore","--"+choice,"--worktree","--",path]);
+        if(git.Code(restore)!=0){return vcs.Error(git.Failure(restore));}
+    }else if(choice=="result" && args.Len()==4){
+        const input=build.Absolute(cli.Arg(args,3));
+        if((!legacy && input!=root+"/"+ResultFile(token)) || !store.Safe(input) || !store.File(input)){return vcs.Error("Missing resolution file.");}
+        const data=Sys.FsReadHexLimited(input,262144);
+        if(!store.Ok(data)){return vcs.Error("Invalid resolution file.");}
+        const body=Crypto.HexDecode(store.Str(data,"value"));
+        if(InvalidText(body) || Crypto.HexEncode(body).ToLower()!=store.Str(data,"value").ToLower()){return vcs.Error("Expected a UTF-8 resolution.");}
+        if(State(root,path)!=token){return vcs.Error("Conflict changed. Reopen the preview.");}
+        if(!store.Ok(Sys.FsWriteTextAtomic(root+"/"+path,body))){return vcs.Error("Cannot write resolution.");}
+    }else{return vcs.Error("Choose ours, theirs or result.");}
+    return Outcome(git.Exec(root,["add","--",path]));
+}
+fn Revision(root:string,action:string,value:string,expected:string)->json{
+    const snapshot=git.Status(root);
+    if(!store.Ok(snapshot)){return snapshot;}
+    if(expected!="" && expected!=store.Str(snapshot,"token")){return vcs.Error("The index or branch changed. Refresh the project first.");}
+    if(Json.AsI64(Json.Get(snapshot,"skipped"))!=0){return vcs.Error("Review unsupported file names outside the editor.");}
+    if(Json.Len(Json.Get(snapshot,"conflicts"))>0){return vcs.Error("Resolve outstanding conflicts first.");}
+    if(action=="commit"){
+        if(value.Trim()=="" || value.AsBytes().Len()>4096 || value.Contains("\0")){return vcs.Error("Commit message required (up to 4096 bytes).");}
+        if(Json.AsI64(Json.Get(snapshot,"stagedCount"))==0 && !Json.AsBool(Json.Get(snapshot,"merging"))){return vcs.Error("Stage changes before committing.");}
+        return Outcome(git.Exec(root,["commit","--no-status","--message",value]));
+    }
+    if(!git.Plain(value) || value.StartsWith("-") || value.Len()>512){return vcs.Error("Invalid merge ref.");}
+    const tip=git.Exec(root,["rev-parse","--verify","--end-of-options",value+"^\{commit}"]);
+    const rev=git.Output(tip).Trim();
+    if(git.Code(tip)!=0 || (!cli.Hex(rev,40) && !cli.Hex(rev,64))){return vcs.Error("Invalid merge ref.");}
+    const merge=git.Exec(root,["merge","--no-edit","--no-overwrite-ignore","--",rev]);
+    if(git.Code(merge)==1){
+        const after=git.Status(root);
+        if(store.Ok(after) && Json.Len(Json.Get(after,"conflicts"))>0){return after;}
+    }
+    return Outcome(merge);
+}
+fn Request(root:string,action:string,args:List<string>,legacy:bool)->json{
+    const issue=git.Guard(root,action=="init");
+    if(issue!=""){return vcs.Error(issue);}
+    const value=cli.Arg(args,0);const option=cli.Arg(args,1);
+    if(args.Len()==0){
+        if(action=="init"){return Outcome(git.Exec(root,["init","--template=","--initial-branch=main","--","."]));}
+        if(action=="status"){return git.Status(root);}
+        if(action=="fetch" || action=="push"){
+            if(os.env("BLACKENGINE_OFFLINE")=="1"){return vcs.Error("Version control is offline.");}
+            const argv:List<string> = [action];if(action=="fetch"){argv.Push("--no-tags");}
+            argv.Push("--no-recurse-submodules");
+            const process=git.Exec(root,argv);
+            if(git.Code(process)!=0){return vcs.Error(git.Failure(process));}
+            return cli.Result();
+        }
+    }
+    if(action=="history" && args.Len()<=1){return git.History(root,value);}
+    if((action=="commit" || action=="merge") && (args.Len()==1 || args.Len()==2)){return Revision(root,action,value,option);}
+    const file=root+"/"+value;
+    if(!git.FileName(value) || !store.Safe(file) || (!host.Absent(file) && !store.File(file))){return vcs.Error("Expected a safe project file path.");}
+    if(action=="diff" && args.Len()<=2){return git.Diff(root,value,option);}
+    if(action=="preview" && args.Len()==1){return Preview(root,value);}
+    if(action=="resolve"){return Resolve(root,value,args,legacy);}
+    if((action=="stage" || action=="unstage") && args.Len()==1){
+        const conflict=git.Exec(root,["ls-files","--unmerged","--",value]);
+        if(git.Code(conflict)!=0 || git.Output(conflict)!=""){return vcs.Error("Use the conflict preview before staging this path.");}
+        // Literal Git pathspecs can still select an entire deleted directory.
+        // Each action in this window changes exactly one index entry.
+        if(action=="stage"){
+            const tracked=git.Exec(root,["ls-files","-z","--",value]);
+            if(git.Code(tracked)!=0 || (git.Output(tracked)!="" && git.Output(tracked)!=value+"\0") ||
+               (git.Output(tracked)=="" && !store.File(file))){return vcs.Error("Select one file to stage.");}
+            return Outcome(git.Exec(root,["add","--",value]));
+        }
+        const changed=git.Exec(root,["diff","--cached","--no-ext-diff","--no-textconv","--no-renames","--name-only","-z","--",value]);
+        if(git.Code(changed)!=0 || git.Output(changed)!=value+"\0"){return vcs.Error("Select one staged file.");}
+        const head=git.Exec(root,["rev-parse","--verify","--quiet","HEAD"]);
+        if(git.Code(head)==1){return Outcome(git.Exec(root,["update-index","--force-remove","--",value]));}
+        if(git.Code(head)!=0){return vcs.Error(git.Failure(head));}
+        return Outcome(git.Exec(root,["restore","--staged","--",value]));
+    }
+    return vcs.Error("Invalid arguments for "+action);
+}
+pub class Provider implements vcs.Provider {
+    legacy:bool;
+    fn Id()->string{return "git";}
+    fn Label()->string{return "Git";}
+    fn Detect(root:string)->bool{return git.HasMetadata(root);}
+    fn Actions()->string{return "init status diff history preview resolve stage unstage commit fetch merge push";}
+    fn Execute(root:string,action:string,args:List<string>)->json{return Request(root,action,args,self.legacy);}
+}
 // Optional package repositories are distinct from the binary SDK downloads.
 // Validate the whole selection before starting a clone. Existing worktrees
 // are read-only, including dirty ones.
@@ -131,7 +198,8 @@ pub fn Sdk(engine:string,args:List<string>){
             var present=host.Exists(dir);const clone=action=="ensure" && !present;
             if(clone && !dry){
                 if(host.Getenv("BLACKENGINE_OFFLINE")=="1"){cli.Fail("SDK repository unavailable offline");return;}
-                Git(base,["-c","core.hooksPath="+dir+"/.git/disabled","clone","--no-recurse-submodules","--depth","1","--branch","main","--",url,dir],false);
+                const cloned=git.CloneSdk(base,url,dir);
+                if(git.Code(cloned)!=0){cli.Fail(git.Failure(cloned));return;}
                 present=true;
             }
             var verified=false;var head="";var dirty=false;
@@ -140,7 +208,7 @@ pub fn Sdk(engine:string,args:List<string>){
                 if(host.Exists(dir+"/.git")){
                     if(Git(dir,["remote","get-url","origin"],false).Trim()!=url){cli.Fail("SDK origin mismatch");return;}
                     verified=true;head=Git(dir,["rev-parse","--short","HEAD"],false).Trim();
-                    dirty=Git(dir,["--no-optional-locks","status","--porcelain"],false).Trim()!="";
+                    dirty=Git(dir,["status","--porcelain"],false).Trim()!="";
                 }else if(action=="ensure"){cli.Fail("Existing directory is not a linked SDK");return;}
             }
             Json.Put(row,"present",Json.FromBool(present));Json.Put(row,"cloned",Json.FromBool(clone));

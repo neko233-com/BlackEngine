@@ -1,0 +1,159 @@
+import "../src/RecentProjects.wang" as recent;
+import "../src/ProjectLocator.wang" as locator;
+import "../src/Host.wang" as host;
+import "../src/Source.wang" as src;
+import "../src/InstalledStartup.wang" as startup;
+import "../src/ProjectHubModel.wang" as hub;
+@Version("1")
+
+fn Done(result:json){
+    if(!Json.AsBool(Json.Get(result,"ok"))){Panic(Json.Stringify(result));}
+}
+fn LocalRoot()->string{return Json.AsString(Json.Get(Sys.FsRoot(),"value")).Replace("\\","/");}
+fn Fixture()->string{
+    const temp=Sys.FsTempDir("recent-history");Done(temp);
+    Done(Sys.FsSetRoot(Json.AsString(Json.Get(temp,"value"))));
+    const root=LocalRoot();
+    Done(Sys.FsMkdirAll("engine/templates"));
+    Done(Sys.FsMkdir("profile"));Done(Sys.FsMkdir("Games"));
+    Done(Sys.FsWriteTextAtomic("engine/templates/PROJECT-DESKTOP-AGENTS.md","Project authoring guide\n"));
+    return root;
+}
+fn New(root:string,name:string)->string{
+    const dir=root+"/Games/"+name;
+    AssertEq(locator.Create(root+"/engine",dir).error,"");
+    return dir;
+}
+fn File(root:string)->string{return root+"/profile/BlackEngine/recent-projects.json";}
+@Test
+fn NoAutomaticCreationThenDeduplicateAndForgetWithoutDeleting(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const history=recent.LoadAt(user);
+    AssertEq(history.error,"");AssertEq(history.rows.Len(),0);Assert(host.Absent(user+"/BlackEngine"));
+    const first=New(root,"A 新游戏");const next=New(root,"B");
+    const player=locator.Read(first+"/player.settings.json",4096);
+    Assert(history.Record(first,"A 新游戏","demo3d",11));
+    Assert(history.Record(next,"B","demo3d",22));
+    Assert(history.Record(first+"/","A 新游戏","demo3d",30));
+    Assert(history.Record(first+"/blackengine.project.json","A 新游戏","demo3d",32));
+    Assert(history.Record(first+"/project.toml","A 新游戏","demo3d",33));
+    const loaded=recent.LoadAt(user);
+    AssertEq(loaded.error,"");AssertEq(loaded.rows.Len(),2);AssertEq(loaded.rows.Get(0).root,first);
+    AssertEq(loaded.rows.Get(0).opened,33);AssertEq(loaded.rows.Get(0).name,"A 新游戏");
+    Assert(loaded.rows.Get(0).available);Assert(loaded.Forget(first));
+    AssertEq(recent.LoadAt(user).rows.Len(),1);
+    AssertEq(locator.Read(first+"/player.settings.json",4096),player);
+    AssertEq(locator.Inspect(first).error,"");AssertEq(LocalRoot(),root);
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn PruneDeletedFolderAndManifestOnLoad(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const first=New(root,"A");const second=New(root,"B");const third=New(root,"C");
+    const history=recent.LoadAt(user);
+    Assert(history.Record(first,"A","demo3d",1));Assert(history.Record(second,"B","demo3d",2));
+    Assert(history.Record(third,"C","demo3d",3));
+    Done(Sys.FsRename(first,first+"-moved"));
+    Done(Sys.FsRename(second+"/blackengine.project.json",second+"/removed.json"));
+    const cleaned=recent.LoadAt(user);AssertEq(cleaned.error,"");
+    AssertEq(cleaned.rows.Len(),1);AssertEq(cleaned.rows.Get(0).root,third);
+    AssertEq(Json.Len(Json.Get(Json.Parse(locator.Read(File(root),1048576)),"items")),1);
+    Assert(host.Exists(first+"-moved/project.toml"));Assert(host.Exists(second+"/player.settings.json"));
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn TemporarilyUnavailableAndBrokenProjectsRemainRecoverable(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const game=New(root,"Renamed");const meta=host.Manifest(game);
+    const history=recent.LoadAt(user);
+    Assert(history.Record(game,"Renamed","demo3d",1000));
+    Done(Sys.FsRename(root+"/Games",root+"/Disconnected"));
+    const offline=recent.LoadAt(user);
+    AssertEq(offline.rows.Len(),1);Assert(!offline.rows.Get(0).available);
+    Done(Sys.FsRename(root+"/Disconnected",root+"/Games"));
+    Done(Sys.FsWriteTextAtomic(game+"/blackengine.project.json","corrupt"));
+    const broken=recent.LoadAt(user);
+    AssertEq(broken.rows.Len(),1);Assert(!broken.rows.Get(0).available);
+    Done(Sys.FsWriteTextAtomic(game+"/blackengine.project.json",src.Set(meta,"name",src.Quote("新名字"))));
+    const restored=recent.LoadAt(user);
+    AssertEq(restored.rows.Len(),1);Assert(restored.rows.Get(0).available);
+    AssertEq(restored.rows.Get(0).name,"新名字");AssertEq(restored.rows.Get(0).opened,1000);
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn ReReadUnderLockAndNeverOverwriteCorruptProfile(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const a=recent.LoadAt(user);const b=recent.LoadAt(user);
+    const first=New(root,"A");const second=New(root,"B");
+    Assert(a.Record(first,"A","demo3d",1));Assert(b.Record(second,"B","demo3d",2));
+    Assert(a.Forget(first));AssertEq(a.rows.Len(),1);AssertEq(a.rows.Get(0).root,second);
+    const file=File(root);
+    const before=locator.Read(file,1048576);
+    for body in ["not a list",r#"{"format":"be.recent-projects/2","items":[]}"#,
+                r#"{"format":"be.recent-projects/1","items":[{"name":"broken\q","root":"/x","demo":"demo3d","opened":1}]}"#]{
+        Done(Sys.FsWriteTextAtomic(file,body));
+        AssertEq(recent.LoadAt(user).error,"invalid-history");
+        Assert(!a.Record(first,"A","demo3d",3));
+        AssertEq(locator.Read(file,1048576),body);
+    }
+    Done(Sys.FsWriteTextAtomic(file,before));
+    Assert(a.Record(first,"A","demo3d",4));AssertEq(a.error,"");AssertEq(a.rows.Len(),2);
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn EmptyMountPointIsDifferentFromADeletedProject(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const game=New(root,"External");const history=recent.LoadAt(user);
+    Assert(history.Record(game,"External","demo3d",101));
+    const parent=root+"/Games";const hidden=root+"/Disconnected";
+    // Simulate an ejected drive leaving its pre-existing mount directory.
+    Done(Sys.FsRename(parent,hidden));Done(Sys.FsMkdir(parent));
+    Assert(host.DirectoryIdentity(parent)!=host.DirectoryIdentity(hidden));
+    const unplugged=recent.LoadAt(user);
+    AssertEq(unplugged.rows.Len(),1);Assert(!unplugged.rows.Get(0).available);
+    Done(Sys.FsRename(parent,root+"/Vacant"));Done(Sys.FsRename(hidden,parent));
+    Assert(recent.LoadAt(user).rows.Get(0).available);
+    // A project itself may be the mount point. Never delete the row simply
+    // because the substitute directory lacks a project manifest.
+    Done(Sys.FsRename(game,hidden));Done(Sys.FsMkdir(game));
+    const empty=recent.LoadAt(user);
+    AssertEq(empty.rows.Len(),1);Assert(!empty.rows.Get(0).available);
+    Done(Sys.FsRename(game,root+"/VacantProject"));Done(Sys.FsRename(hidden,game));
+    Assert(recent.LoadAt(user).rows.Get(0).available);
+    // A genuine deletion on the same, still-connected parent is pruned.
+    Done(Sys.FsRename(game,root+"/Moved"));
+    AssertEq(recent.LoadAt(user).rows.Len(),0);
+    Done(Sys.FsSetRoot(prior));
+}
+@Test
+fn CancellingOrLosingOnlyTomlLeavesHistoryAndProjectIntact(){
+    const prior=LocalRoot();const root=Fixture();const user=root+"/profile";
+    const game=New(root,"Choices");const history=recent.LoadAt(user);
+    Assert(history.Record(game,"Choices","demo3d",43));
+    const original=locator.Read(File(root),1048576);
+    const meta=host.Manifest(game);const entry=game+"/project.toml";
+    const state=hub.New("en",root+"/Games",false);
+    state.Add(game,"Choices","demo3d",43,true);state.Filter("");
+    for dialog in ["remove","manual","new"]{
+        state.Dialog(dialog);
+        AssertEq(state.Key(27,false,false,""),"");
+        AssertEq(state.dialog,"");AssertEq(state.Current(),game);
+    }
+    Done(Sys.FsRename(entry,game+"/old.toml"));
+    AssertEq(locator.Inspect(entry).error,"invalid-toml");
+    AssertEq(locator.Inspect(game).root,game);
+    AssertEq(locator.Inspect(game+"/blackengine.project.json").root,game);
+    Assert(recent.LoadAt(user).rows.Get(0).available);
+    Assert(host.Absent(entry));
+    for bad in ["[project]\nmanifest=\"../other/blackengine.project.json\"",
+                startup.ProjectToml()+"manifest=\"blackengine.project.json\"",
+                "[project]\nmanifest=\"/outside/blackengine.project.json\""]{
+        Done(Sys.FsWriteTextAtomic(entry,bad));
+        AssertEq(locator.Inspect(entry).error,"invalid-toml");AssertEq(LocalRoot(),root);
+        AssertEq(locator.Read(entry,4096),bad);
+    }
+    Done(Sys.FsWriteTextAtomic(entry,startup.ProjectToml()));
+    AssertEq(locator.Inspect(entry).root,game);
+    AssertEq(host.Manifest(game),meta);AssertEq(locator.Read(File(root),1048576),original);
+    Done(Sys.FsSetRoot(prior));
+}

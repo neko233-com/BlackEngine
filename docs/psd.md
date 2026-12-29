@@ -1,5 +1,17 @@
 # PSD → Wang 预制体
 
+## 在编辑器直接导入为 UI 画布
+
+将 PSD 放在工程的 `assets/` 下，在 Project 面板选中它，点击「导入 PSD」，输入一个新目录名并确认。打开工程和选择文件不会写入。导入在后台完成，成功后可选中 `screen.canvas` 进入[设计器](canvas-assets.md)。原生 CLI 的等效操作是 `be ui import-psd menu.psd Game/assets/Menu`。此流程使用引擎内置 Wang 模块，不需要安装 Photoshop 或 Node。
+
+输出位于新建目录，包含 `screen.canvas` 与各图像层的 PNG。已有目录会被拒绝。分组映射为 RectTransform，位图使用 Image。保留绘制顺序、父级、可见性和可用的 PSD 图层 ID。图层名只用于显示，PNG 文件名按 UID 生成。位图透明度已合入 alpha。逻辑矩形按统一比例缩放到 768×512 和画布面积预算内，PNG 保持源分辨率。
+
+支持 RGB 8 位 PSD v1、Raw 或 PackBits 图层数据，以及常见的横排单行 TySh 文字。文字转换为可编辑 Label，采用内置 sans、自适应字号和取样得到的单色。字体文件、混排、文字透明度和效果不会保留，导入结果中的 labels 和 warning 会指出此转换。请在设计器检查外观。
+
+入口限制为 32 MiB、256 个节点，画布文本上限 32 KiB，单张 PNG 上限 16 MiB，所有图像层合计不超过 16 Mi 像素。多行、竖排或扭曲文字、智能对象、图层蒙版、特殊混合和调整图层等需要预先栅格化。建议保留原始 PSD，在副本中处理这些层。失败不会覆盖已有工程文件。
+
+## 旧版场景预制体转换
+
 [implemented] 在构建机上读取分层 PSD，生成可读的层级文件和去重的透明 PNG。Wang 的 `src/editor/PsdPrefab.wang` 将它转换成 `scene/Prefab.wang` 的真实 `Prefab`，用于实例化和热替换。游戏端不需要 Node、浏览器或 Photoshop。
 
 ## 导入
@@ -43,19 +55,19 @@ import "assets/Manager.wang" as assets;
 
 @Version("1")
 fn main() {
-    const doc = psd.load("build/ui/menu");
+    const doc = psd.Load("build/ui/menu");
     if (doc.error.Len() > 0) { Panic(doc.error); }
-    const world = scene.scene_new();
-    const manager = assets.manager_new();
-    const instance = pref.prefab_instantiate(doc.prefab, world, manager, 100);
-    const next = psd.load("build/ui/menu");
+    const world = scene.SceneNew();
+    const manager = assets.ManagerNew();
+    const instance = pref.PrefabInstantiate(doc.prefab, world, manager, 100);
+    const next = psd.Load("build/ui/menu");
     if (next.error.Len() == 0) {
-        pref.prefab_apply(next.prefab, instance, world, manager);
+        pref.PrefabApply(next.prefab, instance, world, manager);
     }
 }
 ```
 
-`psd.parse(text, asset_root)` 适用于已读到内存的清单。`Document.layers` 保留父子关系、原始边界、局部可见性及计算后的 effective_visible。每个像素层按原 ID 生成一个带 UV、资产路径和可见性的 XY 平面；画布中心为原点，X 向右，Y 向上，1 单位等于 1 像素，Z 为堆叠次序。组只保存层级，不额外生成几何，也不把 ID 压入嵌套命名空间。当前 AssetManager 管理路径引用；**不代表**通用 3D Player 已能解码这些 PNG 并复刻 Photoshop 的合成画面。解析清单不替代对外部图片的内容校验。
+`psd.Parse(text, asset_root)` 适用于已读到内存的清单。`Document.layers` 保留父子关系、原始边界、局部可见性及计算后的 effective_visible。每个像素层按原 ID 生成一个带 UV、资产路径和可见性的 XY 平面；画布中心为原点，X 向右，Y 向上，1 单位等于 1 像素，Z 为堆叠次序。组只保存层级，不额外生成几何，也不把 ID 压入嵌套命名空间。当前 AssetManager 管理路径引用；**不代表**通用 3D Player 已能解码这些 PNG 并复刻 Photoshop 的合成画面。解析清单不替代对外部图片的内容校验。
 
 ## 增量、失败与边界
 

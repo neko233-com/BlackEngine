@@ -11,14 +11,14 @@ import "../src/core/Image.wang" as image;
 @Version("1")
 
 fn panel(dst: image.Image, source: image.Image, sprite_json: string, opacity8: List<int64>) {
-    const options = slice.decode(sprite_json);
-    Assert(slice.valid(options, source.w, source.h));
+    const options = slice.Decode(sprite_json);
+    Assert(slice.Valid(options, source.w, source.h));
     // RGB 图直接绘制
-    sprite.draw(dst, source, options, 10, 20, 320, 128);
+    sprite.Draw(dst, source, options, 10, 20, 320, 128);
     // 透明度、相交裁剪和末端不足一格的平铺
     options.tiled = true;
-    const bounds = sprite.clip(0, 0, dst.w, dst.h);
-    sprite.draw_masked(dst, source, options, -12, 170, 320, 128, opacity8, 192, bounds);
+    const bounds = sprite.Clip(0, 0, dst.w, dst.h);
+    sprite.DrawMasked(dst, source, options, -12, 170, 320, 128, opacity8, 192, bounds);
 }
 ```
 

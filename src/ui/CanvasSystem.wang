@@ -23,6 +23,8 @@ import "ProgressBar.wang" as progress;
 import "Canvas.wang" as canvas;
 import "Batch.wang" as batch;
 import "Event.wang" as event;
+import "CanvasFeedback.wang" as feedback;
+import "ScrollView.wang" as scroll;
 import "Text.wang" as text;
 import "../particles/Pool.wang" as pool;
 import "../particles/Sim.wang" as curves;
@@ -51,6 +53,7 @@ pub class CanvasElement {
     transformOwner: Rc<canvas.RectTransform>;
     kind: string;              // group, panel, image, button, text, particles, bars, ModelView or SpineView
     first:int64; next:int64; effect:int32;bar:int32;modelIndex:int32;imageIndex:int32;
+    orderAt:int32;after:int32;panel:int32;
     source_version:int64;
     cached_frame:int64;cached_start:int32;cached_count:int32;cached_color:int64;cached_text:string;
     color: int64;
@@ -91,7 +94,7 @@ pub class CanvasElement {
             }
             draw.x=left;draw.y=top;draw.w=width;draw.h=height;
         }
-        if(self.clip){
+        if(self.clip || self.panel>=0){
             clip.x=draw.x;clip.y=draw.y;clip.w=draw.w;clip.h=draw.h;
         }else{
             clip.x=inherited.x;clip.y=inherited.y;clip.w=inherited.w;clip.h=inherited.h;
@@ -128,6 +131,9 @@ class BarStyle {
 class ModelBinding {node:int64;owner:Rc<model.ModelView>;}
 pub class CanvasSystem {
     pointerIds:List<int64>; pointerRects:List<bmath.Rect>;
+    pressed_id:int64; focus_id:int64;input_root:int64;
+    panels:List<feedback.Panel>;panelOrder:List<int32>;capturedPanel:int32;
+    marks:feedback.Marks;
     siblings:List<int64>; layers:List<int64>; effects:List<ParticleBinding>;
     models:List<ModelBinding>;pictures:List<batch.PicturePin>;renderError:string;paint_dirty:bool;
     bars:List<progress.Bar>;styles:List<BarStyle>;geometry:progress.Mesh;
@@ -168,6 +174,7 @@ pub class CanvasSystem {
         self.siblings.Push(id);
         const el=new CanvasElement {
             first: -1,next: -1,effect: -1,bar: -1,modelIndex: -1,imageIndex: -1,source_version:0,
+            orderAt:0,after:0,panel: -1,
             cached_frame: -1,cached_start:0,cached_count:0,cached_color:0,cached_text:"",
             id: id, canvas_id: canvas_id, parent_id: parent_id, rt:canvas.RtFill(), transformOwner:Rc.New(rt),
             kind: kind, color: color, text: text_value, visible: true, clip: clip,
@@ -196,7 +203,7 @@ pub class CanvasSystem {
     }
     pub fn BindImage(id:int64,picture:batch.Picture)->bool{
         if(id<0 || id>=self.elements.Len()){return false;}
-        const e=self.elements.Get(id as int32);if(e.kind!="image"){return false;}
+        const e=self.elements.Get(id as int32);if(e.kind!="image" && e.kind!="text"){return false;}
         if(e.imageIndex<0){e.imageIndex=self.pictures.Len();self.pictures.Push(new batch.PicturePin{owner:Rc.New(picture)});}
         else{self.pictures.Get(e.imageIndex).owner=Rc.New(picture);}
         e.source_version+=1;
@@ -253,18 +260,60 @@ pub class CanvasSystem {
         return id;
     }
 
+    fn InBranch(node:int64,ancestor:int64)->bool{
+        var id=node;
+        while(id>=ancestor && id<self.elements.Len()){
+            if(id==ancestor){return true;}
+            const parent=self.elements.Get(id as int32).parent_id;
+            if(parent>=id){break;}
+            id=parent;
+        }
+        return false;
+    }
     fn SetVisible(id: int64, visible: bool) {
         if (id >= 0 && id < self.elements.Len()) {
             const e=self.elements.Get(id as int32);
             if(e.visible==visible){return;}
             e.visible = visible;
+            // A pooled row may disappear and be rebound before the next
+            // layout pass. Do not deliver an old gesture to its new owner.
+            if(!visible){
+                if(self.InBranch(self.focus_id,id)){self.SetFocus(-1);}
+                if(self.InBranch(self.pressed_id,id) || (self.capturedPanel>=0 &&
+                   self.InBranch(self.panels.Get(self.capturedPanel).node,id))){self.CancelPress();}
+            }
             self.layout_dirty = true;
         }
     }
 
+    // Enable scroll clipping for the whole subtree. Children keep their
+    // original local transforms; only the layout origin is displaced.
+    pub fn EnableScroll(id:int64)->bool{
+        if(id<0 || id>=self.elements.Len()){return false;}
+        const el=self.elements.Get(id as int32);
+        if(el.panel>=0){return true;}
+        el.panel=self.panels.Len();self.panels.Push(feedback.NewPanel(id));
+        self.layout_dirty=true;return true;
+    }
+    fn MeasurePanel(el:CanvasElement){
+        const panel=self.panels.Get(el.panel);
+        panel.Begin(el.rect);
+        var child=el.first;
+        while(child>=0){
+            const item=self.elements.Get(child as int32);
+            if(item.visible){panel.Include(item.rt);}
+            child=item.next;
+        }
+        panel.Finish();
+    }
+    fn EndBranch(idx:int64){
+        const el=self.elements.Get(idx as int32);
+        el.after=self.order.Len();
+        if(el.panel>=0){self.panelOrder.Push(el.panel);}
+    }
     fn Layout() {
         if (!self.layout_dirty) { return; }
-        self.order.Clear();
+        self.order.Clear();self.panelOrder.Clear();
 
         // Canvases ordered by SortingOrder, stable by insertion id.
         const nc = self.canvases.Len();
@@ -319,35 +368,307 @@ pub class CanvasSystem {
             var idx=layer.first;
             while(idx>=0){
                 const el = self.elements.Get(idx as int32);
+                el.orderAt=self.order.Len();
                 self.order.Push(idx);
 
                 if (el.parent_id >= 0 && el.parent_id < ne) {
                     const parent = self.elements.Get(el.parent_id as int32);
-                    el.Solve(parent.rect,parent.clip_rect,parent.eff_visible);
+                    if(parent.panel>=0){
+                        el.Solve(self.panels.Get(parent.panel).content,parent.clip_rect,parent.eff_visible);
+                    }else{el.Solve(parent.rect,parent.clip_rect,parent.eff_visible);}
                 } else {
                     el.Solve(root,root,layer.enabled);
                 }
 
+                if(el.panel>=0){self.MeasurePanel(el);}
                 idx=el.first;
                 if(idx<0){
                     var cursor=el;
+                    self.EndBranch(cursor.id);
                     while(cursor.next<0 && cursor.parent_id>=0){
                         cursor=self.elements.Get(cursor.parent_id as int32);
+                        self.EndBranch(cursor.id);
                     }
                     idx=cursor.next;
                 }
             }
             ci += 1;
         }
+        if(!self.Focusable(self.focus_id)){
+            if(self.focus_id>=0 && self.pressed_id==self.focus_id){self.CancelPress();}
+            self.focus_id= -1;
+        }
+        if(self.pressed_id>=0 && !VisibleTarget(self.elements.Get(self.pressed_id as int32))){
+            self.pressed_id= -1;
+        }
+        if(self.capturedPanel>=0){
+            const panel=self.panels.Get(self.capturedPanel);
+            if(!VisibleTarget(self.elements.Get(panel.node as int32))){self.CancelPress();}
+        }
         // A hit test may solve layout before the next cached surface draw.
         // It must not consume the pending visual update.
         self.layout_dirty = false;self.paint_dirty=true;
     }
 
+    // A later opaque panel or interactive rectangle can completely cover
+    // an otherwise valid button. Ignore descendants such as its own icon.
+    fn Covered(after:int32,x:float64,y:float64,r:float64,b:float64)->bool{
+        var i=self.order.Len();
+        while(i>after){
+            i-=1;const top=self.elements.Get(self.order.Get(i) as int32);
+            if(!top.eff_visible || !(top.kind=="panel" || top.kind=="button" || top.kind=="control" ||
+               (top.kind=="image" && top.imageIndex<0))){continue;}
+            const a=top.draw_rect;
+            if(a.x<=x && a.y<=y && a.x+a.w>=r && a.y+a.h>=b){return true;}
+        }
+        return false;
+    }
+    // Layout records a contiguous preorder range per branch. Scoping only
+    // affects input, so lower screens remain visible behind a modal.
+    pub fn InScope(id:int64)->bool{
+        if(id<0 || id>=self.elements.Len()){return false;}
+        if(self.input_root<0){return true;}
+        const root=self.elements.Get(self.input_root as int32);
+        const pos=self.elements.Get(id as int32).orderAt;
+        return root.eff_visible && pos>=root.orderAt && pos<root.after;
+    }
+    pub fn SetInputRoot(id:int64)->bool{
+        if(id< -1 || id>=self.elements.Len()){return false;}
+        self.CancelPress();self.SetFocus(-1);self.input_root=id;self.paint_dirty=true;
+        return true;
+    }
+    pub fn Focus(id:int64)->bool{
+        self.Layout();
+        if(!self.Navigable(id)){return false;}
+        self.CancelPress();
+        if(self.panels.Len()>0){
+            const el=self.elements.Get(id as int32);
+            if(self.Reveal(el,false)){self.Reveal(el,true);self.Layout();}
+            if(!self.Focusable(id)){return false;}
+        }
+        self.SetFocus(id);return true;
+    }
+    fn Focusable(id:int64)->bool{
+        if(!self.InScope(id)){return false;}
+        const el=self.elements.Get(id as int32);
+        if((el.kind!="button" && el.kind!="control") || !VisibleTarget(el)){return false;}
+        const r=el.draw_rect;
+        return !self.Covered(el.after,r.x,r.y,r.x+r.w,r.y+r.h);
+    }
+
+    // Evaluate a potential scroll through the complete mask chain before
+    // committing it. A permanently clipped row cannot move the viewport.
+    fn Reveal(el:CanvasElement,apply:bool)->bool{
+        const r=el.rect;
+        if(!event.RectIsFinite(r.x,r.y,r.w,r.h) || r.w<=0.0 || r.h<=0.0){return false;}
+        var x=r.x;var y=r.y;var right=x+r.w;var bottom=y+r.h;
+        var parent=el.parent_id;var after=el.after;
+        while(parent>=0){
+            const p=self.elements.Get(parent as int32);parent=p.parent_id;
+            if(!p.clip && p.panel<0){continue;}
+            const a=p.rect;
+            if(!event.RectIsFinite(a.x,a.y,a.w,a.h) || a.w<=0.0 || a.h<=0.0){return false;}
+            if(p.panel>=0 && self.InScope(p.id)){
+                const s=self.panels.Get(p.panel).view;
+                const nx=feedback.Reveal(x,right,a.x,a.x+a.w,s.offset_x,scroll.SvMaxOffsetX(s));
+                const ny=feedback.Reveal(y,bottom,a.y,a.y+a.h,s.offset_y,scroll.SvMaxOffsetY(s));
+                const dx=s.offset_x-nx;const dy=s.offset_y-ny;
+                x+=dx;right+=dx;y+=dy;bottom+=dy;
+                if(dx!=0.0 || dy!=0.0){
+                    // Other rows in the same panel move with the target.
+                    after=p.after;
+                    if(apply){scroll.SvScrollTo(s,nx,ny);self.layout_dirty=true;}
+                }
+            }
+            x=Math.Max(x,a.x);y=Math.Max(y,a.y);
+            right=Math.Min(right,a.x+a.w);bottom=Math.Min(bottom,a.y+a.h);
+            if(!(right>x && bottom>y)){return false;}
+        }
+        const root=self.canvases.Get(el.canvas_id as int32).root;
+        if(!event.RectIsFinite(root.x,root.y,root.w,root.h)){return false;}
+        x=Math.Max(x,root.x);y=Math.Max(y,root.y);
+        right=Math.Min(right,root.x+root.w);bottom=Math.Min(bottom,root.y+root.h);
+        return right>x && bottom>y && !self.Covered(after,x,y,right,bottom);
+    }
+    fn Navigable(id:int64)->bool{
+        if(!self.InScope(id)){return false;}
+        const el=self.elements.Get(id as int32);
+        if(!el.eff_visible || (el.kind!="button" && el.kind!="control")){return false;}
+        if(VisibleTarget(el)){return self.Focusable(id);}
+        return self.panels.Len()>0 && self.Reveal(el,false);
+    }
+    fn SetFocus(id:int64){
+        if(id>=0 && !self.InScope(id)){return;}
+        if(id!=self.focus_id){self.focus_id=id;self.paint_dirty=true;}
+    }
+    pub fn CancelPress(){
+        if(self.capturedPanel>=0){
+            scroll.SvPointerUp(self.panels.Get(self.capturedPanel).view);
+            self.capturedPanel= -1;self.paint_dirty=true;
+        }
+        if(self.pressed_id>=0){self.pressed_id= -1;self.paint_dirty=true;}
+    }
+
+    // Tab order follows the same stable layer and sibling traversal as paint.
+    // A single scan also handles Home/End and wrap without building a focus list.
+    fn Traverse(backwards:bool,edge:bool)->int64{
+        const n=self.order.Len();
+        var pos:int32=0;var step:int32=1;
+        if(backwards){pos=n-1;step= -1;}
+        if(!edge && self.focus_id>=0){pos=self.elements.Get(self.focus_id as int32).orderAt+step;}
+        for i in 0..n{
+            if(pos<0){pos=n-1;}else if(pos==n){pos=0;}
+            const id=self.order.Get(pos);pos+=step;
+            if(self.Navigable(id)){return id;}
+        }
+        return -1;
+    }
+
+    // Spatial navigation uses visible centers. Prefer the same row/column
+    // before diagonals and retain traversal order when distances tie.
+    fn Neighbor(horizontal:bool,negative:bool)->int64{
+        if(self.focus_id<0){return self.Traverse(negative,true);}
+        const r=self.elements.Get(self.focus_id as int32).draw_rect;
+        var best:int64= -1;
+        var distance=0.0;
+        var aligned=false;
+        for id in self.order{
+            if(id==self.focus_id){continue;}
+            const item=self.elements.Get(id as int32);
+            if(!item.eff_visible || (item.kind!="button" && item.kind!="control")){continue;}
+            var t=item.draw_rect;
+            if(!VisibleTarget(item)){
+                t=item.rect;
+                if(!event.RectIsFinite(t.x,t.y,t.w,t.h)){continue;}
+            }
+            const dx=(t.x+t.w*0.5)-(r.x+r.w*0.5);
+            const dy=(t.y+t.h*0.5)-(r.y+r.h*0.5);
+            var forward=dy;
+            var overlap=t.x<r.x+r.w && r.x<t.x+t.w;
+            if(horizontal){forward=dx;overlap=t.y<r.y+r.h && r.y<t.y+t.h;}
+            if(negative){forward= -forward;}
+            if(forward<=0.0){continue;}
+            const score=dx*dx+dy*dy;
+            if((best<0 || (overlap && !aligned) || (overlap==aligned && score<distance)) && self.Navigable(id)){
+                best=id;distance=score;aligned=overlap;
+            }
+        }
+        return best;
+    }
+
+    fn RouteKey(token:string)->event.UiEvent{
+        self.Layout();
+        if(token.Len()>16){return NoEvent();}
+        const key=token.ToLower();
+        var id:int64= -1;
+        if(key=="escape" || key=="esc"){
+            self.CancelPress();
+            id=self.focus_id;self.SetFocus(-1);
+            if(id>=0){return new event.UiEvent{target_id:id,kind:"blur"};}
+            return NoEvent();
+        }
+        if(key=="enter" || key=="space"){
+            if(self.focus_id<0){return NoEvent();}
+            self.CancelPress();
+            return new event.UiEvent{target_id:self.focus_id,kind:"click"};
+        }
+        if(key=="tab" || key=="shift+tab" || key=="home" || key=="end"){
+            id=self.Traverse(key=="shift+tab" || key=="end",key=="home" || key=="end");
+        }else if(key=="left" || key=="right" || key=="up" || key=="down"){
+            id=self.Neighbor(key=="left" || key=="right",key=="left" || key=="up");
+        }else{return NoEvent();}
+        self.CancelPress();
+        if(id<0 || id==self.focus_id){return NoEvent();}
+        if(!self.Focus(id)){return NoEvent();}
+        return new event.UiEvent{target_id:id,kind:"focus"};
+    }
+
+    // A button's label or icon can receive a geometric hit. Route that hit
+    // to its control only inside the control's own clipped area. The editor
+    // continues to pick the original child through CanvasHitTest/HitBelow.
+    fn PointerTarget(hit:int64,x:int64,y:int64)->int64{
+        var id=hit;
+        while(id>=0){
+            const el=self.elements.Get(id as int32);
+            if(self.Focusable(id)){
+                const r=el.draw_rect;
+                if(event.HitRect(x,y,r.x,r.y,r.w,r.h)){return id;}
+                break;
+            }
+            if(el.kind!="text" && el.kind!="image" && el.kind!="group"){break;}
+            id=el.parent_id;
+        }
+        return hit;
+    }
+
+    // Start with the frontmost hit, then ascend only that branch. A popup
+    // over a scrolling panel must never scroll the obscured controls.
+    pub fn ScrollAt(x:int64,y:int64,dx:float64,dy:float64)->bool{
+        if(self.panels.Len()==0 || !event.IsFinite(dx) || !event.IsFinite(dy) || (dx==0.0 && dy==0.0)){return false;}
+        var id=HitSlot(self,x,y,-1,false,true);
+        var handled=false;
+        while(id>=0 && self.InScope(id)){
+            const el=self.elements.Get(id as int32);id=el.parent_id;
+            if(el.panel<0){continue;}
+            const pane=self.panels.Get(el.panel);const s=pane.view;
+            if(scroll.SvMaxOffsetX(s)<=0.0 && scroll.SvMaxOffsetY(s)<=0.0){continue;}
+            self.CancelPress();handled=true;
+            if(pane.Move(dx,dy)){self.layout_dirty=true;self.Layout();return true;}
+        }
+        // Consume wheel input at the outer limit rather than zooming the game.
+        return handled;
+    }
+    fn TrackAt(hit:int64,x:int64,y:int64)->int32{
+        var id=hit;var panel:int32= -1;
+        while(id>=0 && self.InScope(id)){
+            const el=self.elements.Get(id as int32);id=el.parent_id;
+            if(el.panel>=0 && self.panels.Get(el.panel).Track(x,y)){panel=el.panel;}
+        }
+        return panel;
+    }
+
     // Only the topmost target is needed. Keep one owned rectangle for
     // dispatch instead of allocating two full lists for every pointer.
     fn RoutePointer(p:event.Pointer)->event.UiEvent {
-        const id=CanvasHitTest(self,p.x,p.y);
+        self.Layout();
+        if(p.pressed){self.CancelPress();if(p.released){return NoEvent();}}
+        if(self.capturedPanel>=0){
+            const pane=self.panels.Get(self.capturedPanel);
+            if(p.down || p.released){
+                scroll.SvPointerMove(pane.view,p.x as float64,p.y as float64);
+                self.layout_dirty=true;
+            }
+            if(!p.down || p.released){self.CancelPress();}
+            return new event.UiEvent{target_id:pane.node,kind:"scroll"};
+        }
+        const hit=HitSlot(self,p.x,p.y,-1,false,true);
+        if(hit<0 && self.input_root>=0){
+            if(!p.down || p.released){self.CancelPress();}
+            return NoEvent();
+        }
+        if(self.panels.Len()>0){
+            const panel=self.TrackAt(hit,p.x,p.y);
+            if(panel>=0){
+                self.CancelPress();
+                if(!p.pressed){return NoEvent();}
+                const pane=self.panels.Get(panel);self.capturedPanel=panel;
+                scroll.SvPointerDown(pane.view,p.x as float64,p.y as float64);
+                self.layout_dirty=true;
+                return new event.UiEvent{target_id:pane.node,kind:"scroll"};
+            }
+        }
+        const id=self.PointerTarget(hit,p.x,p.y);
+        if(p.pressed){
+            self.pressed_id=id;
+            if(self.Focusable(id)){self.SetFocus(id);self.paint_dirty=true;}
+            else{self.SetFocus(-1);}
+        }else if(p.released){
+            const pressed=self.pressed_id;
+            self.CancelPress();
+            if(pressed<0 || pressed!=id){return NoEvent();}
+        }else if(!p.down){
+            self.CancelPress();
+        }else if(self.pressed_id>=0 && self.pressed_id!=id){return NoEvent();}
         const copy=self.pointerRects.Get(0);
         self.pointerIds.Set(0,id);
         if(id<0){copy.w=0.0;copy.h=0.0;}
@@ -400,14 +721,38 @@ pub class CanvasSystem {
     }
 
     fn UnsupportedSpine(){self.renderError="SpineView requires the native GPU compositor";}
+    pub fn BuildMarks(){
+        self.Layout();self.marks.used=0;
+        var focus=self.focus_id;
+        for index in self.panelOrder{
+            const pane=self.panels.Get(index);const el=self.elements.Get(pane.node as int32);
+            if(!VisibleTarget(el)){continue;}
+            if(focus>=0 && self.elements.Get(focus as int32).after<=el.after){
+                self.MarkFocus();focus= -1;
+            }
+            self.marks.Tracks(el.after,el.draw_rect,pane.view);
+        }
+        if(focus>=0){self.MarkFocus();}
+    }
+    fn MarkFocus(){
+        const el=self.elements.Get(self.focus_id as int32);
+        self.marks.Focus(el.after,el.draw_rect,self.pressed_id==self.focus_id);
+    }
     fn Prepare() -> int64 {
-        self.Layout();
+        self.BuildMarks();
         self.batch.BeginRetained();
         self.paint_dirty=false;self.cached_elements=0;
         self.last_particles=0;self.renderError="";self.spine_views=0;
         var drawn: int64 = 0;
         var i: int64 = 0;
-        while (i < self.order.Len()) {
+        var mark:int32=0;
+        while (i <= self.order.Len()) {
+            while(mark<self.marks.used){
+                const q=self.marks.items.Get(mark);if(q.after>i){break;}
+                batch.BatchQuad(self.batch,q.x as float64,q.y as float64,q.w as float64,q.h as float64,q.color,-1);
+                mark+=1;
+            }
+            if(i==self.order.Len()){break;}
             const idx = self.order.Get(i as int32);
             const el = self.elements.Get(idx as int32);
             i += 1;
@@ -514,6 +859,8 @@ pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode:
     const sys = new CanvasSystem {
         models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:progress.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
+        pressed_id: -1,focus_id: -1,input_root: -1,
+        panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:feedback.NewMarks(),
         siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,spine_views:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
         batch: batch.BatchNew(), layout_dirty: true, last_calls: 0, last_drawn: 0,
@@ -606,14 +953,23 @@ pub fn CanvasHitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64)->int64{
 }
 // Editor object selection can also pick read-only bars.
 pub fn HitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64,selectBars:bool)->int64{
+    return HitSlot(sys,px,py,previous,selectBars,false);
+}
+fn HitSlot(sys:CanvasSystem,px:int64,py:int64,previous:int64,selectBars:bool,scrollPanels:bool)->int64{
     CanvasLayout(sys);
     var first:int64= -1;
     var ready=previous<0;
     var i = sys.order.Len() - 1;
-    while (i >= 0) {
+    var firstSlot:int32=0;
+    if(!selectBars && sys.input_root>=0){
+        const root=sys.elements.Get(sys.input_root as int32);
+        if(!root.eff_visible){return -1;}
+        firstSlot=root.orderAt;i=root.after-1;
+    }
+    while (i >= firstSlot) {
         const idx = sys.order.Get(i as int32);
         const el = sys.elements.Get(idx as int32);
-        if (el.eff_visible && el.effect<0 && (selectBars || (el.bar<0 && el.kind!="SpineView")) && el.kind!="group") {
+        if (el.eff_visible && el.effect<0 && (selectBars || (el.bar<0 && el.kind!="SpineView")) && (el.kind!="group" || (scrollPanels && el.panel>=0))) {
             const r = el.draw_rect;
             if (event.HitRect(px, py, r.x, r.y, r.w, r.h)) {
                 if(ready){return el.id;}
@@ -626,10 +982,21 @@ pub fn HitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64,selectBars:boo
     return first;
 }
 
-// Test in painter order, then let the shared dispatcher classify the event.
+fn VisibleTarget(el:CanvasElement)->bool{
+    return el.eff_visible && el.draw_rect.w>0.0 && el.draw_rect.h>0.0;
+}
+fn NoEvent()->event.UiEvent{return new event.UiEvent{target_id: -1,kind:"none"};}
+
+// One primary pointer. A release clicks only the same visible press target.
 pub fn CanvasRoutePointer(sys: CanvasSystem, p: event.Pointer) -> event.UiEvent {
     return sys.RoutePointer(p);
 }
+
+// Send one key-down edge, using the same key tokens as TextField.Key.
+// Focus and blur identify the affected element. Activation shares "click"
+// with pointer input so callers need only one action handler.
+pub fn CanvasRouteKey(sys:CanvasSystem,token:string)->event.UiEvent{return sys.RouteKey(token);}
+pub fn CanvasFocused(sys:CanvasSystem)->int64{sys.Layout();return sys.focus_id;}
 
 // ---------------------------------------------------------------------------
 // render + stats

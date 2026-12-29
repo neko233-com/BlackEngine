@@ -27,7 +27,7 @@ $old=@{USERPROFILE=$env:USERPROFILE;PATH=$env:PATH}
 try {
     $run=$lease.FullName
     $engine=Join-Path $run '引擎 QA'
-    $files=@($rootExe,$plan.launcher,'distribution.json','bootstrap/windows-x64/runtime.json','tools/templates.ps1')
+    $files=@($rootExe,$plan.launcher,'distribution.json','bootstrap/windows-x64/runtime.json','be.exe','templates/catalog.json')
     foreach ($font in $plan.fonts) {$files+="$bin/fonts/$font"}
     $files+='templates/PROJECT-DESKTOP-AGENTS.md'
     foreach ($item in $files) {
@@ -40,14 +40,12 @@ try {
     $expected=Join-Path $env:USERPROFILE 'BlackEngine/Projects/Untitled'
     Push-Location -LiteralPath $run
     try {
-        $create=$true
         foreach ($entry in $rootExe,$plan.launcher) {
             $result=Invoke-BeProcess "$engine/$entry" @('--startup-check') 60 -SlotWaitSeconds 30 | ConvertFrom-Json
-            if (!$result.ok -or $result.created -ne $create -or $result.engine.Replace('\','/') -ine $engine.Replace('\','/') -or
-                $result.project.Replace('\','/') -ine $expected.Replace('\','/') -or ![IO.File]::Exists("$expected/assets/main.scene")) {
-                throw "Unexpected engine or project for $entry"
+            if (!$result.ok -or $result.created -or $result.engine.Replace('\','/') -ine $engine.Replace('\','/') -or
+                $result.mode -cne 'project-hub' -or $result.project -cne '' -or [IO.Directory]::Exists($expected)) {
+                throw "Expected the project hub without any implicit project creation for $entry"
             }
-            $create=$false
         }
         # Change only the copy. The damaged canonical EXE is never launched.
         $env:USERPROFILE=[IO.Directory]::CreateDirectory("$run/rejected").FullName
@@ -72,7 +70,7 @@ try {
             Copy-BeDesktopFile "$source/$item" $file
             if ((Get-BeRuntimeHash $file) -cne $doc.files[$item]) {throw "Could not restore test copy $item"}
         }
-        [ordered]@{ok=$true;target='windows-x64';created=$true;reused=$true;rejected=3;window=$false} | ConvertTo-Json -Compress
+        [ordered]@{ok=$true;target='windows-x64';created=$false;mode='project-hub';rejected=3;window=$false} | ConvertTo-Json -Compress
     } finally {Pop-Location}
 } finally {
     foreach ($key in $old.Keys) {[Environment]::SetEnvironmentVariable($key,$old[$key])}

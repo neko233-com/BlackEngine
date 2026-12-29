@@ -1,0 +1,193 @@
+// One navigation stack per CanvasSystem. Screens are independent branches.
+// A pushed screen hides the previous stack. A modal keeps its backdrop
+// painted while restricting input to the top branch. No scripts or callbacks.
+import "CanvasSystem.wang" as ui;
+import "Event.wang" as event;
+@Version("1")
+
+class Page {
+    name:string;root:int64;initial:int64;remembered:int64;modal:bool;shown:bool;
+}
+fn None()->event.UiEvent{return new event.UiEvent{kind:"none",target_id: -1};}
+fn Control(s:ui.CanvasSystem,id:int64)->bool{
+    if(id<0 || id>=s.elements.Len()){return false;}
+    const e=s.elements.Get(id as int32);
+    return e.kind=="button" || e.kind=="control";
+}
+fn Name(value:string)->bool{
+    return value!="" && value.Len()<=128 && value.Trim()==value &&
+        !value.Contains("\n") && !value.Contains("\r") && !value.Contains("\t");
+}
+fn KeyName(token:string)->string{
+    if(token.Len()>48){return "";}
+    var key=token.ToLower();
+    if(key.StartsWith("ui/") || key.StartsWith("ui.")){key=key.Substr(3,key.Len()-3);}
+    if(key.StartsWith("gamepad.") || key.StartsWith("gamepad_") || key.StartsWith("gamepad/")){
+        key=key.Substr(8,key.Len()-8);
+        if(key=="a" || key=="south" || key=="buttonsouth"){return "enter";}
+        if(key=="b" || key=="east" || key=="buttoneast"){return "back";}
+        if(key=="lb" || key=="leftshoulder"){return "shift+tab";}
+        if(key=="rb" || key=="rightshoulder"){return "tab";}
+    }
+    if(key.StartsWith("dpad_") || key.StartsWith("dpad.") || key.StartsWith("dpad/")){
+        const direction=key.Substr(5,key.Len()-5);
+        if(direction=="up" || direction=="down" || direction=="left" || direction=="right"){return direction;}
+        return "";
+    }
+    if(key=="submit" || key=="accept" || key=="return"){return "enter";}
+    if(key=="escape" || key=="esc" || key=="cancel"){return "back";}
+    if(key=="next"){return "tab";}
+    if(key=="previous"){return "shift+tab";}
+    if(key=="left" || key=="right" || key=="up" || key=="down" || key=="tab" ||
+       key=="shift+tab" || key=="home" || key=="end" || key=="enter" || key=="space" || key=="back"){
+        return key;
+    }
+    return "";
+}
+
+pub class Navigation {
+    owner:Rc<ui.CanvasSystem>;pages:List<Page>;lookup:Map<string,int32>;stack:List<int32>;
+    actions:Map<int64,string>;aliases:Map<string,string>;
+    // The latest click's action, or "back" after a routed pop. Other
+    // inputs clear it so a held or cancelled control never fires twice.
+    action:string;error:string;
+    fn Fail(message:string)->bool{self.error=message;return false;}
+    pub fn Current()->string{
+        if(self.stack.Len()==0){return "";}
+        return self.pages.Get(self.stack.Get(self.stack.Len()-1)).name;
+    }
+    pub fn Depth()->int64{return self.stack.Len();}
+    pub fn Modal()->bool{
+        return self.stack.Len()>0 && self.pages.Get(self.stack.Get(self.stack.Len()-1)).modal;
+    }
+    pub fn Register(name:string,root:int64,initialFocus:int64,modal:bool)->bool{
+        const s=self.owner.Get();
+        if(!Name(name) || self.lookup.Has(name)){return self.Fail("Invalid or duplicate screen name");}
+        if(root<0 || root>=s.elements.Len()){return self.Fail("Invalid screen root");}
+        const e=s.elements.Get(root as int32);
+        if(e.canvas_id<0 || e.canvas_id>=s.canvases.Len()){return self.Fail("Invalid screen layer");}
+        if(initialFocus!= -1 && (!Control(s,initialFocus) || !s.InBranch(initialFocus,root))){
+            return self.Fail("Initial focus must be a control in this screen");
+        }
+        for page in self.pages{
+            if(s.InBranch(root,page.root) || s.InBranch(page.root,root)){
+                return self.Fail("Screen roots must be separate branches");
+            }
+        }
+        self.lookup.Set(name,self.pages.Len());
+        self.pages.Push(new Page{name:name,root:root,initial:initialFocus,remembered: -1,modal:modal,shown:false});
+        ui.CanvasSetVisible(s,root,false);self.error="";return true;
+    }
+    pub fn Bind(id:int64,action:string)->bool{
+        if(!Control(self.owner.Get(),id) || !Name(action)){return self.Fail("Invalid control or action");}
+        self.actions.Set(id,action);self.error="";return true;
+    }
+    // Explicit input aliases take precedence over built-in key tokens.
+    pub fn Map(token:string,command:string)->bool{
+        const key=KeyName(command);
+        if(!Name(token) || key==""){return self.Fail("Invalid input alias or navigation command");}
+        self.aliases.Set(token.ToLower(),key);self.error="";return true;
+    }
+    fn Available(root:int64)->bool{
+        const s=self.owner.Get();ui.CanvasLayout(s);
+        const e=s.elements.Get(root as int32);
+        if(!s.canvases.Get(e.canvas_id as int32).enabled){return false;}
+        if(e.parent_id!= -1 && (e.parent_id<0 || e.parent_id>=root ||
+           !s.elements.Get(e.parent_id as int32).eff_visible)){return false;}
+        return e.orderAt>=0 && e.orderAt<s.order.Len() && s.order.Get(e.orderAt)==root;
+    }
+    fn BringForward(root:int64){
+        const s=self.owner.Get();const e=s.elements.Get(root as int32);
+        var sibling=s.canvases.Get(e.canvas_id as int32).first;
+        if(e.parent_id>=0){sibling=s.elements.Get(e.parent_id as int32).first;}
+        if(e.next<0){return;}
+        var last:int64= -1;
+        while(sibling>=0){last+=1;sibling=s.elements.Get(sibling as int32).next;}
+        ui.CanvasSetSiblingIndex(s,root,last);
+    }
+    fn Activate(restore:bool){
+        const s=self.owner.Get();s.CancelPress();
+        for page in self.pages{page.shown=false;}
+        var pos=self.stack.Len();
+        while(pos>0){
+            pos-=1;const page=self.pages.Get(self.stack.Get(pos));
+            page.shown=true;if(!page.modal){break;}
+        }
+        for page in self.pages{ui.CanvasSetVisible(s,page.root,page.shown);}
+        const top=self.pages.Get(self.stack.Get(self.stack.Len()-1));
+        self.BringForward(top.root);
+        s.SetInputRoot(top.root);ui.CanvasLayout(s);
+        if(restore && top.remembered>=0 && s.Focus(top.remembered)){return;}
+        if(top.initial>=0 && s.Focus(top.initial)){return;}
+        ui.CanvasRouteKey(s,"home");
+    }
+    pub fn Open(name:string)->bool{
+        self.action="";self.error="";
+        if(!self.lookup.Has(name)){return self.Fail("Unknown screen");}
+        const pos=self.lookup.Get(name);
+        if(self.stack.Contains(pos)){return self.Fail("Screen is already open");}
+        const page=self.pages.Get(pos);const s=self.owner.Get();
+        if(!self.Available(page.root)){return self.Fail("Screen parent or layer is disabled");}
+        if(page.modal && self.stack.Len()==0){return self.Fail("Open a screen before opening a modal");}
+        if(self.stack.Len()>0){
+            const current=self.pages.Get(self.stack.Get(self.stack.Len()-1));
+            const a=s.elements.Get(current.root as int32);const b=s.elements.Get(page.root as int32);
+            // Siblings can be raised. Different containers must already
+            // paint in the intended order, including across canvas layers.
+            if(page.modal && (a.canvas_id!=b.canvas_id || a.parent_id!=b.parent_id) && b.orderAt<a.after){
+                return self.Fail("Modal layer must paint above its screen");
+            }
+            current.remembered=ui.CanvasFocused(s);
+        }
+        self.stack.Push(pos);self.Activate(false);return true;
+    }
+    pub fn Back()->bool{
+        self.action="";self.error="";
+        if(self.stack.Len()<2){return false;}
+        const prior=self.pages.Get(self.stack.Get(self.stack.Len()-2));
+        if(!self.Available(prior.root)){return self.Fail("Previous screen is unavailable");}
+        self.stack.Pop();self.Activate(true);return true;
+    }
+    pub fn CloseAll(){
+        const s=self.owner.Get();self.action="";self.error="";
+        s.SetInputRoot(-1);self.stack.Clear();
+        for page in self.pages{ui.CanvasSetVisible(s,page.root,false);page.shown=false;page.remembered= -1;}
+        ui.CanvasLayout(s);
+    }
+    pub fn Focus(id:int64)->bool{
+        return self.stack.Len()>0 && self.owner.Get().Focus(id);
+    }
+    pub fn Key(token:string)->event.UiEvent{
+        self.action="";self.error="";
+        if(self.stack.Len()==0 || token.Len()>128){return None();}
+        const key=self.aliases.GetOr(token.ToLower(),KeyName(token));
+        if(key=="back"){
+            const id=self.pages.Get(self.stack.Get(self.stack.Len()-1)).root;
+            self.owner.Get().CancelPress();
+            if(!self.Back()){return None();}
+            self.action="back";return new event.UiEvent{kind:"back",target_id:id};
+        }
+        if(key==""){return None();}
+        const hit=ui.CanvasRouteKey(self.owner.Get(),key);
+        if(hit.kind=="click"){self.action=self.actions.GetOr(hit.target_id,"");}
+        return hit;
+    }
+    pub fn Action(command:string)->event.UiEvent{return self.Key(command);}
+    pub fn Pad(token:string)->event.UiEvent{return self.Key("gamepad."+token);}
+    pub fn Pointer(p:event.Pointer)->event.UiEvent{
+        self.action="";self.error="";
+        if(self.stack.Len()==0){return None();}
+        const hit=ui.CanvasRoutePointer(self.owner.Get(),p);
+        if(hit.kind=="click"){self.action=self.actions.GetOr(hit.target_id,"");}
+        return hit;
+    }
+    pub fn Scroll(x:int64,y:int64,dx:float64,dy:float64)->bool{
+        self.action="";self.error="";
+        if(self.stack.Len()==0){return false;}
+        return self.owner.Get().ScrollAt(x,y,dx,dy) || self.Modal();
+    }
+}
+pub fn New(sys:ui.CanvasSystem)->Navigation{
+    return new Navigation{owner:Rc.New(sys),pages:List.New(),lookup:Map.New(),stack:List.New(),
+        actions:Map.New(),aliases:Map.New(),action:"",error:""};
+}

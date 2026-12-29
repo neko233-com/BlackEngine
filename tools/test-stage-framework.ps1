@@ -71,13 +71,14 @@ try {
     }
     'pub fn LocalEdit() -> int { return 37; }' | Set-Content -LiteralPath "$v/src/Local.wang"
     'not packaged' | Set-Content -LiteralPath "$v/src/extra.txt","$v/extra.wang"
-    $expected=[IO.File]::ReadAllText($engine).TrimEnd()+[char]10+$dep+[char]10
+    $header=[IO.File]::ReadAllText($engine).Split('[dependencies]',[StringSplitOptions]::None)[0]
+    $expected=$header+'[dependencies]'+[char]10+$dep+[char]10
     foreach ($stage in $s,"$base/empty") {
         [void][IO.Directory]::CreateDirectory("$stage/src")
         Run-Stage $p $stage
         if ([IO.File]::ReadAllText("$stage/wang.toml") -cne $expected -or
             [IO.Path]::Exists("$stage/$vendor/src/extra.txt") -or [IO.Path]::Exists("$stage/$vendor/extra.wang")) {
-            throw 'Project metadata leaked into stage'
+            throw 'Stage must only declare the project-owned framework dependency'
         }
         foreach ($f in Get-ChildItem -LiteralPath "$v/src" -File -Filter '*.wang') {
             if ((Get-FileHash -LiteralPath $f.FullName).Hash -cne (Get-FileHash -LiteralPath "$stage/$vendor/src/$($f.Name)").Hash) {
@@ -129,6 +130,13 @@ fn main() {
     Reject count { foreach ($i in 1..512) {[IO.File]::WriteAllText("$v/src/file$i.wang",'')} }
     Reject reused { [void][IO.Directory]::CreateDirectory("$s/vendor") }
     Reject wrongStage { $package | Set-Content "$s/wang.toml" }
+    Reject extraStageDependency {
+        [IO.File]::WriteAllText("$s/wang.toml",[IO.File]::ReadAllText($engine)+[char]10+'extra = { path = "external" }')
+    }
+    Reject changedSpineOrigin {
+        [IO.File]::WriteAllText("$s/wang.toml",[IO.File]::ReadAllText($engine).Replace('BlackEngine-Spine2D','Other-Spine2D'))
+    }
+    if ((Get-FileHash -LiteralPath $engine).Hash -cne $original) {throw 'Framework staging modified the engine manifest'}
     if ($IsWindows) {
         Reject linkedSource {
             [IO.Directory]::Move("$v/src","$p/external")

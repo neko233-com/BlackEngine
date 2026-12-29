@@ -1,0 +1,196 @@
+import "../../src/tools/GuiDependency.wang" as gui_pin;
+// Source and Full receipts are rooted in the executable's own directory.
+// Neither project data nor a compiler's reported version selects a tool.
+import os;
+import "Host.wang" as host;
+import "DownloadStore.wang" as store;
+import "InstalledStartup.wang" as startup;
+import "Source.wang" as syntax;
+@Version("1")
+
+pub fn Active(engine:string)->bool{return engine!="" && engine==host.SourceRoot();}
+pub fn Bundle(engine:string)->string{return host.ToolRoot(engine)+"/bootstrap/"+store.Target();}
+
+pub fn Matches(path:string,sha:string)->bool{
+    return sha.Len()==64 && store.Safe(path) && store.File(path) && store.Digest(path)==sha;
+}
+fn RuntimeText(engine:string)->string{
+    const path=Bundle(engine)+"/runtime.json";
+    if(!store.Safe(path) || !store.File(path)){return "";}
+    const text=store.Read(path);
+    if(text.Len()>65536 || !syntax.Valid(text)){return "";}
+    return text;
+}
+fn ParseRuntime(engine:string,text:string)->json{
+    if(text==""){return Json.Object();}
+    const row=Json.Parse(text);
+    if(store.Str(row,"target")!=store.Target()){return Json.Object();}
+    var expected="be.desktop/1";
+    if(Active(engine)){expected="be.source-tools/1";}
+    if(store.Str(row,"schema")!=expected){return Json.Object();}
+    return row;
+}
+pub fn Runtime(engine:string)->json{return ParseRuntime(engine,RuntimeText(engine));}
+fn Revision(commit:string)->bool{
+    if(commit.Len()!=40){return false;}
+    for ch in commit.AsBytes(){if((ch<48 || ch>57) && (ch<97 || ch>102)){return false;}}
+    return true;
+}
+pub fn GuiPin(lock:string,commit:string)->bool{
+    if(!Revision(commit) || lock.Split("[[packages]]").Get(0).Trim()!="version = 2"){return false;}
+    var found=false;
+    for row in lock.Replace("\r","").Split("[[packages]]"){
+        if(!row.Contains("name = \"gui\"")){continue;}
+        if(found){return false;}
+        found=true;
+        if(row.Trim()!=gui_pin.LockRow(gui_pin.Version(),commit)){return false;}
+    }
+    return found;
+}
+pub fn GuiCurrent(engine:string,commit:string)->bool{
+    const path=engine+"/editor/wang.lock";
+    return store.Safe(path) && store.File(path) && GuiPin(store.Read(path),commit);
+}
+pub fn ValidCli(engine:string)->bool{
+    return Active(engine) && Matches(store.Cli(engine),store.Str(Runtime(engine),"cliSha256"));
+}
+pub fn App(engine:string,key:string,leaf:string)->string{
+    const row=Json.Get(Runtime(engine),"apps."+key);
+    var name=leaf+store.Exe();
+    var folder=Bundle(engine)+"/bin";
+    if(key=="editor" && Active(engine)){
+        folder=host.ToolRoot(engine);name="BlackEngine-Editor"+store.Exe();
+    }
+    const file=folder+"/"+name;
+    if(store.Str(row,"file")!=name || !Matches(file,store.Str(row,"sha256"))){return "";}
+    return file;
+}
+
+// Only the build-time resolver searches for the global Wang installation.
+// Relative overrides are always relative to the checkout, never a game.
+pub fn Candidate(engine:string,override:string,windows:bool)->string{
+    var path=store.Path(override);
+    if(path==""){return "";}
+    if(path.Trim()!=path || path.Contains("//") || path.Contains("\n") || path.Contains("\r") || path.Contains("\t")){return "";}
+    if(!path.StartsWith("/") && !(path.Len()>2 && path.Substr(1,2)==":/")){path=engine+"/"+path;}
+    if(windows){
+        if(path.Len()<4 || path.Substr(1,2)!=":/" || path.Substr(2,path.Len()-2).Contains(":")){return "";}
+    }else if(!path.StartsWith("/") || path.Contains(":")){return "";}
+    var root="";
+    for part in path.Split("/"){
+        if(part=="" || part=="."){continue;}
+        if(part==".."){
+            if(root=="" || root.EndsWith(":")){return "";}
+            root=store.Parent(root);
+        }else if(windows && root==""){root=part;}
+        else{root+="/"+part;}
+    }
+    const lower=root.ToLower();
+    if(lower==engine.ToLower() || lower.StartsWith(engine.ToLower()+"/") || lower.Contains("/target/debug/")){return "";}
+    return root;
+}
+// The CLI anchors its sandbox after inspecting its own executable. Read
+// only the adjacent receipt here, before the first Wang file operation.
+pub fn CompilerAnchor(engine:string)->string{
+    if(!Active(engine)){return "";}
+    const file=Bundle(engine)+"/runtime.json";
+    if(!host.IsWindows() && !host.PhysicalPath(file,"file")){return "";}
+    const blob=host.Snapshot(file,65536,true);
+    if(Ptr.IsNull(blob.data)){return "";}
+    const text=host.DecodeText(blob,true);Ptr.Free(blob.data);
+    if(!syntax.Valid(text)){return "";}
+    const row=Json.Parse(text);const path=store.Str(row,"wang.file");
+    if(store.Str(row,"schema")!="be.source-tools/1" || Candidate(engine,path,host.IsWindows())!=path){return "";}
+    return path;
+}
+fn Selected(engine:string,row:json)->string{
+    var selected=os.env("WANG_EXE");
+    if(selected==""){selected=store.Str(row,"selectorPath");}
+    if(selected==""){selected=store.Str(row,"file");}
+    const selector=Candidate(engine,selected,host.IsWindows());
+    if(selector=="" || host.IsWindows()){return selector;}
+    const link=Sys.Exec("/usr/bin/readlink",["-f",selector],engine);
+    if(Json.Type(Json.Get(link,"code"))!="int" || Json.AsI64(Json.Get(link,"code"))!=0){return "";}
+    return store.Str(link,"stdout").Trim();
+}
+fn Library(target:string)->string{
+    if(target=="macos-arm64"){return "libwang_host.dylib";}
+    if(target=="windows-x64"){return "wang_host.dll";}
+    return "libwang_host.so";
+}
+// Check the exact inventory keys, including dots in filenames. A corrupt
+// bundled installation cannot switch itself to a release download.
+pub fn Binding(inventory:Map<string,string>,runtime:json,hash:string,target:string)->string{
+    const base="/bootstrap/"+target+"/";
+    const release=store.Str(runtime,"release");
+    const kind=store.Str(runtime,"wang.delivery");
+    var ext="";if(target=="windows-x64"){ext=".exe";}
+    if(inventory.GetOr("schema","")!="be.desktop-distribution/1" || inventory.GetOr("profile","")!="Full" ||
+        inventory.GetOr("target","")!=target || release=="" || inventory.GetOr("release","")!=release ||
+        store.Str(runtime,"schema")!="be.desktop/1" || store.Str(runtime,"target")!=target ||
+        hash.Len()!=64 || inventory.GetOr(base+"runtime.json","")!=hash ||
+        inventory.GetOr("/be"+ext,"").Len()!=64){return "";}
+    const file="toolchain/wang"+ext;
+    if(kind=="release" && !inventory.Has(base+file)){return kind;}
+    const compiler=store.Str(runtime,"wang.sha256");
+    const library=store.Str(runtime,"wang.hostSha256");
+    if(kind!="bundled" || store.Str(runtime,"wang.file")!=file ||
+        !Revision(store.Str(runtime,"wang.commit")) || store.Str(runtime,"wang.version")=="" ||
+        compiler.Len()!=64 || inventory.GetOr(base+file,"")!=compiler ||
+        (library.Len()!=64 && !(target.StartsWith("linux-") && library=="")) ||
+        inventory.GetOr(base+"toolchain/"+Library(target),"")!=library){return "";}
+    return kind;
+}
+fn Installed(engine:string,runtime:json,text:string)->string{
+    const path=engine+"/distribution.json";
+    if(!store.Safe(path) || !store.File(path)){return "";}
+    const inventory=startup.Inventory(store.Read(path));
+    const kind=Binding(inventory,runtime,Crypto.Sha256(text),store.Target());
+    if(kind=="" || !Matches(store.Cli(engine),inventory.GetOr("/be"+store.Exe(),""))){return "";}
+    if(kind=="release"){
+        if(!Matches(engine+"/editor/wang-release.json",inventory.GetOr("/editor/wang-release.json",""))){return "";}
+        const pin=store.Spec(engine,"wang");
+        if(pin.expected!=store.Str(runtime,"wang.sha256") || pin.version!=store.Str(runtime,"wang.version")){return "";}
+    }
+    return kind;
+}
+fn Issue(engine:string,row:json,kind:string,path:string)->string{
+    if(kind==""){return "Invalid Wang distribution inventory or runtime receipt.";}
+    if(kind=="source" && (path=="" || Candidate(engine,path,host.IsWindows())!=path || Selected(engine,row)!=path)){
+        return "WANG_EXE or the global Wang installation changed. Run be editor build.";
+    }
+    if(!Matches(path,store.Str(row,"sha256"))){return "Wang compiler missing or changed.";}
+    const digest=store.Str(row,"hostSha256");
+    const library=store.Parent(path)+"/"+Library(store.Target());
+    if((os.platform()!="linux" || digest!="" || host.Exists(library)) && !Matches(library,digest)){
+        return "Wang host library missing or changed.";
+    }
+    return "";
+}
+// Only a verified release receipt delegates to the download manager. Both
+// development and bundled compilers are read-only in Download Center.
+pub fn Compiler(engine:string,action:string)->json{
+    const report=Json.Object();
+    const text=RuntimeText(engine);const runtime=ParseRuntime(engine,text);
+    const row=Json.Get(runtime,"wang");
+    var kind="source";var path=store.Str(row,"file");
+    if(!Active(engine)){
+        kind=Installed(engine,runtime,text);
+        if(kind=="release"){return Json.Object();}
+        path=Bundle(engine)+"/toolchain/wang"+store.Exe();
+    }
+    var issue=Issue(engine,row,kind,path);
+    const ready=issue=="";
+    if(action!="status" && action!="install"){issue="The compiler is not managed by Download Center.";}
+    store.Text(report,"id","wang");store.Text(report,"source",kind);
+    store.Text(report,"version",store.Str(row,"version"));store.Text(report,"target",store.Str(runtime,"target"));
+    store.Text(report,"commit",store.Str(row,"commit"));
+    store.Text(report,"sha256",store.Str(row,"sha256"));store.Text(report,"error",issue);
+    if(ready){
+        store.Text(report,"path",path);store.Text(report,"wangExe",path);store.Text(report,"runtime",store.Parent(path));
+    }
+    Json.Put(report,"ok",Json.FromBool(issue==""));Json.Put(report,"ready",Json.FromBool(ready));
+    Json.Put(report,"installed",Json.FromBool(ready));Json.Put(report,"managed",Json.FromBool(false));
+    Json.Put(report,"supported",Json.FromBool(true));Json.Put(report,"cacheHit",Json.FromBool(false));
+    return report;
+}

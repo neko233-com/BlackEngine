@@ -10,7 +10,7 @@ returns UTF-8 lossy text and cannot represent MySQL packet payloads safely.
 
 ## What works today
 
-- `escape_string`, `quote_string`, `quote_identifier` (dotted identifiers)
+- `EscapeString`, `QuoteString`, `QuoteIdentifier` (dotted identifiers)
 - `SELECT` builder: columns, `WHERE`, `ORDER BY`, `LIMIT`, `OFFSET`
 - `INSERT`, `UPDATE`, `DELETE` builders; `DELETE` without `WHERE` is refused
 - `MySqlConfig` DSN value object
@@ -41,11 +41,11 @@ mysql = { git = "https://github.com/neko233-com/wang-mysql", tag = "v0.1.0-alpha
 import mysql;
 
 fn main() {
-    const query = mysql.select("game.player", ["id", "name"]);
-    query.where("level >= 10");
-    query.order_by("id", "DESC");
-    query.limit(20);
-    io.println(query.build());
+    const query = mysql.Select("game.player", ["id", "name"]);
+    query.Where("level >= 10");
+    query.OrderBy("id", "DESC");
+    query.Limit(20);
+    Io.Println(query.Build());
 }
 ```
 

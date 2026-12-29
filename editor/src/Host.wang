@@ -1,6 +1,7 @@
 // Editor OS integration, outside the portable document and view modules.
 import gui;
 import os;
+import jsonwire;
 import "Source.wang" as src;
 import "AssetGuid.wang" as asset_guid;
 import "BuildStripping.wang" as strip;
@@ -10,9 +11,44 @@ pub fn Args()->List<string>{
     return os.args();
 }
 pub fn IsWindows()->bool{return os.platform()=="windows";}
+// A development tool identifies its checkout by its own absolute location.
+// Arguments, the open project and the caller's current directory cannot opt
+// an installed executable into this layout.
+pub fn SourceLayout(executable:string,windows:bool)->string{
+    const file=executable.Replace("\\","/");
+    if(file.Contains("//") || file.Contains("/../") || file.Contains("/./") ||
+        file.Contains("\n") || file.Contains("\r") || file.Contains("\t")){return "";}
+    var ext="";
+    if(windows){
+        if(file.Len()<4 || file.Substr(1,2)!=":/" || !"abcdefghijklmnopqrstuvwxyz".Contains(file.Substr(0,1).ToLower()) ||
+            file.Substr(2,file.Len()-2).Contains(":")){return "";}
+        ext=".exe";
+    }else if(!file.StartsWith("/") || file.Contains(":")){return "";}
+    for leaf in ["be","BlackEngine-Editor"]{
+        const tail="/build/source-editor/"+leaf+ext;
+        if(file.EndsWith(tail) && file.Len()>tail.Len()+2){return file.Substr(0,file.Len()-tail.Len());}
+    }
+    return "";
+}
+pub fn SourceRoot()->string{
+    const file=ExecutablePath();
+    const root=SourceLayout(file,IsWindows());
+    if(root=="" || !Absent(root+"/distribution.json") || !Absent(root+"/build/source-editor/distribution.json")){return "";}
+    for path in [root+"/tools/be.wang",root+"/editor/src/BeCli.wang",file]{
+        if(IsWindows()){
+            if(!Safe(path) || PlainDirectory(path)){return "";}
+        }else if(!PhysicalPath(path,"file")){return "";}
+    }
+    return root;
+}
+pub fn ToolRoot(engine:string)->string{
+    if(engine!="" && engine.Replace("\\","/")==SourceRoot()){return engine+"/build/source-editor";}
+    return engine;
+}
 // Resolve the engine-owned executable, never an executable from the project or PATH.
 pub fn NativeTool(engine:string,root:string)->string{
-    var file=engine+"/be";
+    if(engine==""){return "";}
+    var file=ToolRoot(engine)+"/be";
     if(IsWindows()){file+=".exe";}
     if(root!="" && file.Replace("\\","/").ToLower().StartsWith(root.Replace("\\","/").ToLower()+"/")){return "";}
     if(!Safe(file) || (!IsWindows() && !PhysicalPath(file,"file"))){return "";}
@@ -86,9 +122,14 @@ fn ReadStat(path:string,reader:ptr,buf:ptr)->string{
     if(Ptr.IsNull(reader)){return "unsupported: Linux libc statx unavailable";}
     const c=Ptr.ToCstr(path);
     if(os.platform()=="macos"){
+        const errno=Ptr.CallPtr(Ptr.Resolve(PosixLib(),"__error"));
         const status=Ptr.CallI32(reader,c,buf);
+        const code=Ptr.LoadI32(errno);
         Ptr.Free(c);
-        if(status!=0){return "missing";}
+        if(status!=0){
+            if(code==2){return "missing";}
+            return "error: macOS lstat errno "+ToString(code);
+        }
         return "";
     }
     const errno=Ptr.CallPtr(Ptr.Resolve(PosixLib(),"__errno_location"));
@@ -170,7 +211,51 @@ pub fn LStatVersion(path:string)->string{
     }
     Ptr.Free(buf);return version;
 }
+// Stable across edits within a directory. When a drive is ejected, its
+// mount point can still exist as an empty directory on another filesystem.
+// Do not use timestamps here: removing one child changes its parent mtime.
+pub fn DirectoryIdentity(path:string)->string{
+    if(path==""){return "";}
+    if(IsWindows()){
+        const full=limits.Local(path);
+        if(full==""){return "";}
+        const name=gui.to_utf16(full);
+        const h=Ptr.CallPtr(Kernel("CreateFileW"),name,128,7,0,3,35651584,0);
+        Ptr.Free(name);
+        if(Ptr.CallI32(Kernel("GetFileType"),h)!=1){return "";}
+        const info=Ptr.Alloc(56);
+        var id="";
+        if(!Ptr.IsNull(info)){
+            if(Ptr.CallI32(Kernel("GetFileInformationByHandle"),h,info)!=0 &&
+               Ptr.LoadI32(info)/16%2==1 && Ptr.LoadI32(info)/1024%2==0 && SameFile(h,path)){
+                // BY_HANDLE_FILE_INFORMATION: volume serial and high/low file index.
+                id=ToString(Ptr.LoadI32(Ptr.Add(info,28)))+":"+ToString(Ptr.LoadI32(Ptr.Add(info,44)))+":"+
+                    ToString(Ptr.LoadI32(Ptr.Add(info,48)));
+            }
+            Ptr.Free(info);
+        }
+        Ptr.CallI32(Kernel("CloseHandle"),h);
+        return id;
+    }
+    const buf=PosixLStat(path,StatReader());
+    if(Ptr.IsNull(buf)){return "";}
+    var id="";
+    if(StatKind(buf)=="dir"){
+        if(os.platform()=="macos"){
+            id=ToString(Ptr.LoadI32(buf))+":"+ToString(Ptr.LoadI64(Ptr.Add(buf,8)));
+        }else{
+            // statx device major/minor and inode survive DecodeLinuxStatx.
+            id=ToString(Ptr.LoadI32(Ptr.Add(buf,136)))+":"+ToString(Ptr.LoadI32(Ptr.Add(buf,140)))+":"+
+               ToString(Ptr.LoadI64(Ptr.Add(buf,32)));
+        }
+    }
+    Ptr.Free(buf);
+    return id;
+}
 pub fn CreateExclusive(path:string,text:string)->bool{
+    return CreatePosixFile(path,text,420);
+}
+fn CreatePosixFile(path:string,text:string,mode:int64)->bool{
     if(IsWindows()){return false;}
     const lib=PosixLib();
     const c=Ptr.ToCstr(path);
@@ -178,10 +263,12 @@ pub fn CreateExclusive(path:string,text:string)->bool{
     // (O_WRONLY=1, O_CREAT=64, O_TRUNC=512, O_EXCL=128 -> 705).
     var flags=3585;
     if(os.platform()!="macos"){flags=705;}
-    const fd=Ptr.CallI32(Ptr.Resolve(lib,"open"),c,flags,420);
+    const fd=Ptr.CallI32(Ptr.Resolve(lib,"open"),c,flags,mode);
     Ptr.Free(c);
     if(fd<0){return false;}
-    Ptr.CallI32(Ptr.Resolve(lib,"fchmod"),fd,420);
+    if(Ptr.CallI32(Ptr.Resolve(lib,"fchmod"),fd,mode)!=0){
+        Ptr.CallI32(Ptr.Resolve(lib,"close"),fd);RemovePath(path);return false;
+    }
     const data=Ptr.ToCstr(text);
     const len=text.AsBytes().Len() as int64;
     const got=Ptr.CallI64(Ptr.Resolve(lib,"write"),fd,data,len);
@@ -412,7 +499,14 @@ pub fn Manifest(root:string)->string{
     if(Ptr.IsNull(b.data)){return "";}
     const text=DecodeText(b,true);
     Ptr.Free(b.data);
+    // Source.Valid scans spans and duplicate keys. Validate JSON escapes
+    // before any field extraction can feed an invalid string to Json.Parse.
+    if(text.AsBytes().Len()!=b.size || !ProjectJson(text)){return "";}
     return text;
+}
+pub fn ProjectJson(text:string)->bool{
+    const data=text.AsBytes();
+    return data.Len()>0 && jsonwire.scan_window(data,0,data.Len(),1048576,16,262144).ok;
 }
 // An absent field denotes a software project. Never infer gameplay from a
 // stray source file or let case-insensitive hosts mask an incorrect manifest.
@@ -503,7 +597,7 @@ pub fn EnterStarterProject(root:string)->bool{
     const changed=Ptr.CallI32(Ptr.Resolve(PosixLib(),"chdir"),name)==0;
     Ptr.Free(name);return changed;
 }
-fn NewPrivateDirectory(path:string)->bool{
+pub fn NewPrivateDirectory(path:string)->bool{
     if(IsWindows()){
         const name=gui.to_utf16(limits.Local(path));
         const ok=Ptr.CallI32(Kernel("CreateDirectoryW"),name,0)!=0;
@@ -513,7 +607,7 @@ fn NewPrivateDirectory(path:string)->bool{
     const ok=Ptr.CallI32(Ptr.Resolve(PosixLib(),"mkdir"),c,448)==0;
     Ptr.Free(c);return ok;
 }
-fn ExclusiveBlob(path:string,data:ptr,size:int64)->bool{
+pub fn ExclusiveBlob(path:string,data:ptr,size:int64)->bool{
     if(IsWindows()){
         const name=gui.to_utf16(limits.Local(path));
         const h=Ptr.CallPtr(Kernel("CreateFileW"),name,1073741824,0,0,1,128,0);
@@ -537,7 +631,7 @@ fn ExclusiveBlob(path:string,data:ptr,size:int64)->bool{
 }
 // Ordinary rename may replace an existing empty directory. Fail closed if
 // the platform has no atomic no-replacement primitive.
-fn PublishDirectory(stage:string,destination:string)->bool{
+pub fn PublishDirectory(stage:string,destination:string)->bool{
     if(IsWindows()){
         const a=gui.to_utf16(limits.Local(stage));const b=gui.to_utf16(limits.Local(destination));
         const ok=Ptr.CallI32(Kernel("MoveFileW"),a,b)!=0;
@@ -556,7 +650,7 @@ fn PublishDirectory(stage:string,destination:string)->bool{
     Ptr.Free(a);Ptr.Free(b);
     return ok;
 }
-fn RemoveStageEntry(path:string,dir:bool){
+pub fn RemoveStageEntry(path:string,dir:bool){
     if(IsWindows()){
         const name=gui.to_utf16(limits.Local(path));
         if(dir){Ptr.CallI32(Kernel("RemoveDirectoryW"),name);}
@@ -568,17 +662,15 @@ fn RemoveStageEntry(path:string,dir:bool){
     Ptr.CallI32(Ptr.Resolve(PosixLib(),"rmdir"),c);
     Ptr.Free(c);
 }
-// Exclusive private writes and one atomic publish. Never replace a user project.
-pub fn CreateStarter(profile:string,files:List<string>,contents:List<string>,marker:string)->bool{
-    const base=profile+"/BlackEngine";
-    const parent=base+"/Projects";
-    const dest=parent+"/Untitled";
-    if(!Safe(profile) || !PlainDirectory(profile) || files.Len()!=contents.Len()){return false;}
-    if(!PlainDirectory(base) && (!NewPrivateDirectory(base) || !PlainDirectory(base))){return false;}
-    if(!PlainDirectory(parent) && (!NewPrivateDirectory(parent) || !PlainDirectory(parent))){return false;}
+// Publish a fully initialized project only after an explicit creation request.
+// The destination and private staging directory must have the same parent.
+pub fn PublishProject(parent:string,name:string,files:List<string>,contents:List<string>)->bool{
+    if(name=="" || name.Contains("/") || name.Contains("\\") || name.Contains("..") ||
+       !Safe(parent) || !PlainDirectory(parent) || files.Len()!=contents.Len()){return false;}
+    const dest=parent+"/"+name;
     const nonce=NewRoom();
     if(nonce.Len()!=32 || !Absent(dest)){return false;}
-    const stage=parent+"/.Untitled-"+nonce;
+    const stage=parent+"/.be-project-"+nonce;
     if(!NewPrivateDirectory(stage)){return false;}
     const dirs=["assets","src"];
     var count:int32=0;
@@ -594,20 +686,42 @@ pub fn CreateStarter(profile:string,files:List<string>,contents:List<string>,mar
         Ptr.Free(data);
         done+=1;
     }
-    const mark=stage+"/.blackengine-starter";
-    if(ok){
-        const body=Ptr.ToCstr(marker);
-        ok=ExclusiveBlob(mark,body,marker.AsBytes().Len());
-        Ptr.Free(body);
-        if(ok && PublishDirectory(stage,dest)){return true;}
-        RemoveStageEntry(mark,false);
-    }
+    if(ok && PublishDirectory(stage,dest)){return true;}
     while(done>0){done-=1;RemoveStageEntry(stage+"/"+files.Get(done),false);}
     while(count>0){count-=1;RemoveStageEntry(stage+"/"+dirs.Get(count),true);}
     RemoveStageEntry(stage,true);
     return false;
 }
+// Per-user state must not switch the editor's project filesystem root.
+// The caller holds the advisory lock and has checked the directory ancestry.
+pub fn WriteRecentProjects(profile:string,text:string)->bool{
+    const dir=profile+"/BlackEngine";
+    if(!Safe(profile) || !PlainDirectory(profile)){return false;}
+    if(!PlainDirectory(dir) && (!NewPrivateDirectory(dir) || !PlainDirectory(dir))){return false;}
+    const path=dir+"/recent-projects.json";
+    const nonce=NewRoom();
+    if(nonce.Len()!=32){return false;}
+    const temp=dir+"/.recent-"+nonce+".tmp";
+    var ok=false;
+    if(IsWindows()){
+        const data=Ptr.ToCstr(text);
+        const written=ExclusiveBlob(temp,data,text.AsBytes().Len());
+        Ptr.Free(data);
+        if(!written){return false;}
+        const a=gui.to_utf16(limits.Local(temp));const b=gui.to_utf16(limits.Local(path));
+        ok=Ptr.CallI32(Kernel("MoveFileExW"),a,b,9)!=0;
+        Ptr.Free(a);Ptr.Free(b);
+    }else{
+        // Project paths are private even if an older profile directory is shared.
+        if(!CreatePosixFile(temp,text,384)){return false;}
+        ok=RenamePath(temp,path);
+    }
+    if(!ok){RemoveStageEntry(temp,false);}
+    return ok;
+}
 pub fn Engine(arg:string)->string {
+    const source=SourceRoot();
+    if(source!=""){return source;}
     if(arg!=""){return arg;}
     if(!IsWindows()){return Getenv("BLACKENGINE_ROOT");}
     const env=Getenv("BLACKENGINE_ROOT");
@@ -1174,7 +1288,8 @@ pub fn DecodeText(b:Blob,allowCR:bool)->string{
     i=0;
     while(i<b.size){
         var stop=Math.Imin(b.size,i+4000);
-        while(stop<b.size && Ptr.LoadU8(Ptr.Add(b.data,stop))/64==2){stop-=1;}
+        while(stop>i && stop<b.size && Ptr.LoadU8(Ptr.Add(b.data,stop))/64==2){stop-=1;}
+        if(stop<=i){return "";}
         const end=Ptr.Add(b.data,stop);const saved=Ptr.LoadI32(end);
         Ptr.StoreI32(end,0);
         chunks.Push(Ptr.ReadCstr(Ptr.Add(b.data,i)));

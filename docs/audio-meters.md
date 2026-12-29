@@ -13,22 +13,22 @@ import "../audio/Duplex.wang" as duplex;
 
 fn main(){
     const system=audio.AudioNew(8,480);
-    const d=duplex.create(2,960,480);
-    duplex.metering(d,true);
-    const h=duplex.open(d,42,"voice",false);
+    const d=duplex.Create(2,960,480);
+    duplex.Metering(d,true);
+    const h=duplex.Open(d,42,"voice",false);
     const pcm:List<int64> = List.New();
     pcm.Push(640);pcm.Push(-1350);
-    AssertEq(duplex.write(d,h,pcm),2);
-    const bytes=duplex.mix(d,system,2);
+    AssertEq(duplex.Write(d,h,pcm),2);
+    const bytes=duplex.Mix(d,system,2);
     AssertEq(bytes.Len(),8);
-    AssertEq(duplex.peak(d,"voice",false),1350);
-    AssertEq(duplex.peak(d,"master",true),1350);
-    duplex.metering(d,false);
-    duplex.dispose(d);
+    AssertEq(duplex.Peak(d,"voice",false),1350);
+    AssertEq(duplex.Peak(d,"master",true),1350);
+    duplex.Metering(d,false);
+    duplex.Dispose(d);
 }
 ```
 
-`peak(d,track,right)` 返回 `int64`。右声道传 `true`，左声道传 `false`。轨道名区分大小写。
+`Peak(d,track,right)` 返回 `int64`。右声道传 `true`，左声道传 `false`。轨道名区分大小写。
 
 | 轨道名 | 信号来源 |
 | --- | --- |
@@ -52,7 +52,7 @@ fn main(){
 
 创建有效的 Duplex 实例时为计量预留 `4 × block + 10` 个 `int64` 槽位。开关、峰值累积与读取不新建容器。各帧的四轨临时样本在混音后擦除，避免短块复用长块残余。
 
-[AudioMixOverlayMetered](../src/audio/AudioSystem.wang) 与原有 `AudioMixOverlay` 共用一次混音。参数依次为 `system, frames, mono, music_q15, sfx_q15, stems, peaks`。通常只需调用上层 `duplex.mix`。自行接入时需遵循以下约定。
+[AudioMixOverlayMetered](../src/audio/AudioSystem.wang) 与原有 `AudioMixOverlay` 共用一次混音。参数依次为 `system, frames, mono, music_q15, sfx_q15, stems, peaks`。通常只需调用上层 `duplex.Mix`。自行接入时需遵循以下约定。
 
 - `frames` 在 1 到 `system.max_frames` 之间，`mono` 至少包含这么多个已合成的单声道样本。两项增益范围为 0 至 32768。
 - `stems` 至少包含 `4 × frames` 个值。每帧依次为音乐、音效、旁白、语音的已处理单声道贡献，取值符合 Duplex 的最多 32 路 PCM16 输入限制。该数据只用于测量，实际叠加使用 `mono`。

@@ -1,0 +1,175 @@
+// Native editor and CLI share CanvasDraft, the bounded host snapshots,
+// font registry, and the exact same software ModelView and world renderer.
+import png;
+import "Host.wang" as host;
+import "DownloadStore.wang" as store;
+import "NativeBuild.wang" as build;
+import "CanvasImport.wang" as importer;
+import "CanvasRecipe.wang" as recipe;
+import "CanvasModels.wang" as models;
+import "CanvasDraft.wang" as draft;
+import "PanelStorage.wang" as storage;
+import "GameControls.wang" as controls;
+import "../../src/ui/UiProfile.wang" as profile;
+import "../../src/ui/CanvasAsset.wang" as asset;
+import "../../src/ui/UiDocument.wang" as screen;
+import "../../src/ui/CanvasStage.wang" as stage;
+import "../../src/ui/WorldCanvas.wang" as world;
+import "../../src/core/Image.wang" as image;
+@Version("1")
+
+fn Error(reason:string)->json{
+    const r=Json.Object();Json.Put(r,"ok",Json.FromBool(false));store.Text(r,"error",reason);return r;
+}
+fn Read(path:string,limit:int64)->string{
+    if(!store.Safe(path)){return "";}
+    const blob=host.BoundedSnapshot(path,limit,true,1);
+    if(Ptr.IsNull(blob.data)){return "";}
+    const text=host.DecodeText(blob,true);Ptr.Free(blob.data);return text;
+}
+// Move a complete file from a private sibling with rename-no-replace.
+fn Save(path:string,data:bytes)->bool{
+    const parent=store.Parent(path);
+    if(data.Len()==0 || !store.Safe(path) || !host.PlainDirectory(parent) || !host.Absent(path)){return false;}
+    const nonce=host.NewRoom();if(nonce.Len()!=32){return false;}
+    const temp=parent+"/.be-ui-"+nonce;
+    if(!host.NewPrivateDirectory(temp)){return false;}
+    const file=temp+"/result";
+    const done=store.Ok(Sys.FsWriteByteBuf(file,data)) && host.PublishDirectory(file,path);
+    if(!done){host.RemoveStageEntry(file,false);}
+    host.RemoveStageEntry(temp,true);return done;
+}
+fn Canvas(body:string,path:string)->json{
+    if(!path.ToLower().EndsWith(".canvas")){return Error("Choose a new .canvas file");}
+    const d=draft.Open(body);if(!d.valid){return Error(d.error);}
+    if(!Save(path,body.AsBytes())){return Error("Cannot create canvas. Choose a new file in an existing directory");}
+    const report=recipe.Inspect(d);store.Text(report,"canvas",path);return report;
+}
+fn Root(path:string)->string{
+    var root=store.Parent(path);
+    // A PSD import is exactly assets/<folder>/screen.canvas. The folder
+    // itself can be named "assets". Prefer the host project's manifest.
+    var nearest="";
+    while(root!=""){
+        if(root.EndsWith("/assets")){
+            const candidate=store.Parent(root);
+            if(nearest==""){nearest=candidate;}
+            if(store.File(candidate+"/blackengine.project.json") || store.File(candidate+"/project.toml")){return candidate;}
+        }
+        root=store.Parent(root);
+    }
+    if(path.EndsWith("/assets/assets/screen.canvas")){return store.Parent(nearest);}
+    return nearest;
+}
+fn Png(img:image.Image)->bytes{
+    const w=img.w as int32;const h=img.h as int32;const data=Bytes.New(w*h*4);
+    for i in 0..w*h{
+        const k=i as int32;
+        data[4*k]=img.rgb.Get(3*k) as int32;data[4*k+1]=img.rgb.Get(3*k+1) as int32;
+        data[4*k+2]=img.rgb.Get(3*k+2) as int32;data[4*k+3]=255;
+    }
+    const out=png.encode_rgba8(data,0,w,h,w*4,png.encoded_len_rgba8(w,h));
+    if(!out.ok){return Bytes.New(0);}return out.data;
+}
+fn Render(body:string,root:string,args:List<string>)->json{
+    const path=build.Absolute(args.Get(3));var perspective=false;var lang="";var data="";var scale:int64=0;
+    var at:int32=4;
+    while(at<args.Len()){
+        const flag=args.Get(at);at+=1;
+        if(flag=="--world" && !perspective){perspective=true;continue;}
+        if(at>=args.Len() || args.Get(at)==""){return Error("Missing value for "+flag);}
+        const value=args.Get(at);at+=1;
+        if(flag=="--lang" && lang=="" && ["en","zh-CN","zh-TW"].Contains(value)){lang=value;}
+        else if(flag=="--profile" && data=="" && value.ToLower().EndsWith(".json")){
+            data=Read(build.Absolute(value),262144);if(data==""){return Error("Cannot read profile");}
+        }else if(flag=="--scale" && scale==0){
+            if(value.Len()>3){return Error("Invalid font scale");}
+            for c in value.AsBytes(){if(c<48 || c>57){return Error("Invalid font scale");}}
+            scale=ParseI64(value);if(scale<50 || scale>200){return Error("Expected 50..200 percent");}
+        }else{return Error("Unexpected option or value "+flag);}
+    }
+    if(lang=="" && data!=""){lang=controls.SystemLocale();}
+    if(lang!="" && data==""){return Error("--lang requires --profile");}
+    if(!path.ToLower().EndsWith(".png")){return Error("Choose a new .png file");}
+    const p=stage.Load(body,1920,1080);if(p.error!=""){return Error(p.error);}
+    if(root=="" && (p.doc.kinds.Contains("Image") || p.doc.kinds.Contains("ModelView"))){
+        return Error("Save canvases with images or models under PROJECT/assets/");
+    }
+    const fonts=models.Fonts();
+    if(scale>0){fonts.book.Scale(scale);}
+    if(data!=""){
+        const problem=profile.Configure(screen.Attach(p.doc,fonts.book),data.AsBytes(),lang);
+        if(problem!=""){return Error(problem);}
+    }
+    const issue=models.BindCached(p.doc,root,fonts);
+    if(issue!=""){return Error(issue);}
+    var img=p.panel.texture;
+    if(perspective){
+        p.yaw=24;p.ortho=false;
+        if(!stage.Render(p)){return Error(p.error);}
+        img=p.img;
+    }else if(world.Refresh(p.panel)<0){return Error(p.panel.sys.renderError);}
+    if(!Save(path,Png(img))){return Error("Cannot write preview. Choose a new file in an existing directory");}
+    const r=Json.Object();Json.Put(r,"ok",Json.FromBool(true));store.Text(r,"png",path);
+    Json.Put(r,"width",Json.FromI64(img.w));Json.Put(r,"height",Json.FromI64(img.h));
+    Json.Put(r,"hash",Json.FromI64(image.FrameHash(img)));
+    Json.Put(r,"fontScale",Json.FromI64(fonts.book.percent));store.Text(r,"language",lang);
+    Json.Put(r,"missingGlyphs",Json.FromI64(fonts.missing));Json.Put(r,"overflow",Json.FromI64(fonts.overflow));
+    return r;
+}
+pub fn Run(args:List<string>)->json{
+    if(args.Len()<3){return Error("Expected ui create, inspect, patch, profile, prefab, instantiate, render or import-psd");}
+    const cmd=args.Get(1);const path=build.Absolute(args.Get(2));
+    if(cmd=="reimport-psd" && args.Len()==4){return importer.Reimport(path,build.Absolute(args.Get(3)));}
+    if(cmd=="reimport-psd" && args.Len()==6 && args.Get(4)=="--original"){
+        return importer.Upgrade(path,build.Absolute(args.Get(3)),build.Absolute(args.Get(5)));
+    }
+    if(cmd=="import-psd" && args.Len()==4){return importer.Import(path,build.Absolute(args.Get(3)));}
+    if(cmd=="create" && args.Len()==3){return Canvas(recipe.Starter(),path);}
+    if(!path.ToLower().EndsWith(".canvas")){return Error("Expected .canvas");}
+    const body=Read(path,32768);if(body==""){return Error("Missing, unsafe or invalid .canvas");}
+    if((cmd=="prefab" && args.Len()==5) || (cmd=="instantiate" && args.Len()==6)){
+        const d=draft.Open(body);if(!d.valid || d.nextUid<1){return Error("Expected a V2 canvas");}
+        const value=args.Get(args.Len()-2);
+        if(value.Len()<1 || value.Len()>10){return Error("Invalid UID");}
+        for c in value.AsBytes(){if(c<48 || c>57){return Error("Expected numeric UID");}}
+        const uid=ParseI64(value);const row=draft.Resolve(d,uid);
+        if(row<0 && (cmd=="prefab" || value!="0")){return Error("Unknown UID");}
+        const dest=build.Absolute(args.Get(args.Len()-1));
+        if(cmd=="prefab"){
+            if(!dest.ToLower().EndsWith(".prefab.canvas")){return Error("Choose a new .prefab.canvas file");}
+            d.Select(row);const branch=draft.Prefab(d);if(branch==""){return Error(d.error);}
+            return Canvas(branch,dest);
+        }
+        const prefab=build.Absolute(args.Get(3));
+        if(!prefab.ToLower().EndsWith(".prefab.canvas") || !draft.Instantiate(d,Read(prefab,32768),row)){
+            return Error("Expected a compatible .prefab.canvas file. "+d.error);
+        }
+        return Canvas(draft.SaveText(d),dest);
+    }
+    if(cmd=="profile" && args.Len()==4){
+        const dest=build.Absolute(args.Get(3));const text=profile.Template(asset.Decode(body));
+        if(text==""){return Error("Expected a valid V2 canvas");}
+        if(!dest.ToLower().EndsWith(".json") || !Save(dest,text.AsBytes())){return Error("Choose a new .json file");}
+        const r=Json.Object();Json.Put(r,"ok",Json.FromBool(true));store.Text(r,"profile",dest);return r;
+    }
+    if(cmd=="inspect" && args.Len()==3){return recipe.Inspect(draft.Open(body));}
+    if(cmd=="apply" && args.Len()==6 && args.Get(4)=="--expect"){
+        const root=Root(path);const hash=Crypto.Sha256(body);
+        if(root=="" || args.Get(5)!=hash){return Error("Expected a project canvas and its current inspect revision");}
+        const ops=build.Absolute(args.Get(3));
+        if(!ops.ToLower().EndsWith(".json")){return Error("Expected .json edits");}
+        const edits=recipe.Patch(body,Read(ops,131072).AsBytes());if(edits.error!=""){return Error(edits.error);}
+        const saved=storage.SaveCanvas(root,path.Substr(root.Len()+1,path.Len()-root.Len()-1),body,edits.body);
+        if(!saved.ok){return Error(saved.error);}
+        const report=recipe.Inspect(draft.Open(edits.body));store.Text(report,"canvas",path);store.Text(report,"previous",hash);
+        return report;
+    }
+    if(cmd=="patch" && args.Len()==5){
+        const ops=build.Absolute(args.Get(3));if(!ops.ToLower().EndsWith(".json")){return Error("Expected .json edits");}
+        const edits=recipe.Patch(body,Read(ops,131072).AsBytes());if(edits.error!=""){return Error(edits.error);}
+        return Canvas(edits.body,build.Absolute(args.Get(4)));
+    }
+    if(cmd=="render" && args.Len()>=4){return Render(body,Root(path),args);}
+    return Error("Invalid ui arguments. Run be help");
+}

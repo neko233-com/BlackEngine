@@ -1,34 +1,26 @@
 # 战后领牌
 
-[本地源码候选和迁移说明](Ownership.md)记录 2026-12-22 的严格检查与配置测试。当前示例锁定的是四个可选库和 JSON 库的补丁版。下方保留原有 macOS 验收记录。
+[依赖与验证记录](Ownership.md)列出当前锁定的提交。以下历史数据保留对应的工具链和日期。
 
-从 BlackEngine 根目录进入本示例即可单独构建。四个可选库都通过 Git 标签 `v0.1.1` 引入，`wang.lock` 同时锁定间接依赖 `wang-json`。复制示例时保留清单和锁文件。引擎根包、编辑器和默认模板均无新增依赖。
+Camera2D、Input、Inventory 和共用的 wang-json 通过官方 Git 仓库的 `main` 分支引入，`wang.lock` 固定各自的提交。Tween 来自引擎的 [`packages/blackengine-tween`](../../packages/blackengine-tween)。复制示例时保留该目录、两个项目的清单和锁文件，并保持相对路径。
 
 一次遭遇中，Input 将宿主传入的 Space 映射到 Collect。Inventory 检查牌组是否放得下两张 Comet，容量不足时保留全部奖励，腾出空间后需重新按键。领取成功时用 Camera2D 记录卡牌的屏幕起点，Tween 在 240 ms 内把牌从该起点移到牌组图标。飞行途中移动镜头或缩放时，卡牌沿同一条屏幕路径前进。输入按 16 ms 固定步推进，表现层使用独立的毫秒参数。示例在控制台输出坐标，未连接窗口、键盘或 GPU。
 
 ## 本机复现
 
-在 PowerShell 7 中从 BlackEngine 根目录运行。首次准备需访问公开 Git 仓库。已有匹配的本机缓存时可跳过 `get`。
+在示例目录使用已支持 `const` 的全局 Wang。首次联网准备请在保留目录布局的临时副本内执行 `wang get --update`，核对生成的 `wang.lock` 与原锁逐项一致。已有对应缓存后，回到原示例目录运行下列命令。
 
-```powershell
-. ./scripts/guard.ps1
-$w = Get-Wang
-Push-Location ./examples/optional-gameplay
-try {
-    Invoke-BeProcess $w @('get') 120
-    Invoke-BeProcess $w @('run','src/main.wang') 30
-    Invoke-BeProcess $w @('test','tests/Reward.test.wang','-j','1') 60
-    Invoke-BeProcess $w @('test','tests/Reward.test.wang','-j','1','--native') 90
-    Invoke-BeProcess $w @('build-bin','src/main.wang','--backend','native','--no-plugins','-o','build/reward') 120
-    $exe = 'card-reward'
-    if ($IsWindows) { $exe += '.exe' }
-    Invoke-BeProcess (Join-Path $PWD "build/reward/$exe") @() 30
-} finally {
-    Pop-Location
-}
+```sh
+wang get
+wang check src/main.wang --ownership
+wang run src/main.wang
+wang test tests --strict --quiet
+wang test tests --strict --native --quiet
+wang build-bin src/main.wang --backend native --no-plugins -o build/reward
+./build/reward/card-reward
 ```
 
-macOS 上 VM 和 native 各通过 3 个用例，覆盖单次领取、容量不足后重试、移镜与动画端点。VM 和 AOT 程序均输出
+macOS arm64 上，当前锁定依赖的 VM 和原生测试各通过 16 项。VM 和 AOT 程序输出一致。
 
 ```text
 reward=collected cards=2 from=240.0,120.0 mid=504.0,264.0 to=592.0,312.0
@@ -36,7 +28,7 @@ reward=collected cards=2 from=240.0,120.0 mid=504.0,264.0 to=592.0,312.0
 
 ## 四库独立增删
 
-[Selection.wang](tests/Selection.wang) 从当前清单和[单库测试](tests/modules)生成一个临时测试入口。每轮移除一条 Git 依赖和对应测试，运行其余三项。然后在同一临时项目加回该库，复测加回的功能。两步都用原锁作起点，普通 `get` 重新解析，逐条比对仓库、标签和提交。少一个直接依赖时应剩 4 条锁记录，恢复后为 5 条，其中均包含共享的 `wang-json`。测试入口独立于依赖四库的战后领牌程序。
+[Selection.wang](tests/Selection.wang) 根据项目清单和[单库测试](tests/modules)生成独立测试入口。每轮从受管临时项目中移除一个依赖和对应测试，运行其余三项，再加回复测。每步都从原锁开始，执行 `get` 后逐条核对来源、分支和提交。Tween 的相对路径按临时目录深度调整。省略一库时锁文件有 4 条记录，恢复后有 5 条，其中共享的 `wang-json` 始终只出现一次。
 
 从 BlackEngine 根目录执行。需要已准备好上面的 Git 包缓存。命令仅覆盖受管临时目录内的清单与锁。严格检查失败会逐项输出诊断，运行完所有组合后返回失败。
 

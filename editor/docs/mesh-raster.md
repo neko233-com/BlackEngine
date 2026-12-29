@@ -4,7 +4,7 @@
 
 ## 接入
 
-Inspector 持有一个 `surface()` 返回的缓冲。装载模型后先调用 `data.finish(m)` 验证索引与坐标并计算包围球。当模型、相机、显示模式、姿态或目标尺寸变化时，使用同一缓冲重新渲染。
+Inspector 持有一个 `Surface()` 返回的缓冲。装载模型后先调用 `data.Finish(m)` 验证索引与坐标并计算包围球。当模型、相机、显示模式、姿态或目标尺寸变化时，使用同一缓冲重新渲染。
 
 以下示例的导入路径相对于 `editor/tests/`。
 
@@ -14,15 +14,15 @@ import "../src/MeshRaster.wang" as raster;
 @Version("1")
 
 fn redraw(s:raster.Surface,m:data.Mesh)->bool{
-    return raster.render(s,m,300,210,32.0,18.0,1.0,0);
+    return raster.Render(s,m,300,210,32.0,18.0,1.0,0);
 }
 
 fn pose(s:raster.Surface,m:data.Mesh)->bool{
-    return raster.render_pose(s,m,300,210,32.0,18.0,1.0,0,0.25,0.0,0.0,45.0);
+    return raster.RenderPose(s,m,300,210,32.0,18.0,1.0,0,0.25,0.0,0.0,45.0);
 }
 ```
 
-`render` 的参数依次为缓冲、模型、宽、高、相机偏航角、俯仰角、缩放和显示模式。`render_pose` 在末尾追加 `dx,dy,dz,actorYaw`。这些值全为零时两个入口等价。
+`Render` 的参数依次为缓冲、模型、宽、高、相机偏航角、俯仰角、缩放和显示模式。`RenderPose` 在末尾追加 `dx,dy,dz,actorYaw`。这些值全为零时两个入口等价。
 
 - 相机朝 +Z 观察，+Y 朝上。偏航角、俯仰角和模型偏航角均以度为单位，绝对值上限为十亿度，整圈回绕。
 - 模型先绕自身包围球中心的 +Y 轴旋转，再沿世界坐标轴平移，最后应用相机变换。三轴平移量以包围球半径为单位，每轴范围为 -4 至 4。`mesh_motion` 的整数姿态需要先分别除以 1000.0。
@@ -44,7 +44,7 @@ fn pose(s:raster.Surface,m:data.Mesh)->bool{
 
 - 宽高各允许 1 至 512 像素，顶点和三角形分别最多 65536 个。仅变换索引实际引用的顶点。
 - 绘制前先统计所有非退化三角形在画布内包围矩形的候选像素数。超过 2000000 次检查时拒绝整帧，避免堆叠面反复覆盖同一区域。可尝试降低画布尺寸或简化网格。
-- 输入无效或超过预算时返回 `false`，`s.error` 给出原因，宽高、哈希和覆盖数归零，像素列表清空。切换素材时可主动调用 `invalidate(s)`，同时清除上一条错误。
+- 输入无效或超过预算时返回 `false`，`s.error` 给出原因，宽高、哈希和覆盖数归零，像素列表清空。切换素材时可主动调用 `Invalidate(s)`，同时清除上一条错误。
 - 深度和变换缓存按已使用的最大尺寸增长。界面重复刷新时复用同一实例。关闭 Inspector 时释放宿主持有的引用即可。
 
 回归用例见 [MeshRaster.test.wang](../tests/MeshRaster.test.wang)，包括交叉深度平面、后层线框遮挡、旋转定焦、朝向独立的世界位移、过量覆盖和无效帧恢复。

@@ -2,15 +2,17 @@
 
 ## 当前依赖
 
-[wang.lock](wang.lock) 锁定五个 `v0.1.1` 标签。执行 `wang get` 后，分别对 `src/main.wang` 和 `tests/Reward.test.wang` 执行 `wang check <路径> --ownership` 即可核对真实 Git 包的借用关系。引擎根包无需新增依赖。
+[wang.lock](wang.lock) 固定四个 Git 提交，并记录本地 Tween 依赖。按[本机复现](README.md#本机复现)准备缓存后，可在示例目录运行 `wang check src/main.wang --ownership` 和 `wang check tests/Reward.test.wang --ownership`。
 
-| 依赖 | 提交 |
+| 依赖 | 提交或位置 |
 | --- | --- |
-| wang-json | `cf8876de` |
-| BlackEngine-Camera2D | `baf208ae` |
-| BlackEngine-Input | `17f57fd1` |
-| BlackEngine-Inventory | `96b470eb` |
-| BlackEngine-Tween | `a17a267c` |
+| wang-json | `e0625eab` |
+| BlackEngine-Camera2D | `311d4cda` |
+| BlackEngine-Input | `f8906e67` |
+| BlackEngine-Inventory | `c1228331` |
+| BlackEngine-Tween | [引擎内的 Tween](../../packages/blackengine-tween/wang.toml) |
+
+Tween 与其他三个库使用相同的 `wang-json` 分支和提交。将它单独换回旧的 Git 声明会带入另一份 `wjson` 锁，导致依赖冲突。
 
 ## 早期验证记录
 

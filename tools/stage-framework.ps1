@@ -109,7 +109,17 @@ if ([IO.Path]::Exists($manifest)) {
         throw 'Expected a clean BlackEngine player manifest'
     }
 }
-if ($profile -cnotmatch '\[dependencies\]\s*\z') {throw 'Expected an empty engine dependency table'}
+# The source engine pins Spine2D in its own lock. Full binds the same SDK
+# locally. Neither dependency belongs in the offline framework stage, where
+# an imported project's Spine runtime already has a project-local SDK.
+$table='[dependencies]'
+$sections=$profile.Split($table,[StringSplitOptions]::None)
+if ($sections.Count -ne 2 -or $sections[1].Trim() -cnotin @(
+        'spine2d = { git = "https://github.com/neko233-com/BlackEngine-Spine2D", branch = "main" }',
+        'spine2d = { path = "packages/BlackEngine-Spine2D" }')) {
+    throw 'Expected the engine Spine2D dependency only'
+}
+$profile=$sections[0]+$table
 $dest="$Stage/$vendor"
 [void][IO.Directory]::CreateDirectory("$dest/src")
 foreach ($name in $files.Keys) { [IO.File]::WriteAllBytes("$dest/src/$name",$files[$name]) }

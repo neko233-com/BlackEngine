@@ -4,7 +4,8 @@ param()
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/../scripts/guard.ps1"
-$base=New-BeRunCache
+$lease=New-BeRunCache
+$base=$lease.FullName
 $bad=0
 function Refuse([scriptblock]$Run,[string]$Why) {
     try { $null=& $Run } catch {
@@ -16,10 +17,55 @@ function Refuse([scriptblock]$Run,[string]$Why) {
 }
 function Scan { & "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $project }
 function Write-Source([string]$Text) { [IO.File]::WriteAllText($file,$Text) }
+function Assert-SpatialBoundary([string]$FullProject) {
+    # The current 3D preset keeps renderer Maps in Session. Both the source
+    # and the actual player stage must reject them at the BES1 boundary.
+    $lookup="$FullProject/src/be/graphics/VirtualGeometry.wang"
+    if ([IO.File]::ReadAllText($lookup) -cnotmatch '\bindex\s*:\s*Map\s*<') {
+        throw 'Review the 3D render state before changing the BES1 expectation'
+    }
+    $stage="$base/stage-spatial"
+    [void][IO.Directory]::CreateDirectory("$stage/src")
+    & "$PSScriptRoot/stage-game.ps1" -Project $FullProject -Stage $stage -ModuleSourcesOnly
+    $sourceArgs=@{Source="$FullProject/src";PackageRoot=$FullProject}
+    $stageArgs=@{Source="$stage/src/project";PackageRoot=$stage}
+    $initial=& "$PSScriptRoot/reload-schema.ps1" @sourceArgs -DigestOnly
+    $staged=& "$PSScriptRoot/reload-schema.ps1" @stageArgs -DigestOnly
+    if ($staged.Digest -cne $initial.Digest -or $staged.Files -ne $initial.Files) {throw '3D preset staging drift'}
+    $errorPattern='^Unsupported reload class: be/graphics/VirtualGeometry\.wang$'
+    Refuse { & "$PSScriptRoot/reload-schema.ps1" @sourceArgs } $errorPattern
+    Refuse { & "$PSScriptRoot/reload-schema.ps1" @stageArgs } $errorPattern
+    "demo3d spatial files=$($initial.Files) BES1 rejected renderer Maps in source and player stage"
+}
 try {
     foreach ($id in 'demo2d','demo3d') {
-        $project=Join-Path $base.FullName "星海 $id"
+        $project=Join-Path $base "星海 $id"
         $null=& "$PSScriptRoot/templates.ps1" -Action Create -Id $id -ScenePreset gameplay -Project $project
+        $label=$id
+        if ($id -eq 'demo3d') {
+            Assert-SpatialBoundary $project
+            # Exercise every positive layout check in a separate project
+            # using the real Demo3D simulation with a data-only session.
+            $full=$project
+            $label='demo3d data'
+            $project=Join-Path $base "星海 $label"
+            [void][IO.Directory]::CreateDirectory("$project/src")
+            foreach ($leaf in 'project.toml','blackengine.project.json','wang.toml',
+                'src/main.wang','src/Logger.wang','src/ImageIo.wang','src/Png.wang',
+                'src/Demo3d.wang','src/Anime3d.wang','src/Frame.wang','src/Bits.wang','src/Wmath.wang') {
+                [IO.File]::Copy("$full/$leaf","$project/$leaf")
+            }
+            [IO.File]::WriteAllText("$project/src/gameplay.wang",@'
+import "Demo3d.wang" as game;
+@Version("1")
+pub class Session { state: game.State; speed: int64; poses: List<float64>; }
+pub fn start(speed: int64) -> Session {
+    const poses: List<float64> = List.New();
+    while (poses.Len() < 68) { poses.Push(0.0); }
+    return new Session { state: game.InitialState(), speed: speed, poses: poses };
+}
+'@)
+        }
         $src="$project/src"
         $file="$src/gameplay.wang"
         $text=[IO.File]::ReadAllText($file)
@@ -74,7 +120,7 @@ var local = "class var ptr"; /* import xyz; */
             Refuse { & "$PSScriptRoot/build-reload.ps1" -Project $project -NativeDir $src -Generation 1 } 'private native preview'
         }
         if ((Scan).Digest -cne $initial.Digest) { throw 'Guard wrote to sources' }
-        "$id files=$($initial.Files) schema=$($initial.Schema)"
+        "$label files=$($initial.Files) schema=$($initial.Schema)"
     }
     # A method may contain nested blocks, constructors and literal delimiters.
     # Ensure a later member cannot disappear from the field fingerprint.
@@ -185,9 +231,9 @@ var local = "class var ptr"; /* import xyz; */
     $declaration+$ref.Replace('vendor/','../') | Set-Content $toml
     Refuse { With-Package -Quick } 'explicit fw dependency'
     $declaration+$ref | Set-Content $toml
-    Refuse { & "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $base.FullName } 'does not belong'
+    Refuse { & "$PSScriptRoot/reload-schema.ps1" -Source $src -PackageRoot $base } 'does not belong'
     if ((With-Package).Digest -cne $known.Digest -or (With-Package).Schema -cne $known.Schema) { throw 'Recovery failed' }
     "PASS reload schema: $bad refusals"
 } finally {
-    Close-BeRunCache $base
+    Close-BeRunCache $lease
 }

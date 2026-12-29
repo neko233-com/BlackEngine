@@ -1,0 +1,313 @@
+// Git plumbing for a local project root. No command line is evaluated by a
+// shell. Never discover a repository above the chosen project directory.
+import os;
+import "Vcs.wang" as vcs;
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+@Version("1")
+
+// Never resolve an executable relative to a project, even if an inherited
+// ProgramFiles setting is missing or malformed on Windows.
+pub fn ProgramPath(windows:bool,programFiles:string)->string{
+    if(!windows){return "/usr/bin/git";}
+    const dir=store.Path(programFiles);
+    if(dir.Len()<4 || dir.Substr(1,2)!=":/" || !"abcdefghijklmnopqrstuvwxyz".Contains(dir.Substr(0,1).ToLower()) ||
+       dir.Substr(2,dir.Len()-2).Contains(":") || dir.Contains("//") || dir.Contains("\"") || !Plain(dir)){return "";}
+    for part in dir.Split("/"){if(part=="." || part==".." || part==""){return "";}}
+    return dir+"/Git/cmd/git.exe";
+}
+pub fn Program()->string{return ProgramPath(host.IsWindows(),host.Getenv("ProgramFiles"));}
+fn Disabled()->string{if(host.IsWindows()){return "NUL";}return "/dev/null";}
+fn Options(root:string)->List<string>{
+    const argv:List<string> = ["--no-pager","--no-optional-locks","--no-replace-objects","--literal-pathspecs",
+        "-c","core.fsmonitor=false","-c","core.hooksPath="+Disabled(),"-c","core.quotePath=false","-c","color.ui=false",
+        "-c","credential.interactive=false","-c","log.showSignature=false","-c","status.submoduleSummary=false",
+        "-c","submodule.recurse=false","-c","gc.auto=0","-c","maintenance.auto=false","-c","protocol.allow=never",
+        "-c","protocol.https.allow=always","-c","protocol.ssh.allow=always","-c","protocol.ext.allow=never"];
+    // Even a broken inner repository (e.g. missing objects) must never
+    // make Git discover the parent. Only SDK cloning omits these arguments.
+    if(root!=""){argv.Push("--git-dir="+root+"/.git");argv.Push("--work-tree="+root);}
+    return argv;
+}
+fn FailedProcess(reason:string)->json{
+    const r=Json.Object();Json.Put(r,"code",Json.FromI64(-1));store.Text(r,"stderr",reason);return r;
+}
+pub fn Exec(root:string,args:List<string>)->json{
+    const program=Program();
+    if(program=="" || !host.Exists(program)){return FailedProcess("missing git");}
+    const argv=Options(root);
+    // The checkout controls .gitattributes, so it could request a filter or
+    // merge driver configured on the host. Disable those before reading or
+    // writing files, and refuse filtered content instead of changing its format.
+    if(vcs.Supports("status diff add restore merge commit rm",cli.Arg(args,0))){
+        const query=Options(root);
+        for part in ["config","--name-only","--null","--get-regexp","^(filter\\..*\\.(clean|smudge|process)|merge\\..*\\.driver)$"]{query.Push(part);}
+        const names=Sys.Exec(program,query,root);
+        if(Code(names)!=0 && Code(names)!=1){return names;}
+        const reset:Map<string,bool> = Map.New();
+        for key in Output(names).Split("\0"){
+            if(key==""){continue;}
+            if(!Plain(key) || key.Contains("=")){return FailedProcess("unsafe driver");}
+            const parts=key.Split(".");
+            const prefix=key.Substr(0,key.Len()-parts.Get(parts.Len()-1).Len());
+            if(reset.Has(prefix)){continue;}
+            reset.Set(prefix,true);
+            if(prefix.StartsWith("filter.")){
+                for option in ["clean=","smudge=","process=","required=true"]{argv.Push("-c");argv.Push(prefix+option);}
+            }else if(cli.Arg(args,0)=="merge"){
+                // Git also lets attributes name global merge drivers.
+                // An unavailable driver leaves the path for manual resolution.
+                argv.Push("-c");argv.Push(prefix+"driver="+Disabled());
+            }
+        }
+    }
+    for arg in args{argv.Push(arg);}
+    return Sys.Exec(program,argv,root);
+}
+// The optional SDK registry has already verified this HTTPS origin. Clone
+// runs in a parent directory, never against the open project's metadata.
+pub fn CloneSdk(base:string,url:string,dir:string)->json{
+    const program=Program();
+    if(program=="" || !host.Exists(program)){return FailedProcess("missing git");}
+    const args=Options("");
+    for part in ["clone","--template=","--no-recurse-submodules","--depth","1","--branch","main","--",url,dir]{args.Push(part);}
+    return Sys.Exec(program,args,base);
+}
+pub fn Code(r:json)->int64{
+    if(Json.Type(Json.Get(r,"code"))!="int"){return -1;}
+    return Json.AsI64(Json.Get(r,"code"));
+}
+pub fn Output(r:json)->string{return store.Str(r,"stdout");}
+pub fn Failure(r:json)->string{
+    const err=store.Str(r,"stderr").ToLower();
+    if(err=="missing git" || (Code(r)<0 && err.Contains("no such file"))){return "Git is not installed. Install the system Git client and retry.";}
+    if(err=="unsafe driver"){return "Unsupported external Git driver configuration.";}
+    if(Code(r)<0){return "Git could not start or its output exceeded the host limit.";}
+    if(err.Contains("not a git repository")){return "Open the Git repository root. Git metadata is incomplete.";}
+    if(err.Contains("filter") && err.Contains("failed")){return "External Git filters are unsupported in the editor.";}
+    if(err.Contains("index.lock")){return "Repository busy. Finish the other Git operation first.";}
+    if(err.Contains("author identity unknown") || err.Contains("auto-detect email")){return "Configure your Git user name and email before committing.";}
+    if(err.Contains("authentication") || err.Contains("credentials")){return "Git authentication failed. Check your credential manager.";}
+    if(err.Contains("dubious ownership")){return "Git refused a repository owned by another user.";}
+    // Never relay a remote URL, credential helper output, or repository config.
+    return "Git command failed. Check the repository, revision or remote.";
+}
+pub fn HasMetadata(root:string)->bool{
+    const base=root+"/.git";
+    return store.Ok(Sys.FsStat(base,false)) || !host.Absent(base);
+}
+pub fn Plain(value:string)->bool{
+    if(value=="" || value.Contains("�")){return false;}
+    for b in value.AsBytes(){if(b<32 || b==127){return false;}}
+    return true;
+}
+pub fn FileName(path:string)->bool{
+    if(!Plain(path) || path.AsBytes().Len()>4096 || !cli.Relative(path)){return false;}
+    for part in path.Split("/"){
+        if(part.EndsWith(" ") || part.EndsWith(".") || part.ToLower()=="git~1" || part.ToLower()==".git~1"){return false;}
+    }
+    return true;
+}
+pub fn ConfigAllowed(key:string)->bool{
+    const lower=key.ToLower();
+    if(!Plain(key)){return false;}
+    for prefix in ["include.","includeif.","filter.","credential.","url.","difftool.","mergetool.","protocol.","submodule."]{
+        if(lower.StartsWith(prefix)){return false;}
+    }
+    for exact in ["core.worktree","core.gitproxy","core.sshcommand","core.askpass","core.alternaterefscommand","core.attributesfile","core.excludesfile",
+        "extensions.worktreeconfig","extensions.partialclone","diff.external","merge.renormalize","gpg.program","gpg.ssh.program",
+        "gpg.x509.program","gpg.openpgp.program","gpg.ssh.defaultkeycommand","commit.template","sequence.editor"]{
+        if(lower==exact){return false;}
+    }
+    if(lower.StartsWith("branch.") && lower.EndsWith(".mergeoptions")){return false;}
+    if(lower.StartsWith("merge.") && lower.EndsWith(".driver")){return false;}
+    if(lower.StartsWith("diff.") && (lower.EndsWith(".command") || lower.EndsWith(".textconv"))){return false;}
+    if(lower.StartsWith("remote.") && (lower.EndsWith(".vcs") || lower.EndsWith(".promisor") ||
+        lower.EndsWith(".uploadpack") || lower.EndsWith(".receivepack") || lower.EndsWith(".proxy"))){return false;}
+    return true;
+}
+pub fn Guard(root:string,creating:bool)->string{
+    if(!store.Safe(root) || !host.PlainDirectory(root)){return "Unsafe project directory.";}
+    for key in ["GIT_DIR","GIT_WORK_TREE","GIT_COMMON_DIR","GIT_INDEX_FILE","GIT_OBJECT_DIRECTORY","GIT_NAMESPACE","GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_CONFIG","GIT_EXEC_PATH"]{
+        if(os.env(key)!=""){return "Git environment overrides are unsupported in the editor.";}
+    }
+    if(creating){
+        if(HasMetadata(root)){return "A Git repository already exists.";}
+        return "";
+    }
+    const meta=root+"/.git";
+    if(!store.Safe(meta) || !host.PlainDirectory(meta)){return "Open the Git repository root. Linked worktrees are unsupported.";}
+    for name in ["config","index","HEAD","objects","objects/info","objects/info/alternates","objects/info/http-alternates","refs","logs","packed-refs","MERGE_HEAD","COMMIT_EDITMSG","info","info/attributes"]{
+        if(!store.Safe(meta+"/"+name)){return "Linked Git metadata is unsupported.";}
+    }
+    if(!host.PlainDirectory(meta+"/objects") || !host.PlainDirectory(meta+"/refs") ||
+       !store.File(meta+"/config") || !store.File(meta+"/HEAD") || !host.Absent(meta+"/commondir") ||
+       !host.Absent(meta+"/objects/info/alternates") || !host.Absent(meta+"/objects/info/http-alternates")){
+        return "Use a standard repository with local metadata and objects.";
+    }
+    const keys=Exec(root,["config","--file",meta+"/config","--no-includes","--name-only","--null","--list"]);
+    if(Code(keys)!=0){return Failure(keys);}
+    for key in Output(keys).Split("\0"){
+        if(key!="" && !ConfigAllowed(key)){return "Repository configuration requires a Git integration outside the editor.";}
+    }
+    const check=Exec(root,["rev-parse","--show-toplevel"]);
+    if(Code(check)!=0){return Failure(check);}
+    if(store.Path(Output(check).Trim())!=root){return "Open the Git repository root.";}
+    return "";
+}
+
+fn SkipFields(text:string,n:int32)->string{
+    const b=text.AsBytes();
+    var count:int32=0;
+    for i in 0..b.Len(){
+        if(b.Get(i as int32)==32){
+            count+=1;if(count==n){return b.Slice(i as int32+1,b.Len()).AsString();}
+        }
+    }
+    return "";
+}
+fn AddPath(paths:json,conflicts:json,state:string,name:string){
+    const conflict=state.Contains("U") || state=="AA" || state=="DD";
+    const item=Json.Object();store.Text(item,"state",state);store.Text(item,"path",name);
+    vcs.Flag(item,"staged",!conflict && state!="??" && !state.StartsWith(" "));
+    vcs.Flag(item,"modified",!conflict && !state.EndsWith(" "));
+    vcs.Flag(item,"conflict",conflict);
+    Json.Push(paths,item);
+    if(conflict){Json.Push(conflicts,Json.FromString(name));}
+}
+// Porcelain v2 + NUL delimiters preserve spaces, non-ASCII file names, and
+// distinguish staged changes from edits to the same file after staging.
+pub fn ParseStatus(text:string,remote:bool,merging:bool)->json{
+    const result=cli.Result();const paths=Json.Array();const conflicts=Json.Array();
+    var branch="";var head="";var upstream="";var ahead:int64=0;var behind:int64=0;
+    var staged:int64=0;var modified:int64=0;var skipped:int64=0;
+    const summary:List<string> = List.New();
+    for line in text.Split("\0"){
+        if(line.StartsWith("# branch.head ")){branch=line.Substr(14,line.Len()-14);continue;}
+        if(line.StartsWith("# branch.oid ")){head=line.Substr(13,line.Len()-13);continue;}
+        if(line.StartsWith("# branch.upstream ")){upstream=line.Substr(18,line.Len()-18);continue;}
+        if(line.StartsWith("# branch.ab ")){
+            const fields=line.Split(" ");
+            if(fields.Len()==4){ahead=fields.Get(2).Substr(1,fields.Get(2).Len()-1).ToI64();behind=fields.Get(3).Substr(1,fields.Get(3).Len()-1).ToI64();}
+            continue;
+        }
+        if(line=="" || line.StartsWith("# ")){continue;}
+        var name="";var state="";
+        if(line.StartsWith("? ")){state="??";name=line.Substr(2,line.Len()-2);}
+        else if(line.Len()>4 && (line.StartsWith("1 ") || line.StartsWith("u "))){
+            state=line.Substr(2,2).Replace("."," ");
+            if(line.StartsWith("1 ")){name=SkipFields(line,8);}
+            else{name=SkipFields(line,10);}
+        }else{return vcs.Error("Unexpected Git status format.");}
+        if(name==""){return vcs.Error("Incomplete Git status entry.");}
+        if(!FileName(name)){skipped+=1;continue;}
+        if(Json.Len(paths)>=8192){return vcs.Error("Too many changes to display. Add generated folders to .gitignore.");}
+        AddPath(paths,conflicts,state,name);
+        if(state!="??" && !state.StartsWith(" ") && !line.StartsWith("u ")){staged+=1;}
+        if(!state.EndsWith(" ") && !line.StartsWith("u ")){modified+=1;}
+        summary.Push(state+" "+name);
+    }
+    if(head=="(initial)"){head="";}
+    if(branch=="" || (head!="" && !cli.Hex(head,40) && !cli.Hex(head,64))){return vcs.Error("Invalid Git branch information.");}
+    var caps="status diff stage unstage";
+    if(head!=""){caps+=" history";}
+    if(remote){caps+=" fetch";if(head!="" && branch!="(detached)"){caps+=" push";}}
+    if(Json.Len(conflicts)>0){caps+=" preview resolve";}
+    else if(skipped==0){
+        if(staged>0 || merging){caps+=" commit";}
+        if(head!="" && !merging){caps+=" merge";}
+    }
+    store.Text(result,"branch",branch);store.Text(result,"head",head);store.Text(result,"upstream",upstream);
+    store.Text(result,"token",Crypto.Sha256(text));store.Text(result,"status","## "+branch+"\n"+summary.Join("\n"));
+    Json.Put(result,"ahead",Json.FromI64(ahead));Json.Put(result,"behind",Json.FromI64(behind));
+    Json.Put(result,"stagedCount",Json.FromI64(staged));Json.Put(result,"modifiedCount",Json.FromI64(modified));
+    Json.Put(result,"skipped",Json.FromI64(skipped));vcs.Flag(result,"merging",merging);
+    Json.Put(result,"capabilities",vcs.Names(caps));Json.Put(result,"paths",paths);Json.Put(result,"conflicts",conflicts);
+    return result;
+}
+pub fn Status(root:string)->json{
+    const list=Exec(root,["status","--porcelain=v2","-z","--branch","--no-renames","--untracked-files=all","--ignore-submodules=all"]);
+    if(Code(list)!=0){return vcs.Error(Failure(list));}
+    const remote=Exec(root,["remote"]);
+    const mergeFile=root+"/.git/MERGE_HEAD";
+    const merging=store.File(mergeFile);
+    const result=ParseStatus(Output(list),Code(remote)==0 && Output(remote).Trim()!="" && os.env("BLACKENGINE_OFFLINE")!="1",merging);
+    if(!store.Ok(result)){return result;}
+    // Include actual index object IDs from porcelain v2, plus the pending
+    // merge target. A second staging can change contents without changing XY.
+    if(merging){store.Text(result,"token",Crypto.Sha256(Output(list)+"\0"+store.Digest(mergeFile)));}
+    const refs=Exec(root,["for-each-ref","--count=101","--sort=-committerdate","--format=%(refname:strip=2)","refs/heads/"]);
+    const branches=Json.Array();var truncated=false;
+    if(Code(refs)==0){
+        for raw in Output(refs).Split("\n"){
+            const name=raw.Trim();if(!Plain(name)){continue;}
+            if(Json.Len(branches)>=100){truncated=true;break;}
+            Json.Push(branches,Json.FromString(name));
+        }
+    }
+    Json.Put(result,"branches",branches);vcs.Flag(result,"branchesTruncated",truncated);
+    return result;
+}
+
+pub fn Diff(root:string,path:string,selection:string)->json{
+    var scope=selection;
+    if(scope==""){scope="all";}
+    if(!vcs.Supports("working staged all",scope)){return vcs.Error("Choose working, staged or all.");}
+    const args:List<string> = ["diff","--no-ext-diff","--no-textconv","--no-color","--no-renames","--ignore-submodules=all"];
+    const file=root+"/"+path;
+    var detached=false;
+    if(scope=="staged"){
+        args.Push("--cached");
+    }else{
+        const tracked=Exec(root,["ls-files","--error-unmatch","--",path]);
+        if(Code(tracked)!=0 && Code(tracked)!=1){return vcs.Error(Failure(tracked));}
+        const hasHead=Code(Exec(root,["rev-parse","--verify","--quiet","HEAD"]))==0;
+        if((Code(tracked)!=0 || (scope=="all" && !hasHead)) && store.File(file)){
+            const size=Json.Get(Sys.FsStat(file,false),"value.size");
+            if(Json.Type(size)!="int" || Json.AsI64(size)>1048576){return vcs.Error("Untracked file is too large for a diff preview.");}
+            detached=true;
+            args.Push("--no-index");args.Push("--");
+            if(host.IsWindows()){args.Push("NUL");}else{args.Push("/dev/null");}
+            args.Push("./"+path);
+        }else if(scope=="all" && hasHead){args.Push("HEAD");}
+    }
+    if(!detached){args.Push("--");args.Push(path);}
+    const patch=Exec(root,args);
+    if(Code(patch)!=0 && !(detached && Code(patch)==1)){return vcs.Error(Failure(patch));}
+    var body=Output(patch);
+    // Only an actual binary patch marker starts on a metadata line. Added,
+    // removed or context lines may legitimately contain "Binary files ".
+    const binary=body.Contains("\nBinary files ") || body.Contains("\0") || body.Contains("�");
+    var truncated=false;
+    if(body.Len()>131072){truncated=true;body=body.Substr(0,131072);}
+    const result=cli.Result();store.Text(result,"scope",scope);store.Text(result,"path",path);
+    store.Text(result,"diff",body);vcs.Flag(result,"binary",binary);vcs.Flag(result,"truncated",truncated);
+    return result;
+}
+pub fn History(root:string,limit:string)->json{
+    var count=30;
+    if(limit!=""){
+        if(limit.Len()>3){return vcs.Error("Choose 1 to 100 revisions.");}
+        for ch in limit.AsBytes(){if(ch<48 || ch>57){return vcs.Error("Invalid history limit.");}}
+        count=ParseI32(limit);
+        if(count<1 || count>100){return vcs.Error("Choose 1 to 100 revisions.");}
+    }
+    const commits=Json.Array();
+    if(Code(Exec(root,["rev-parse","--verify","--quiet","HEAD"]))==0){
+        const log=Exec(root,["log","--no-decorate","--no-show-signature","--no-notes","-z","--max-count="+ToString(count),"--format=%H%x00%an%x00%aI%x00%s","HEAD","--"]);
+        if(Code(log)!=0){return vcs.Error(Failure(log));}
+        const fields=Output(log).Split("\0");
+        var i:int32=0;
+        while(i+3<fields.Len()){
+            const id=fields.Get(i);const row=Json.Object();
+            if(!cli.Hex(id,40) && !cli.Hex(id,64)){return vcs.Error("Invalid history record.");}
+            store.Text(row,"id",id);store.Text(row,"author",fields.Get(i+1));store.Text(row,"date",fields.Get(i+2));
+            var title=fields.Get(i+3);if(title.Len()>512){title=title.Substr(0,512);}
+            store.Text(row,"subject",title);Json.Push(commits,row);
+            i+=4;
+        }
+    }
+    const result=cli.Result();Json.Put(result,"commits",commits);return result;
+}

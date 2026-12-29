@@ -20,11 +20,13 @@ import "../src/runtime/FrameScheduler.wang" as frames;
 
 @Version("1")
 
-class Scores { sum:int64; }
-const scores = new Scores { sum:0 };
+class Scores {
+    sum:int64;
+    fn Add(index:int64) { self.sum += index * index; }
+}
 
 // 宿主保存 s 和任务的中间状态。每帧在逻辑更新后调用一次。
-fn Step(s:frames.Scheduler, frame:int64, nowUs:int64) {
+fn Step(s:frames.Scheduler, scores:Scores, frame:int64, nowUs:int64) {
     if (!frames.Begin(s,frame,nowUs,300,1)) { return; }
     const id = frames.Claim(s,nowUs);
     if (id < 0) { return; }
@@ -33,14 +35,14 @@ fn Step(s:frames.Scheduler, frame:int64, nowUs:int64) {
     var i:int64 = 0;
     while (i < count) {
         const index = first + i;
-        scores.sum += index * index;
+        scores.Add(index);
         i += 1;
     }
     frames.Advance(s,id,count,1);
 }
 ```
 
-上述示例假设队列只有一项工作。用 `frames.Add(s,1,1,1000,50)` 注册后，每帧最多处理 50 项，20 帧完成。完整的多任务例子见 `tests/fixtures/FrameSchedulerWeb.wang`。
+上述示例假设队列只有一项工作。在宿主中创建 `const scores = new Scores { sum:0 };`，并将它传给每次 `Step` 调用。用 `frames.Add(s,1,1,1000,50)` 注册后，每帧最多处理 50 项，20 帧完成。完整的多任务例子见 `tests/fixtures/FrameSchedulerWeb.wang`。
 
 ## 寻路与资源
 

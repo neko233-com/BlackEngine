@@ -1,0 +1,284 @@
+// Retained layout for direct CanvasSystem children. Apply outer groups
+// before inner groups. The same solved RectTransform drives drawing,
+// clipping, scroll measurement, keyboard navigation and pointer hits.
+import "CanvasSystem.wang" as ui;
+import "Canvas.wang" as canvas;
+@Version("1")
+
+// Bounds keep every cumulative integer share inside signed 64-bit.
+const MaxPixels:int64=1048576;
+const MaxChildren:int64=16384;
+fn Unit(n:int64)->bool{return n>=0 && n<=65536;}
+fn Metric(value:int64,scale:float64)->int64{
+    return Math.Floor((value as float64)*scale+0.5) as int64;
+}
+fn Preferred(value:int64,scale:float64)->int64{
+    // Zero requests stretch. Downscaling a positive size must not turn
+    // it into that sentinel.
+    if(value==0){return 0;}
+    return Math.Imax(1,Metric(value,scale));
+}
+fn Pixel(x:float64)->int64{return Math.Floor(x+0.5) as int64;}
+fn Alignment(key:string)->bool{
+    return key=="start" || key=="center" || key=="end" || key=="stretch";
+}
+fn Shift(key:string,spare:int64)->int64{
+    if(key=="center"){return spare/2;}
+    if(key=="end"){return spare;}
+    return 0;
+}
+fn Extent(key:string,basis:int64,limit:int64)->int64{
+    if(key=="stretch" || basis==0){return limit;}
+    return Math.Imin(basis,limit);
+}
+fn Share(total:int64,prefix:int64,weight:int64)->int64{
+    if(weight==0){return 0;}
+    return (total*prefix+weight/2)/weight;
+}
+
+class Child {
+    id:int64;preferredW:int64;preferredH:int64;grow:int64;
+    x:int64;y:int64;w:int64;h:int64;
+    fn Same(rt:canvas.RectTransform)->bool{
+        return rt.pixelAligned && rt.anchor_min.x==0.0 && rt.anchor_min.y==0.0 &&
+            rt.anchor_max.x==0.0 && rt.anchor_max.y==0.0 &&
+            rt.offset_min.x==self.x as float64 && rt.offset_min.y==self.y as float64 &&
+            rt.offset_max.x==(self.x+self.w) as float64 && rt.offset_max.y==(self.y+self.h) as float64;
+    }
+}
+
+pub class Group {
+    owner:Rc<ui.CanvasSystem>;layer:int64;parent:int64;mode:string;
+    items:List<Child>;lookup:Map<int64,int32>;flow:List<int32>;
+    left:int64;top:int64;right:int64;bottom:int64;gapX:int64;gapY:int64;
+    safeL:int64;safeT:int64;safeR:int64;safeB:int64;
+    alignX:string;alignY:string;columns:int64;minCellWidth:int64;rowHeight:int64;
+    x:int64;y:int64;w:int64;h:int64;scale:float64;scroll:bool;dirty:bool;
+    changed:bool;reflows:int64;columnsUsed:int64;error:string;
+
+    fn Fail(message:string)->bool{self.error=message;self.changed=false;return false;}
+    fn Valid()->bool{
+        const sys=self.owner.Get();
+        if(self.mode!="horizontal" && self.mode!="vertical" && self.mode!="grid"){return self.Fail("Invalid layout mode");}
+        if(self.layer<0 || self.layer>=sys.canvases.Len()){return self.Fail("Invalid canvas layer");}
+        if(self.parent< -1 || self.parent>=sys.elements.Len() ||
+           (self.parent>=0 && sys.elements.Get(self.parent as int32).canvas_id!=self.layer)){
+            return self.Fail("Invalid layout parent");
+        }
+        self.error="";return true;
+    }
+    fn Direct(id:int64)->bool{
+        const sys=self.owner.Get();
+        if(id<0 || id>=sys.elements.Len() || id<=self.parent){return false;}
+        const e=sys.elements.Get(id as int32);
+        return e.canvas_id==self.layer && e.parent_id==self.parent;
+    }
+    // Preferred sizes, padding and gaps use logical units. A zero cross
+    // size fills its cell. Positive grow weights divide remaining space.
+    pub fn Add(id:int64,width:int64,height:int64,grow:int64)->bool{
+        if(!self.Valid()){return false;}
+        if(!self.Direct(id) || self.lookup.Has(id)){return self.Fail("Expected a unique direct child");}
+        if(self.items.Len()>=MaxChildren || !Unit(width) || !Unit(height) || !Unit(grow)){
+            return self.Fail("Invalid layout size, weight or child count");
+        }
+        self.lookup.Set(id,self.items.Len());
+        self.items.Push(new Child{id:id,preferredW:width,preferredH:height,grow:grow,x:0,y:0,w:0,h:0});
+        self.dirty=true;return true;
+    }
+    pub fn SetSize(id:int64,width:int64,height:int64,grow:int64)->bool{
+        if(!self.lookup.Has(id) || !Unit(width) || !Unit(height) || !Unit(grow)){
+            return self.Fail("Invalid child or preferred size");
+        }
+        const e=self.items.Get(self.lookup.Get(id));
+        if(width!=e.preferredW || height!=e.preferredH || grow!=e.grow){
+            e.preferredW=width;e.preferredH=height;e.grow=grow;self.dirty=true;
+        }
+        self.error="";return true;
+    }
+    pub fn Padding(l:int64,t:int64,r:int64,b:int64)->bool{
+        if(!Unit(l) || !Unit(t) || !Unit(r) || !Unit(b)){return self.Fail("Invalid padding");}
+        if(l!=self.left || t!=self.top || r!=self.right || b!=self.bottom){
+            self.left=l;self.top=t;self.right=r;self.bottom=b;self.dirty=true;
+        }
+        self.error="";return true;
+    }
+    pub fn Gaps(x:int64,y:int64)->bool{
+        if(!Unit(x) || !Unit(y)){return self.Fail("Invalid spacing");}
+        if(x!=self.gapX || y!=self.gapY){self.gapX=x;self.gapY=y;self.dirty=true;}
+        self.error="";return true;
+    }
+    pub fn Align(x:string,y:string)->bool{
+        if(!Alignment(x) || !Alignment(y)){return self.Fail("Expected start, center, end or stretch");}
+        if(x!=self.alignX || y!=self.alignY){self.alignX=x;self.alignY=y;self.dirty=true;}
+        self.error="";return true;
+    }
+    // Zero columns uses as many as fit. A nonzero cap still wraps when
+    // the viewport narrows. A zero row height divides available height.
+    pub fn Grid(columns:int64,minCellWidth:int64,rowHeight:int64)->bool{
+        if(self.mode!="grid" || columns<0 || columns>MaxChildren || minCellWidth<1 ||
+           !Unit(minCellWidth) || !Unit(rowHeight)){return self.Fail("Invalid grid configuration");}
+        if(columns!=self.columns || minCellWidth!=self.minCellWidth || rowHeight!=self.rowHeight){
+            self.columns=columns;self.minCellWidth=minCellWidth;self.rowHeight=rowHeight;self.dirty=true;
+        }
+        self.error="";return true;
+    }
+    // Insets are physical screen pixels measured from this layer's edges.
+    // Intersect with the full parent once; never inherit a cropped origin.
+    pub fn SafeArea(l:int64,t:int64,r:int64,b:int64)->bool{
+        if(l<0 || t<0 || r<0 || b<0 || l>MaxPixels || t>MaxPixels || r>MaxPixels || b>MaxPixels){
+            return self.Fail("Invalid safe area");
+        }
+        if(l!=self.safeL || t!=self.safeT || r!=self.safeR || b!=self.safeB){
+            self.safeL=l;self.safeT=t;self.safeR=r;self.safeB=b;self.dirty=true;
+        }
+        self.error="";return true;
+    }
+
+    fn Linear(horizontal:bool)->bool{
+        const n=self.flow.Len() as int64;
+        var length=self.w;var cross=self.h;var spacing=Metric(self.gapX,self.scale);
+        var mainAlign=self.alignX;var crossAlign=self.alignY;
+        if(!horizontal){
+            length=self.h;cross=self.w;spacing=Metric(self.gapY,self.scale);
+            mainAlign=self.alignY;crossAlign=self.alignX;
+        }
+        var total:int64=0;var weights:int64=0;
+        for index in self.flow{
+            const e=self.items.Get(index);
+            e.w=Preferred(e.preferredW,self.scale);e.h=Preferred(e.preferredH,self.scale);
+            if(horizontal){e.w=Math.Imax(1,e.w);total+=e.w;}
+            else{e.h=Math.Imax(1,e.h);total+=e.h;}
+            weights+=e.grow;
+        }
+        var budget=length-(n-1)*spacing;
+        if(self.scroll && total>budget){budget=total;}
+        if(budget<n){return self.Fail("No room for children and spacing");}
+        const shrink=total>budget;
+        const distribute=weights==0 && mainAlign=="stretch";
+        if(distribute){weights=n;}
+        var spare=budget-total;var offset:int64=0;
+        if(shrink){weights=total-n;spare=budget-n;}
+        else if(weights==0){offset=Shift(mainAlign,spare);}
+        // Round cumulative boundaries, not each width independently. This
+        // keeps the last edge exact even after repeated odd-sized resizes.
+        var prefix:int64=0;var previous:int64=0;
+        for index in self.flow{
+            const e=self.items.Get(index);var main=e.w;var other=e.h;
+            if(!horizontal){main=e.h;other=e.w;}
+            if(shrink){prefix+=main-1;main=1;}
+            else if(distribute){prefix+=1;}
+            else{prefix+=e.grow;}
+            const edge=Share(spare,prefix,weights);main+=edge-previous;previous=edge;
+            other=Extent(crossAlign,other,cross);
+            const side=Shift(crossAlign,cross-other);
+            if(horizontal){e.x=self.x+offset;e.y=self.y+side;e.w=main;e.h=other;}
+            else{e.x=self.x+side;e.y=self.y+offset;e.w=other;e.h=main;}
+            offset+=main+spacing;
+        }
+        self.columnsUsed=1;if(horizontal){self.columnsUsed=n;}
+        return true;
+    }
+    fn Cells()->bool{
+        const n=self.flow.Len() as int64;
+        const gx=Metric(self.gapX,self.scale);const gy=Metric(self.gapY,self.scale);
+        const cell=Math.Imax(1,Metric(self.minCellWidth,self.scale));
+        var cols=Math.Imax(1,(self.w+gx)/(cell+gx));
+        if(self.columns>0){cols=Math.Imin(self.columns,cols);}
+        cols=Math.Imin(cols,n);
+        const rows=(n+cols-1)/cols;
+        const width=self.w-(cols-1)*gx;
+        const room=self.h-(rows-1)*gy;
+        var height=room;const fixed=Preferred(self.rowHeight,self.scale);
+        if(fixed>0 && (self.scroll || rows*fixed<room)){height=rows*fixed;}
+        if(width<cols || height<rows){return self.Fail("No room for grid cells and spacing");}
+        const top=self.y+Shift(self.alignY,Math.Imax(0,room-height));
+        for i in 0..n{
+            const e=self.items.Get(self.flow.Get(i as int32));const col=i%cols;const row=i/cols;
+            const l=Share(width,col,cols);const t=Share(height,row,rows);
+            const w=Share(width,col+1,cols)-l;const h=Share(height,row+1,rows)-t;
+            e.w=Extent(self.alignX,Preferred(e.preferredW,self.scale),w);
+            e.h=Extent(self.alignY,Preferred(e.preferredH,self.scale),h);
+            e.x=self.x+col*gx+l+Shift(self.alignX,w-e.w);
+            e.y=top+row*gy+t+Shift(self.alignY,h-e.h);
+        }
+        self.columnsUsed=cols;return true;
+    }
+    pub fn Apply()->bool{
+        self.changed=false;
+        if(!self.Valid()){return false;}
+        const sys=self.owner.Get();const layer=sys.canvases.Get(self.layer as int32);
+        const scale=layer.scale;
+        if(!(scale>0.0 && scale<=16.0 && layer.w>0 && layer.h>0 &&
+             (layer.w as float64)*scale<=1048576.0 && (layer.h as float64)*scale<=1048576.0 &&
+             Math.Abs(layer.origin_x)<=100000000.0 && Math.Abs(layer.origin_y)<=100000000.0)){
+            return self.Fail("Invalid canvas dimensions, origin or scale");
+        }
+        const root=layer.root;
+        if(root.x!=layer.origin_x || root.y!=layer.origin_y ||
+           root.w!=(layer.w as float64)*scale || root.h!=(layer.h as float64)*scale){sys.layout_dirty=true;}
+        ui.CanvasLayout(sys);
+        var bounds=layer.root;var child=layer.first;var scroll=false;
+        if(self.parent>=0){
+            const p=sys.elements.Get(self.parent as int32);
+            bounds=p.rect;child=p.first;scroll=p.panel>=0;
+        }
+        if(!(Math.Abs(bounds.x)<=100000000.0 && Math.Abs(bounds.y)<=100000000.0 &&
+             bounds.w>0.0 && bounds.h>0.0 && bounds.w<=1048576.0 && bounds.h<=1048576.0)){
+            return self.Fail("Invalid parent bounds");
+        }
+        const px=Pixel(bounds.x);const py=Pixel(bounds.y);
+        var l=px;var t=py;var r=Pixel(bounds.x+bounds.w);var b=Pixel(bounds.y+bounds.h);
+        if(self.safeL+self.safeT+self.safeR+self.safeB>0){
+            l=Math.Imax(l,Pixel(root.x)+self.safeL);t=Math.Imax(t,Pixel(root.y)+self.safeT);
+            r=Math.Imin(r,Pixel(root.x+root.w)-self.safeR);b=Math.Imin(b,Pixel(root.y+root.h)-self.safeB);
+        }
+        l+=Metric(self.left,scale);t+=Metric(self.top,scale);
+        r-=Metric(self.right,scale);b-=Metric(self.bottom,scale);
+        if(l>=r || t>=b){return self.Fail("Padding and safe area exhaust the parent");}
+        if(l-px!=self.x || t-py!=self.y || r-l!=self.w || b-t!=self.h || scale!=self.scale || scroll!=self.scroll){
+            self.dirty=true;
+        }
+        // Inspect only direct siblings. Unmanaged children remain untouched.
+        var used:int32=0;var found:int32=0;
+        while(child>=0){
+            const e=sys.elements.Get(child as int32);
+            if(self.lookup.Has(child)){
+                found+=1;
+                if(e.visible){
+                    const i=self.lookup.Get(child);
+                    if(used==self.flow.Len()){self.flow.Push(i);self.dirty=true;}
+                    else if(self.flow.Get(used)!=i){self.flow.Set(used,i);self.dirty=true;}
+                    if(!self.dirty && !self.items.Get(i).Same(e.rt)){self.dirty=true;}
+                    used+=1;
+                }
+            }
+            child=e.next;
+        }
+        if(found!=self.items.Len()){return self.Fail("A layout child has been detached");}
+        while(self.flow.Len()>used){self.flow.Pop();self.dirty=true;}
+        if(!self.dirty){return true;}
+        self.x=l-px;self.y=t-py;self.w=r-l;self.h=b-t;self.scale=scale;self.scroll=scroll;
+        if(used==0){self.columnsUsed=0;}
+        else if(self.mode=="grid"){if(!self.Cells()){return false;}}
+        else if(!self.Linear(self.mode=="horizontal")){return false;}
+        // No writes before validation and planning have both succeeded.
+        for index in self.flow{
+            const item=self.items.Get(index);const rt=sys.elements.Get(item.id as int32).rt;
+            if(item.Same(rt)){continue;}
+            rt.anchor_min.x=0.0;rt.anchor_min.y=0.0;rt.anchor_max.x=0.0;rt.anchor_max.y=0.0;
+            rt.offset_min.x=item.x as float64;rt.offset_min.y=item.y as float64;
+            rt.offset_max.x=(item.x+item.w) as float64;rt.offset_max.y=(item.y+item.h) as float64;
+            rt.pixelAligned=true;self.changed=true;
+        }
+        if(self.changed){sys.layout_dirty=true;ui.CanvasLayout(sys);}
+        self.reflows+=1;self.dirty=false;return true;
+    }
+}
+pub fn New(sys:ui.CanvasSystem,layer:int64,parent:int64,mode:string)->Group{
+    const g=new Group{owner:Rc.New(sys),layer:layer,parent:parent,mode:mode,
+        items:List.New(),lookup:Map.New(),flow:List.New(),left:0,top:0,right:0,bottom:0,
+        gapX:0,gapY:0,safeL:0,safeT:0,safeR:0,safeB:0,alignX:"start",alignY:"start",
+        columns:0,minCellWidth:1,rowHeight:0,x:0,y:0,w:0,h:0,scale:0.0,scroll:false,dirty:true,
+        changed:false,reflows:0,columnsUsed:0,error:""};
+    g.Valid();return g;
+}

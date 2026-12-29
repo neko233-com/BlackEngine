@@ -32,22 +32,22 @@
 
 ## 变更和命中
 
-用 [Docktree.wang](../src/Docktree.wang) 的 `transfer` 把标签拖到面板边缘，或用 `"tab"` 合并到目标组。最后一个参数指定插入点之前的目标标签，空字符串表示追加。边缘拆分时传空字符串。先在候选树上试排，只有新布局能容纳所有面板的最小尺寸时才提交。
+用 [Docktree.wang](../src/Docktree.wang) 的 `Transfer` 把标签拖到面板边缘，或用 `"tab"` 合并到目标组。最后一个参数指定插入点之前的目标标签，空字符串表示追加。边缘拆分时传空字符串。先在候选树上试排，只有新布局能容纳所有面板的最小尺寸时才提交。
 
 ```wang
-const candidate=docking.tree();
-docking.copy(candidate,layout.live_tree(book));
-if(docking.transfer(candidate,"Console","Hierarchy","bottom","") &&
-   layout.arrange_tree(preview,candidate,width,height)){
-    layout.commit_tree(book,candidate);
+const candidate=docking.Tree();
+docking.Copy(candidate,layout.LiveTree(book));
+if(docking.Transfer(candidate,"Console","Hierarchy","bottom","") &&
+   layout.ArrangeTree(preview,candidate,width,height)){
+    layout.CommitTree(book,candidate);
 }
 ```
 
-目标传入 `"Workspace"` 可将工具停到整个工作区的四边。视口或整组调用 `docking.move(candidate,"Dock1","Workspace","right")`。整组合并调用 `docking.merge(candidate,"Dock1","Dock","Project")`，最后一个参数表示插到哪个标签前，空字符串追加到末尾。含 Project 的组可能重新编号，提交后按工具名重新查询归属。
+目标传入 `"Workspace"` 可将工具停到整个工作区的四边。视口或整组调用 `docking.Move(candidate,"Dock1","Workspace","right")`。整组合并调用 `docking.Merge(candidate,"Dock1","Dock","Project")`，最后一个参数表示插到哪个标签前，空字符串追加到末尾。含 Project 的组可能重新编号，提交后按工具名重新查询归属。
 
-此示例适用于已有自定义树的工作区。普通列布局切换到自定义布局前，先用 `docking.seed` 传入当前列顺序和实际宽高。`layout.live_tree(book)` 借用当前行中的树，切换预设、保存尺寸或载入槽位后须重新获取。需要独立快照时使用 `layout.resolve`。使用 `owner` 查标签所在组，`count` 和 `tab_at` 获取组内顺序，`active` 和 `activate` 读取和切换活动标签。
+此示例适用于已有自定义树的工作区。普通列布局切换到自定义布局前，先用 `docking.Seed` 传入当前列顺序和实际宽高。`layout.LiveTree(book)` 借用当前行中的树，切换预设、保存尺寸或载入槽位后须重新获取。需要独立快照时使用 `layout.Resolve`。使用 `Owner` 查标签所在组，`Count` 和 `TabAt` 获取组内顺序，`Active` 和 `Activate` 读取和切换活动标签。
 
-[Layouts.wang](../src/Layouts.wang) 的 `Plan` 复用所有面板和分隔线矩形。`rect(p,name)` 返回面板范围，`hit(p,x,y)` 返回所命中的面板名。分隔线不属于任何面板，用 `seam(p,x,y)` 命中。以下索引用于自定义树的 `seam_id`、`seam_index` 和 `divider_rect`。
+[Layouts.wang](../src/Layouts.wang) 的 `Plan` 复用所有面板和分隔线矩形。`Rect(p,name)` 返回面板范围，`Hit(p,x,y)` 返回所命中的面板名。分隔线不属于任何面板，用 `Seam(p,x,y)` 命中。以下索引用于自定义树的 `SeamId`、`SeamIndex` 和 `DividerRect`。
 
 | 索引 | 标识 |
 | --- | --- |
@@ -57,7 +57,7 @@ if(docking.transfer(candidate,"Console","Hierarchy","bottom","") &&
 | 3 | `ResizeDock` |
 | 4 至 7 | `ResizeExtra1` 至 `ResizeExtra4` |
 
-分隔线的方向由树中的实际分割决定。不要从标识推断方向或对应的工具组。普通列布局仍使用 `ResizeBottom`。未使用的面板和分隔线矩形均为零。窗口过小时，`arrange` 和 `arrange_size` 临时显示普通布局，保存的分组和比例不变。恢复足够尺寸后可继续使用原树。
+分隔线的方向由树中的实际分割决定。不要从标识推断方向或对应的工具组。普通列布局仍使用 `ResizeBottom`。未使用的面板和分隔线矩形均为零。窗口过小时，`Arrange` 和 `ArrangeSize` 临时显示普通布局，保存的分组和比例不变。恢复足够尺寸后可继续使用原树。
 
 ## BEL7 格式
 

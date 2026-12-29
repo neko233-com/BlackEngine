@@ -8,7 +8,7 @@ MySQL SQL 构造器与协议基础设施。
 
 ## 当前可用
 
-- `escape_string`、`quote_string`、`quote_identifier`（点分标识符）
+- `EscapeString`、`QuoteString`、`QuoteIdentifier`（点分标识符）
 - `SELECT` 构造器：列、`WHERE`、`ORDER BY`、`LIMIT`、`OFFSET`
 - `INSERT`、`UPDATE`、`DELETE` 构造器；无 `WHERE` 的 `DELETE` 会被拒绝
 - `MySqlConfig` DSN 值对象
@@ -37,11 +37,11 @@ mysql = { git = "https://github.com/neko233-com/wang-mysql", tag = "v0.1.0-alpha
 import mysql;
 
 fn main() {
-    const query = mysql.select("game.player", ["id", "name"]);
-    query.where("level >= 10");
-    query.order_by("id", "DESC");
-    query.limit(20);
-    io.println(query.build());
+    const query = mysql.Select("game.player", ["id", "name"]);
+    query.Where("level >= 10");
+    query.OrderBy("id", "DESC");
+    query.Limit(20);
+    Io.Println(query.Build());
 }
 ```
 

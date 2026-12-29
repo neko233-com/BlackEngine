@@ -6,70 +6,49 @@
 
 ## 启动
 
-使用 pwsh 7.7+、Git for Windows 和PATH 上的最新全局 `wang.exe`。首次使用或缺少缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`。该步骤依据[清单](../editor/wang.toml)与[锁文件](../editor/wang.lock)准备 [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)，无需另行检出同级仓库。日常构建由 `Get-BeGuiRoot` 在本地核验来源、提交、包版本和文件状态。核验失败时会停止，先检查缓存和锁文件，避免覆盖本地修改。
+从安装版启动会进入[项目中心](projects.md#选择和打开工程)。选择已打开的项目、目录或 `project.toml`。在 macOS 上可用 Finder 的“打开方式”选择应用，在 Windows 上可用资源管理器的项目右键入口。
 
-以下命令在仓库根目录运行。已有完整工程且已经编译时，可直接用工程绝对路径运行最后一条命令。
+开发时在仓库根目录执行以下命令。全局 Wang 必须直接支持 `const`、`var` 和 PascalCase 注解。
 
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 build-all
-$project = Join-Path (Split-Path $PWD.Path) 'MyArena'
-pwsh -NoProfile -File ./tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project $project
-pwsh -NoProfile -File ./tools/be.ps1 editor $project
+```sh
+wang run tools/be.wang -- prepare-gui
+wang run tools/be.wang -- gui check
+wang run tools/be.wang -- editor check
+wang run tools/be.wang -- editor build
+./build/source-editor/BlackEngine-Editor
 ```
 
-将 `demo2d` 改为 `demo3d` 并使用新目录即可创建 3D 工程。不提供路径时，启动器读取 `BLACKENGINE_PROJECT` 或显示工程目录选择器。启动器向编辑器传递受信的引擎根目录。打开工程不会自动执行游戏源码。只在可信项目中触发 Play、构建或扩展命令。
+Windows 的可执行文件带 `.exe`。编译器及配套宿主库发生变更时需要重新构建编辑器。源码版和发行版的编译器选择及完整性检查见[开发流程](fast-dev.md)。
 
-`build-all` 顺序生成引擎和原生编辑器。需要发行时，根目录 `scripts/pack.ps1` 组装两者、私有字体、模板和开发工具。一般开发无需运行安装或打包脚本。
+## 项目版本控制
 
-## 升级编辑器 GUI 依赖
+在 **工具 → 版本控制** 打开独立窗口。打开工程不会自动执行版本控制操作。进入此窗口后只读取本地状态。尚未初始化的工程可以选择 Git 并确认初始化，已有仓库须选择仓库根目录。编辑器内置 Git 支持需要系统已安装 Git。
 
-[editor/wang.toml](../editor/wang.toml) 声明公开的 Git 发布标签，[editor/wang.lock](../editor/wang.lock) 将 `v0.6.0` 固定到 `3843dcc060948529e5e0bdcecee3335727887f89`。编辑器源码检查、原生构建、分发暂存及 macOS Player 的 Metal 场景宿主使用同一份包缓存。编辑器的 BlackEngine Sans、Serif 及许可证来自包内 `fonts/private`。游戏的 [BEF1 字库](font-cook.md) 由 `tools/cook-font.ps1` 从引擎 `assets/fonts` 独立生成。
+- 选择文件可查看工作区或暂存区的差异。同一文件可以同时有两种差异。取消暂存不会改写文件，提交只包含已暂存的改动。
+- 历史记录显示最近的提交。获取更新和推送需要显式操作，推送前请确认远端和分支。设置 `BLACKENGINE_OFFLINE=1` 后这两项不可用。
+- 合并出现文本冲突时，左右两栏分别显示本地和传入版本。可逐段选择，也可编辑中间结果后暂存。二进制文件或超过预览限制的文件需选择整份版本。预览后若冲突内容发生变化，请重新预览。
 
-Editor、构建工具、Player Embed 和微信显示运行时使用同一版 [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9)。[版本记录](../editor/wang-release.json) 同时锁定源码提交、宿主归档、可执行文件和 SDK 摘要。升级时一起更新记录、检查小游戏补丁、重建预编译应用和各目标的运行时回执。源码工作区版可通过 `editor/tools/package-arm64.ps1` 打包，发行版使用 `"$WANG_EXE" run tools/be.wang -- pack --target macos-arm64`，只支持 Apple Silicon。
+下列命令使用安装目录的原生 `be`。工程参数可以是目录或其中的 `project.toml`。
 
-### 项目 Git
-
-**工具 → 项目 Git** 打开独立窗口。左侧显示我的版本，中间是准备暂存的结果，右侧显示传入版本。打开窗口会读取状态。获取、合并、提交和推送由相应按钮发起，推送需要再次点击确认。
-
-- 代码和文本使用三方合并。可编辑中间结果，或把光标放在某一冲突段后选「本段我的」或「本段传入」，最后点击「暂存结果」。
-- `.xlsx` 配置在工作簿结构兼容时自动保留两边的独立单元格改动。遇到同一单元格冲突可点击左右两侧选择。布局、样式依赖或公式结构不兼容时可选整份工作簿。
-- 图片支持左右预览，音频支持波形对照，通用二进制显示两侧的对象标识。选择一个版本后先在中间查看，再暂存结果。WAV 直接读取波形，压缩音频取决于本机可用解码器。
-
-```powershell
-pwsh -NoProfile -File ./tools/be.ps1 git status ./MyGame
-pwsh -NoProfile -File ./tools/be.ps1 git fetch ./MyGame
-pwsh -NoProfile -File ./tools/be.ps1 git merge ./MyGame origin/main
-pwsh -NoProfile -File ./tools/be.ps1 git preview ./MyGame assets/config.xlsx
-pwsh -NoProfile -File ./tools/be.ps1 git resolve ./MyGame assets/config.xlsx result $token ./choices.json
-pwsh -NoProfile -File ./tools/be.ps1 git commit ./MyGame 'Merge configuration'
-pwsh -NoProfile -File ./tools/be.ps1 git push ./MyGame
+```sh
+be vcs providers
+be vcs init ./MyGame git
+be vcs status ./MyGame/project.toml
+be vcs --provider git status ./MyGame
+be vcs diff ./MyGame src/gameplay.wang working
+be vcs stage ./MyGame src/gameplay.wang
+be vcs diff ./MyGame src/gameplay.wang staged
+be vcs unstage ./MyGame src/gameplay.wang
+be vcs history ./MyGame 10
 ```
 
-`preview` 返回当前冲突的 `token`。代码结果传一个 UTF-8 文件。Excel 可传从单元格 ID 映射到 `ours`、`theirs` 的 JSON。`resolve` 也接受 `ours` 或 `theirs` 整文件选择。暂存普通文件用 `be git stage PROJECT PATH`。CLI 和窗口都使用系统 Git 与项目已配置的远端。
+`be vcs commit PROJECT MESSAGE [TOKEN]` 和 `be vcs merge PROJECT REF [TOKEN]` 可携带 `status` 返回的快照令牌。暂存对象或当前分支变化后，旧令牌会被拒绝。合并冲突用 `be vcs preview PROJECT PATH` 取得该文件的令牌，然后执行 `be vcs resolve PROJECT PATH ours|theirs TOKEN`。使用自定义结果时，将 UTF-8 文本写入预览返回的 `resultFile` 相对路径，再执行 `be vcs resolve PROJECT PATH result TOKEN ABSOLUTE_FILE`，最后删除该临时文件。
 
-只在明确升级时执行以下操作。
+`be git` 仍可显式使用 Git。原生接口采用 `be.vcs/1`，由引擎在 `Maintenance.wang` 注册 `Vcs.Provider`。窗口从 `capabilities` 读取可用操作。Git 通过独立参数调用，禁用仓库钩子，拒绝链接工作树、仓库自定义过滤器及外部合并驱动。依赖这些配置的工程请使用可信的外部 Git 客户端。
 
-1. 在 `editor/wang.toml` 将 `gui` 的 `tag` 改为已发布的新版本。
-2. 从仓根显式执行 `wang get --update editor`。按仓库进程管理规范可使用下方命令。
-3. 核对 `editor/wang.lock` 的仓库地址、标签和完整提交与上游发布一致。确认本地核验通过，运行受影响的增量测试，再一并提交清单和锁文件。
+## 更新 GUI 锁文件
 
-```powershell
-. ./scripts/guard.ps1
-Invoke-BeProcess (Get-Wang) @('get','--update','editor') 120
-pwsh -NoProfile -File ./tools/prepare-gui.ps1
-. ./tools/resolve-gui.ps1
-Get-BeGuiRoot
-```
-
-验证锁文件和 Git 包时，在仓根运行下列命令。双窗口探针会向自己的窗口投递消息，运行时请保持测试窗口可见。PNG 回读保存在 `build/shots/gui/`。编辑器首帧另存到 `build/shots/editor-demo2d.png` 和 `build/shots/editor-demo3d.png`。若最大化客户区不足 1920×1080，首帧命令会尝试使用本显示器上的无边框全高清窗口。常规启动不改变。
-
-```powershell
-pwsh -NoProfile -File ./tools/test-gui-lock.ps1
-pwsh -NoProfile -File ./tools/test-wang-gui.ps1
-pwsh -NoProfile -File ./editor/tests/texdecode.ps1
-pwsh -NoProfile -File ./editor/tools/verify-ui-headless.ps1 -Render
-pwsh -NoProfile -File ./tools/be.ps1 editor smoke
-```
+`wang run tools/be.wang -- update-gui` 从[官方最新稳定版](https://github.com/neko233-com/wang-gui/releases/latest)读取发布标签，核对标签指向的提交和包内版本。通过上游源码检查后更新引擎的 GUI 声明与锁，验证各工程入口。如有不兼容，保留已有锁。离线检查已锁定的版本使用 `be prepare-gui --offline` 与 `be gui check`。
 
 ## 工作区
 

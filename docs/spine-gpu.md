@@ -4,11 +4,11 @@
 
 ## 数据流
 
-1. 用 [Spine 4.3](spine43.md) 的 `bounded_load` 和 `atlas_load` 读取骨架与图集。调用 `gpu.prepare(skel, sheet, capacity)` 一次，检查 `plan.ok`。它用现有导入规则校验绑定姿态，按绘制顺序打包区域四角、普通网格和加权网格的局部坐标。更换附件、骨架拓扑或图集后需要重建。
-2. 用 `gpu.open(plan)` 打开设备。着色器和三个缓冲区跨帧复用。静态附件只上传一次，另两个缓冲区分别存放骨骼矩阵与输出顶点。
-3. 每批先 `gpu.reset(device)`。CPU 完成动画采样后调用 `spine.pose_update_world`。每次 `gpu.push_pose` 复制一组世界矩阵和实例平移，随后即可复用或更新姿态。不同实例可处于不同动画时间。
-4. `gpu.dispatch` 一次提交整批实例。每个计算线程处理一个顶点，按权重累加骨骼仿射变换，再应用实例平移。同步读回后，`gpu.coordinate(device, instance, vertex, axis)` 返回世界坐标，`axis` 取 0 或 1，分别表示 X 和 Y。所有索引从零开始。
-5. 同一线程用完后调用 `gpu.close(device)`，释放私有上下文、窗口、设备上下文和宿主缓冲区。关闭可重复执行。打开与调度都会尝试恢复原 WGL 上下文。
+1. 用 [Spine 4.3](spine43.md) 的 `BoundedLoad` 和 `AtlasLoad` 读取骨架与图集。调用 `gpu.Prepare(skel, sheet, capacity)` 一次，检查 `plan.ok`。它用现有导入规则校验绑定姿态，按绘制顺序打包区域四角、普通网格和加权网格的局部坐标。更换附件、骨架拓扑或图集后需要重建。
+2. 用 `gpu.Open(plan)` 打开设备。着色器和三个缓冲区跨帧复用。静态附件只上传一次，另两个缓冲区分别存放骨骼矩阵与输出顶点。
+3. 每批先 `gpu.Reset(device)`。CPU 完成动画采样后调用 `spine.PoseUpdateWorld`。每次 `gpu.PushPose` 复制一组世界矩阵和实例平移，随后即可复用或更新姿态。不同实例可处于不同动画时间。
+4. `gpu.Dispatch` 一次提交整批实例。每个计算线程处理一个顶点，按权重累加骨骼仿射变换，再应用实例平移。同步读回后，`gpu.Coordinate(device, instance, vertex, axis)` 返回世界坐标，`axis` 取 0 或 1，分别表示 X 和 Y。所有索引从零开始。
+5. 同一线程用完后调用 `gpu.Close(device)`，释放私有上下文、窗口、设备上下文和宿主缓冲区。关闭可重复执行。打开与调度都会尝试恢复原 WGL 上下文。
 
 下面的片段放在 `src/tools/` 下的 Wang 调用方中，假设已有 `skel`、`sheet` 和已采样的 `pose`。连续播放时将准备和开关设备的步骤放在帧循环之外。
 
@@ -18,22 +18,22 @@ import "../business/SpineGpu.wang" as gpu;
 ```
 
 ```wang
-const plan = gpu.prepare(skel, sheet, 128);
+const plan = gpu.Prepare(skel, sheet, 128);
 if (!plan.ok) { Panic(plan.error); }
-const device = gpu.open(plan);
+const device = gpu.Open(plan);
 if (!device.ready) { Panic(device.error); }
 
-gpu.reset(device);
-spine.pose_update_world(pose, skel);
-if (!gpu.push_pose(device, pose, 0.0, 0.0) ||
-    !gpu.push_pose(device, pose, 32.0, 0.0) ||
-    !gpu.dispatch(device)) {
-    gpu.close(device);
+gpu.Reset(device);
+spine.PoseUpdateWorld(pose, skel);
+if (!gpu.PushPose(device, pose, 0.0, 0.0) ||
+    !gpu.PushPose(device, pose, 32.0, 0.0) ||
+    !gpu.Dispatch(device)) {
+    gpu.Close(device);
     Panic(device.error);
 }
-const x = gpu.coordinate(device, 1, 0, 0);
-const y = gpu.coordinate(device, 1, 0, 1);
-gpu.close(device);
+const x = gpu.Coordinate(device, 1, 0, 0);
+const y = gpu.Coordinate(device, 1, 0, 1);
+gpu.Close(device);
 ```
 
 ## 输出与边界
@@ -60,6 +60,6 @@ try {
 } finally { Close-BeRunCache $run }
 ```
 
-基准输出硬件渲染器名称，用三个动画时间点依次提交 256、3、256 个实例，每个实例 10 个顶点。计算结果与 CPU 的 `spine.surfaces` 逐坐标对比，绝对误差必须小于 `0.000001`。另计时 32 批、8192 实例、81920 个顶点，耗时包含姿态打包、上传、调度和同步读回，不含初始化和对照计算。
+基准输出硬件渲染器名称，用三个动画时间点依次提交 256、3、256 个实例，每个实例 10 个顶点。计算结果与 CPU 的 `spine.Surfaces` 逐坐标对比，绝对误差必须小于 `0.000001`。另计时 32 批、8192 实例、81920 个顶点，耗时包含姿态打包、上传、调度和同步读回，不含初始化和对照计算。
 
 本机 Windows x64 上，解释器和原生单元测试均为 3/3 通过。直接打开设备时，NVIDIA GeForce RTX 2080 SUPER/PCIe/SSE2 完成上述三组 CPU/GPU 对照，32 批实测共 11 ms。这是一次合成数据实测，不代表项目整帧性能。

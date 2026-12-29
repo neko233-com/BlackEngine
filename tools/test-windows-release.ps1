@@ -6,11 +6,31 @@ Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
 . "$root/scripts/windows-release.ps1"
 $workflow=Get-Content -LiteralPath "$root/.github/workflows/windows-desktop.yml" -Raw
+$packAt=$workflow.IndexOf('run tools/be.wang -- pack ',[StringComparison]::Ordinal)
+$installerAt=$workflow.IndexOf('shell: pwsh',[StringComparison]::Ordinal)
+foreach ($option in 'bundled_wang','snapshot_preview') {
+    if ($workflow -cnotmatch "(?m)^      $option\x3a\r?\n(?:        [^\r\n]*\r?\n)*?        default: false\s*$") {
+        throw "Windows compiler selection must default to the verified, unbundled release: $option"
+    }
+}
+foreach ($required in @(
+    'refs/tags/$tag','neko233-com/wang-mig/releases/tags/$tag','.draft == false','.prerelease == false',
+    'SHA256SUMS','-x86_64-pc-windows-msvc.msi','.hostSha256','check_x64 "$exe" 0x0002','check_x64 "$host" 0x2002',
+    'inputs.bundled_wang || inputs.snapshot_preview','!inputs.snapshot_preview','scripts/build-aot-runtime.ps1'
+)){
+    if (!$workflow.Contains($required)) {throw "Missing Windows release verification step: $required"}
+}
 if(!$workflow.Contains('BlackEngine/editor/wang-release.json') -or
     !$workflow.Contains('git -C wang rev-parse HEAD') -or !$workflow.Contains('jq -r .commit') -or
     !$workflow.Contains('--editor-entry') -or
-    !$workflow.Contains('.compilerSha256') -or !$workflow.Contains('.archiveSha256') -or $workflow.Contains('shell: pwsh')){
-    throw 'Windows packaging must verify one published source, SDK and Editor compiler'
+    !$workflow.Contains('.compilerSha256') -or !$workflow.Contains('.archiveSha256') -or
+    !$workflow.Contains('tools/source/wang-main.lock') -or !$workflow.Contains('BE_WANG_HOST_SHA256=') -or
+    !$workflow.Contains('BE_WANG_SHA256=') -or !$workflow.Contains('--bundled-wang')){
+    throw 'Windows packaging must pin the published or bundled compiler and host'
+}
+if($packAt -lt 0 -or $installerAt -le $packAt -or $workflow.LastIndexOf('shell: pwsh',[StringComparison]::Ordinal) -ne $installerAt -or
+   !$workflow.Substring($installerAt).Contains('install.ps1') -or !$workflow.Substring($installerAt).Contains('-VerifyOnly')){
+    throw 'Only installer verification may use PowerShell after native packaging'
 }
 function Assert-BePlanRejected([scriptblock]$Action,[string]$Message) {
     try { $null=& $Action } catch {
@@ -131,8 +151,17 @@ foreach ($node in $all) {
 foreach ($component in $xml.SelectNodes("//*[local-name()='Component']")) {
     $id=$component.GetAttribute('Id')
     if (!$xml.SelectSingleNode("//*[local-name()='ComponentRef' and @Id='$id']") -or
-        !$component.SelectSingleNode("*[local-name()='RegistryValue' and @Root='HKCU' and @KeyPath='yes']")) {
+        !$component.SelectSingleNode("*[local-name()='RegistryValue' and @Root='HKCU' and @KeyPath='yes'] | *[local-name()='RegistryKey' and @Root='HKCU']/*[local-name()='RegistryValue' and @KeyPath='yes']")) {
         throw "Orphan installer component: $id"
+    }
+}
+foreach($name in 'project.toml','blackengine.project.json'){
+    $ext=[IO.Path]::GetExtension($name)
+    $key=$xml.SelectSingleNode("//*[@Key='Software\Classes\SystemFileAssociations\$ext\shell\BlackEngine.OpenProject']")
+    if(!$key -or $key.GetAttribute('Root') -cne 'HKCU' -or
+       $key.SelectSingleNode("*[@Name='AppliesTo']").GetAttribute('Value') -cne ('System.FileName:="'+$name+'"') -or
+       $key.SelectSingleNode("*[@Key='command']").GetAttribute('Value') -cne '"[#StudioLauncher]" --project "%1"'){
+        throw "Invalid project handler: $name"
     }
 }
 $report=[ordered]@{ok=$true;default=$zip.format;optIn=$msi.format;xmlFixtureFiles=$files.Count;built=$false;installed=$false}

@@ -186,7 +186,7 @@ $archive=Join-Path $work 'wang-source.zip'
 $source=Join-Path $work 'source'
 try{
     [void][IO.Directory]::CreateDirectory($source)
-    & $git.Source -C $wangRoot archive --format=zip "--output=$archive" $tagCommit
+    & $git.Source --no-replace-objects -C $wangRoot -c core.autocrlf=false archive --format=zip "--output=$archive" $tagCommit
     if($LASTEXITCODE -ne 0 -or !(Test-Path -LiteralPath $archive -PathType Leaf)){throw 'git archive pinned source failed'}
     Expand-Archive -LiteralPath $archive -DestinationPath $source
     $cargoManifest=Join-Path $source 'Cargo.toml'

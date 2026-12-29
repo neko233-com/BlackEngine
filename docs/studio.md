@@ -45,40 +45,40 @@ pwsh -NoProfile -File ./tools/be.ps1 pack
 
 ## 自定义窗口
 
-在 Wang 中保留一个 `panel.Panel`。根节点下可嵌套行列，子节点使用整数像素和剩余空间权重。尺寸变化时调用 `panel.layout` 或由 `panel_view.draw` 负责重排。
+在 Wang 中保留一个 `panel.Panel`。根节点下可嵌套行列，子节点使用整数像素和剩余空间权重。尺寸变化时调用 `panel.Layout` 或由 `panel_view.Draw` 负责重排。
 
 ```wang
 import "editor/Panel.wang" as panel;
 import "ui/Flex.wang" as flex;
 @Version("1")
 
-pub fn custom_window() -> panel.Panel {
-    const p = panel.panel_new(1, "column");
-    const root = flex.node(p.tree, 1);
+pub fn CustomWindow() -> panel.Panel {
+    const p = panel.PanelNew(1, "column");
+    const root = flex.Node(p.tree, 1);
     root.pad = 8;
     root.gap = 6;
-    flex.add(p.tree, 1, 2, "row", 26, 0);
-    flex.add(p.tree, 1, 3, "row", 26, 0);
-    panel.bind(p, 2, "slider", "Opacity", 80, 0, 100);
-    panel.bind(p, 3, "toggle", "Preview", 1, 0, 0);
-    panel.set_style(p, 2, -1, -1, 0x589aec, true, 4);
+    flex.Add(p.tree, 1, 2, "row", 26, 0);
+    flex.Add(p.tree, 1, 3, "row", 26, 0);
+    panel.Bind(p, 2, "slider", "Opacity", 80, 0, 100);
+    panel.Bind(p, 3, "toggle", "Preview", 1, 0, 0);
+    panel.SetStyle(p, 2, -1, -1, 0x589aec, true, 4);
     return p;
 }
 ```
 
-在 `panel.pointer` 传面板局部坐标。用 `panel.key` 处理键盘。返回非零控件 ID 时从 `panel.control(p, id).value` 读取新值。可用 `flex.absolute` 放置叠层，设置 `clip`、`passthrough`、`scroll_x`、`scroll_y` 调整裁切和命中。自绘时可直接使用 `Control.area` 的解算结果与 GDI 绘图函数。颜色均为 `0xRRGGBB`。
+在 `panel.Pointer` 传面板局部坐标。用 `panel.Key` 处理键盘。返回非零控件 ID 时从 `panel.Control(p, id).value` 读取新值。可用 `flex.Absolute` 放置叠层，设置 `clip`、`passthrough`、`scroll_x`、`scroll_y` 调整裁切和命中。自绘时可直接使用 `Control.area` 的解算结果与 GDI 绘图函数。颜色均为 `0xRRGGBB`。
 
-在 Studio 内使用 `dock.install` 即可接入 Window 菜单、快捷键、底部标签、布局、绘制、鼠标和键盘导航。参照 [Lighting](../src/editor/LightingWindow.wang) 或 [Material](../src/editor/MaterialWindow.wang) 实现 `dock.WindowHandler`。例如，在 `studio_new` 中用独立的 owner 和命令 ID 注册第二个材质面板。
+在 Studio 内使用 `dock.Install` 即可接入 Window 菜单、快捷键、底部标签、布局、绘制、鼠标和键盘导航。参照 [Lighting](../src/editor/LightingWindow.wang) 或 [Material](../src/editor/MaterialWindow.wang) 实现 `dock.WindowHandler`。例如，在 `StudioNew` 中用独立的 owner 和命令 ID 注册第二个材质面板。
 
 ```wang
-const p = material.controls();
+const p = material.Controls();
 const handler = new material.Material { p: p, st: st };
-Assert(dock.install(windows, r, 8, 50, "Palette", "ctrl+9", p, handler));
+Assert(dock.Install(windows, r, 8, 50, "Palette", "ctrl+9", p, handler));
 ```
 
-`sync()` 在打开、切换选中对象或场景状态刷新时从模型同步控件。`change(id)` 只接收已触发的控件 ID。处理器可以持有面板和 EditorState，请勿持有 Studio 或 Dock，以免形成循环引用。控件可用 `set_style` 覆写文字、背景、强调色、粗体和内边距。颜色和内边距传 -1 继承默认值，`reset_style` 一次清除全部覆写。
+`Sync()` 在打开、切换选中对象或场景状态刷新时从模型同步控件。`Change(id)` 只接收已触发的控件 ID。处理器可以持有面板和 EditorState，请勿持有 Studio 或 Dock，以免形成循环引用。控件可用 `SetStyle` 覆写文字、背景、强调色、粗体和内边距。颜色和内边距传 -1 继承默认值，`ResetStyle` 一次清除全部覆写。
 
-菜单和 Inspector 可直接用 `extensions.register` 注册。内置命令占 ID 1 至 25。外部命令处理器用 `poll` 或 `dispatch_next` 消费自己的命令。卸载时调用 `extensions.unregister(a.commands, owner)` 和 `studio.refresh(a)` 取消事件并移除标签。自定义窗口是编译期 Wang 集成，目前不加载 Unity 程序集、UXML、USS 或 C# 工具包。
+菜单和 Inspector 可直接用 `extensions.Register` 注册。内置命令占 ID 1 至 25。外部命令处理器用 `Poll` 或 `DispatchNext` 消费自己的命令。卸载时调用 `extensions.Unregister(a.commands, owner)` 和 `studio.Refresh(a)` 取消事件并移除标签。自定义窗口是编译期 Wang 集成，目前不加载 Unity 程序集、UXML、USS 或 C# 工具包。
 
 ## 资源管理
 

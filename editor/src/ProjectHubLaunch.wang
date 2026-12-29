@@ -1,0 +1,177 @@
+// New projects live in their own editor process. The current workspace's
+// document model, unsaved drafts, filesystem root and project trust stay put.
+import os;
+import gui;
+import "Host.wang" as host;
+import "ProjectLocator.wang" as locator;
+import "ProjectPaths.wang" as paths;
+import "InstalledStartup.wang" as startup;
+import "Source.wang" as src;
+import "FinderProject.wang" as finder;
+@Version("1")
+
+// Only the process's actual executable may be launched. Receipts describe
+// that file, never supply a program, arguments or a working directory.
+pub fn DigestInReceipt(runtime:string,distribution:string,target:string,source:bool)->string{
+    if(!src.Valid(runtime) || src.Str(runtime,"target")!=target){return "";}
+    const app=src.Raw(src.Raw(runtime,"apps"),"editor");
+    const sha=src.Str(app,"sha256");
+    if(sha.Len()!=64){return "";}
+    for c in sha.AsBytes(){if((c<48 || c>57) && (c<97 || c>102)){return "";}}
+    var ext="";if(target=="windows-x64"){ext=".exe";}
+    if(source){
+        if(distribution!="" || src.Str(runtime,"schema")!="be.source-tools/1" ||
+            src.Str(app,"file")!="BlackEngine-Editor"+ext){return "";}
+    }else{
+        const inv=startup.Inventory(distribution);
+        const bundle="bootstrap/"+target+"/";
+        const entry=bundle+"bin/Editor"+ext;
+        if(src.Str(runtime,"schema")!="be.desktop/1" || src.Str(app,"file")!="Editor"+ext ||
+            inv.GetOr("schema","")!="be.desktop-distribution/1" || inv.GetOr("profile","")!="Full" ||
+            inv.GetOr("launcher","")!=entry || inv.GetOr("target","")!=target ||
+            inv.GetOr("release","")!=src.Str(runtime,"release") || src.Str(runtime,"release")=="" ||
+            inv.GetOr("/"+entry,"")!=sha || inv.GetOr("/"+bundle+"runtime.json","")!=Crypto.Sha256(runtime)){return "";}
+    }
+    return sha;
+}
+fn Digest(file:string)->string{
+    const blob=host.Snapshot(file,33554432,true);
+    if(Ptr.IsNull(blob.data)){return "";}
+    var digest="";
+    if(os.platform()=="macos"){
+        const hash=Ptr.Resolve("/usr/lib/libSystem.B.dylib","CC_SHA256");
+        if(!Ptr.IsNull(hash)){
+            const raw=Ptr.Alloc(32);
+            if(!Ptr.IsNull(raw)){
+                if(!Ptr.IsNull(Ptr.CallPtr(hash,blob.data,blob.size,raw))){
+                    const result=Bytes.New(32);
+                    for i in 0..32{result[i]=Ptr.LoadU8(Ptr.Add(raw,i)) as int32;}
+                    digest=Crypto.HexEncode(result);
+                }
+                Ptr.Free(raw);
+            }
+        }
+    }else{
+        const bytes=Bytes.New(blob.size as int32);
+        for i in 0..bytes.Len(){bytes[i]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+        digest=Crypto.Sha256Hex(Crypto.HexEncode(bytes));
+    }
+    Ptr.Free(blob.data);return digest;
+}
+pub fn Verified(engine:string,root:string)->string{
+    const exe=host.ExecutablePath().Replace("\\","/");
+    if(engine=="" || root=="" || exe.ToLower().StartsWith(root.Replace("\\","/").ToLower()+"/") ||
+        !locator.Allowed(engine) || !locator.Directory(engine)){return "";}
+    const source=host.SourceRoot()==engine;
+    const platform=os.platform();
+    if(!source && startup.Engine(exe,platform)!=engine){return "";}
+    var target=platform+"-x64";if(platform=="macos"){target="macos-arm64";}
+    if(platform=="linux" && exe.Contains("/bootstrap/linux-arm64/")){target="linux-arm64";}
+    const dir=host.ToolRoot(engine)+"/bootstrap/"+target;
+    if(!locator.Directory(dir)){return "";}
+    const meta=locator.Read(dir+"/runtime.json",65536);
+    var inventory="";
+    if(!source){inventory=locator.Read(engine+"/distribution.json",1048576);}
+    const sha=DigestInReceipt(meta,inventory,target,source);
+    if(sha==""){return "";}
+    var stamp="";
+    if(!host.IsWindows()){
+        if(!host.PhysicalPath(exe,"file")){return "";}
+        stamp=host.LStatVersion(exe);if(stamp==""){return "";}
+    }
+    if(Digest(exe)!=sha || (stamp!="" && host.LStatVersion(exe)!=stamp)){return "";}
+    return exe;
+}
+
+// Windows has no Finder events. The explicit File menu command requires
+// zero arguments. The application is specified separately from argv[0].
+fn Windows(exe:string,engine:string)->bool{
+    const line="\""+exe+"\"";
+    if(exe.Contains("\"") || paths.Units(line)>32766){return false;}
+    const app=gui.to_utf16(exe);const cwd=gui.to_utf16(engine);const cmd=gui.to_utf16(line);
+    const start=Ptr.Alloc(104);const info=Ptr.Alloc(24);Ptr.StoreI32(start,104);
+    const ok=Ptr.CallI32(Ptr.Resolve("kernel32.dll","CreateProcessW"),app,cmd,0,0,0,0,0,cwd,start,info)!=0;
+    if(ok){
+        const close=Ptr.Resolve("kernel32.dll","CloseHandle");
+        Ptr.CallI32(close,Ptr.LoadPtr(Ptr.Add(info,8)));Ptr.CallI32(close,Ptr.LoadPtr(info));
+    }
+    Ptr.Free(start);Ptr.Free(info);Ptr.Free(app);Ptr.Free(cmd);Ptr.Free(cwd);return ok;
+}
+fn Lib()->string{if(os.platform()=="macos"){return "/usr/lib/libSystem.B.dylib";}return "libc.so.6";}
+fn Environment()->ptr{
+    if(os.platform()=="macos"){return Ptr.LoadPtr(Ptr.CallPtr(Ptr.Resolve(Lib(),"_NSGetEnviron")));}
+    return Ptr.LoadPtr(Ptr.Resolve(Lib(),"environ"));
+}
+// Launch with argv, not an open command or a shell. POSIX file actions set
+// the child cwd even when the parent currently has an unsaved game open.
+fn Posix(exe:string,engine:string,path:string)->int64{
+    const lib=Lib();
+    const chdir=Ptr.Resolve(lib,"posix_spawn_file_actions_addchdir_np");
+    if(Ptr.IsNull(chdir)){return 0;}
+    const actions=Ptr.Alloc(256);const attrs=Ptr.Alloc(512);
+    const file=Ptr.ToCstr(exe);const cwd=Ptr.ToCstr(engine);
+    const initialized=Ptr.CallI32(Ptr.Resolve(lib,"posix_spawn_file_actions_init"),actions)==0;
+    const prepared=Ptr.CallI32(Ptr.Resolve(lib,"posix_spawnattr_init"),attrs)==0;
+    var ok=initialized && prepared && Ptr.CallI32(chdir,actions,cwd)==0;
+    if(os.platform()=="macos"){
+        // POSIX_SPAWN_CLOEXEC_DEFAULT
+        ok=ok && Ptr.CallI32(Ptr.Resolve(lib,"posix_spawnattr_setflags"),attrs,16384)==0;
+    }else{
+        const close=Ptr.Resolve(lib,"posix_spawn_file_actions_addclosefrom_np");
+        ok=ok && !Ptr.IsNull(close) && Ptr.CallI32(close,actions,3)==0;
+    }
+    var pid:int64=0;
+    if(ok){
+        const args=Ptr.Alloc(32);const output=Ptr.Alloc(8);
+        const option=Ptr.ToCstr("--project");const project=Ptr.ToCstr(path);
+        Ptr.StorePtr(args,file);Ptr.StorePtr(Ptr.Add(args,8),Ptr.Null());
+        if(path!=""){
+            Ptr.StorePtr(Ptr.Add(args,8),option);Ptr.StorePtr(Ptr.Add(args,16),project);
+            Ptr.StorePtr(Ptr.Add(args,24),Ptr.Null());
+        }
+        if(Ptr.CallI32(Ptr.Resolve(lib,"posix_spawn"),output,file,actions,attrs,args,Environment())==0){
+            pid=Ptr.LoadI32(output);
+        }
+        Ptr.Free(option);Ptr.Free(project);Ptr.Free(output);Ptr.Free(args);
+    }
+    if(initialized){Ptr.CallI32(Ptr.Resolve(lib,"posix_spawn_file_actions_destroy"),actions);}
+    if(prepared){Ptr.CallI32(Ptr.Resolve(lib,"posix_spawnattr_destroy"),attrs);}
+    Ptr.Free(cwd);Ptr.Free(file);Ptr.Free(actions);Ptr.Free(attrs);
+    return pid;
+}
+pub class WindowsOpen {
+    children:List<int64>;
+    // Observe only children started here, never a build, preview or VCS job.
+    pub fn Reap(){
+        if(self.children.Len()==0){return;}
+        const wait=Ptr.Resolve(Lib(),"waitpid");var i=self.children.Len()-1;
+        while(i>=0){
+            const result=Ptr.CallI32(wait,self.children.Get(i),0,1);
+            if(result!=0){self.children.Swap(i,self.children.Len()-1);self.children.Pop();}
+            i-=1;
+        }
+    }
+    pub fn Request(engine:string,current:string,path:string)->string{
+        if(path!=""){
+            if(os.platform()!="macos" || !finder.ProjectFile(path)){return "invalid";}
+            // Resolve validates only the descriptor and directory. Full scene
+            // validation, including FsSetRoot, belongs to the new process.
+            const row=locator.Resolve(path);
+            if(row.error!=""){return "invalid";}
+            if(row.root==current){return "current";}
+            const stamp=host.LStatVersion(current+"/blackengine.project.json");
+            if(stamp!="" && stamp==host.LStatVersion(row.root+"/blackengine.project.json")){return "current";}
+        }
+        const exe=Verified(engine,current);
+        if(exe==""){return "unverified";}
+        if(host.IsWindows()){
+            if(!Windows(exe,engine)){return "failed";}
+        }else{
+            const pid=Posix(exe,engine,path);
+            if(pid<=0){return "failed";}
+            self.children.Push(pid);
+        }
+        return "started";
+    }
+}
+pub fn Create()->WindowsOpen{return new WindowsOpen{children:List.New()};}

@@ -4,8 +4,9 @@
 // Coordinates: y grows downward, matching Canvas.wang / VirtualList.wang.
 //
 // Event Model (all functions mutate the ScrollView in place):
-//   sv_pointer_down / sv_pointer_move / sv_pointer_up  drag scrolling
-//   sv_wheel                                           wheel scrolling
+//   SvPointerDown / SvPointerMove / SvPointerUp      content, thumb or track
+//   SvWheel                                          wheel scrolling
+//   SvKey                                            focused keyboard navigation
 //   SvStep(dt)                                        inertia + rubber-band settle
 //
 // Offsets are content offsets in px: offset 0 shows the content top-left.
@@ -34,6 +35,7 @@ pub class ScrollView {
     vel_x: float64;
     vel_y: float64;
     dragging: bool;
+    drag_axis: int32; // 0 content, 1 horizontal thumb, 2 vertical thumb
     drag_px: float64;
     drag_py: float64;
     drag_ox: float64;
@@ -46,7 +48,25 @@ pub class ScrollView {
     min_thumb: float64;
 
     fn PointerDown(x: float64, y: float64) {
-        if (!event.IsFinite(x) || !event.IsFinite(y)) { return; }
+        if (!event.IsFinite(x) || !event.IsFinite(y) || !ValidView(self) || !Inside(self.view,x,y)) { return; }
+        self.drag_axis=0;
+        // Resolve thumb hits before track paging where the two tracks meet.
+        const vertical=SvScrollbarVisible(self) && self.view.h>self.min_thumb && x>=self.view.x+self.view.w-self.bar_w;
+        const horizontal=SvHscrollbarVisible(self) && self.view.w>self.min_thumb && y>=self.view.y+self.view.h-self.bar_w;
+        if(vertical && Inside(SvScrollbarRect(self),x,y)){self.drag_axis=2;}
+        else if(horizontal && Inside(SvHscrollbarRect(self),x,y)){self.drag_axis=1;}
+        else if(vertical){
+            self.Page(false,y<SvScrollbarRect(self).y);
+            return;
+        }else if(horizontal){
+            self.Page(true,x<SvHscrollbarRect(self).x);
+            return;
+        }
+        if(self.drag_axis!=0){
+            // Grabbing a pinned thumb cancels elastic overshoot.
+            self.offset_x=bmath.Clampf(self.offset_x,0.0,SvMaxOffsetX(self));
+            self.offset_y=bmath.Clampf(self.offset_y,0.0,SvMaxOffsetY(self));
+        }
         self.dragging = true;
         self.drag_px = x;
         self.drag_py = y;
@@ -58,6 +78,19 @@ pub class ScrollView {
 
     fn PointerMove(x: float64, y: float64) {
         if (!self.dragging || !event.IsFinite(x) || !event.IsFinite(y)) {
+            return;
+        }
+        if(!ValidView(self)){self.PointerUp();return;}
+        if(self.drag_axis!=0){
+            // Capture extends beyond the viewport. A thumb maps track travel
+            // to the full content range, with neither inertia nor overshoot.
+            if(self.drag_axis==1){
+                const travel=self.view.w-Thumb(self.view.w,SvHscrollRatio(self),self.min_thumb);
+                self.offset_x=ThumbOffset(self.drag_ox,x-self.drag_px,travel,SvMaxOffsetX(self));
+            }else{
+                const travel=self.view.h-Thumb(self.view.h,SvScrollRatio(self),self.min_thumb);
+                self.offset_y=ThumbOffset(self.drag_oy,y-self.drag_py,travel,SvMaxOffsetY(self));
+            }
             return;
         }
         const raw_x = self.drag_ox - (x - self.drag_px);
@@ -72,11 +105,35 @@ pub class ScrollView {
 
     fn PointerUp() {
         self.dragging = false;
+        self.drag_axis=0;
+    }
+
+    fn Page(horizontal:bool,back:bool){
+        var direction=1.0;
+        if(back){direction= -1.0;}
+        if(horizontal){self.ScrollTo(self.offset_x+direction*self.view.w,self.offset_y);}
+        else{self.ScrollTo(self.offset_x,self.offset_y+direction*self.view.h);}
+    }
+
+    fn Key(token:string,line:float64)->bool{
+        if(token.Len()>16 || !event.IsFinite(line) || line<=0.0 || !ValidView(self)){return false;}
+        const key=token.ToLower();
+        const x=self.offset_x;
+        const y=self.offset_y;
+        if(key=="up"){self.ScrollTo(x,y-line);}
+        else if(key=="down"){self.ScrollTo(x,y+line);}
+        else if(key=="left"){self.ScrollTo(x-line,y);}
+        else if(key=="right"){self.ScrollTo(x+line,y);}
+        else if(key=="pageup" || key=="pagedown"){self.Page(SvMaxOffsetY(self)==0.0,key=="pageup");}
+        else if(key=="home"){self.ScrollTo(0.0,0.0);}
+        else if(key=="end"){self.ScrollTo(SvMaxOffsetX(self),SvMaxOffsetY(self));}
+        else{return false;}
+        return self.offset_x!=x || self.offset_y!=y;
     }
 
     fn Wheel(dx: float64, dy: float64) {
         if (!event.IsFinite(dx) || !event.IsFinite(dy)) { return; }
-        self.dragging = false;
+        self.PointerUp();
         const raw_x = self.offset_x + dx;
         const raw_y = self.offset_y + dy;
         self.offset_x = RubberAxis(raw_x, 0.0, SvMaxOffsetX(self), self.elasticity, self.max_overscroll);
@@ -148,7 +205,7 @@ pub class ScrollView {
 
     fn ScrollTo(x: float64, y: float64) {
         if (!event.IsFinite(x) || !event.IsFinite(y)) { return; }
-        self.dragging = false;
+        self.PointerUp();
         self.offset_x = bmath.Clampf(x, 0.0, SvMaxOffsetX(self));
         self.offset_y = bmath.Clampf(y, 0.0, SvMaxOffsetY(self));
         self.vel_x = 0.0;
@@ -169,7 +226,7 @@ pub fn SvNew(view: bmath.Rect, content_w: float64, content_h: float64) -> Scroll
         offset_y: 0.0,
         vel_x: 0.0,
         vel_y: 0.0,
-        dragging: false,
+        dragging: false, drag_axis: 0,
         drag_px: 0.0,
         drag_py: 0.0,
         drag_ox: 0.0,
@@ -258,6 +315,10 @@ pub fn SvPointerUp(sv: ScrollView) { sv.PointerUp(); }
 
 pub fn SvWheel(sv: ScrollView, dx: float64, dy: float64) { sv.Wheel(dx, dy); }
 
+// Route to the focused view first. False lets an enclosing view handle an
+// unrecognized key or continue scrolling at a boundary. line is in pixels.
+pub fn SvKey(sv: ScrollView, token: string, line: float64) -> bool { return sv.Key(token,line); }
+
 // Advance one frame. While dragging the pointer owns the offset; otherwise
 // inertia decays and any overscroll springs back to the valid range.
 // Velocity is px per 60 Hz frame; dt is in seconds.
@@ -278,9 +339,28 @@ pub fn SvContentH(sv: ScrollView) -> float64 {
     return sv.content_h;
 }
 
+fn ValidView(sv:ScrollView)->bool{
+    const r=sv.view;
+    return event.RectIsFinite(r.x,r.y,r.w,r.h) && r.w>0.0 && r.h>0.0 &&
+        event.IsFinite(sv.content_w) && event.IsFinite(sv.content_h);
+}
+
+fn Inside(r:bmath.Rect,x:float64,y:float64)->bool{
+    return x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h;
+}
+
+fn Thumb(extent:float64,ratio:float64,minimum:float64)->float64{
+    return Math.Min(extent,Math.Max(minimum,extent*ratio));
+}
+
+fn ThumbOffset(origin:float64,delta:float64,travel:float64,maximum:float64)->float64{
+    if(travel<=0.0 || maximum<=0.0){return bmath.Clampf(origin,0.0,maximum);}
+    return bmath.Clampf(origin+(delta/travel)*maximum,0.0,maximum);
+}
+
 // Vertical scrollbar is shown only when the content exceeds the viewport.
 pub fn SvScrollbarVisible(sv: ScrollView) -> bool {
-    return sv.content_h > sv.view.h;
+    return ValidView(sv) && event.IsFinite(sv.bar_w) && sv.bar_w>0.0 && sv.content_h > sv.view.h;
 }
 
 // Visible fraction of the content: viewport height / content height, in [0, 1].
@@ -293,28 +373,11 @@ pub fn SvScrollRatio(sv: ScrollView) -> float64 {
 
 // Vertical scrollbar thumb rect. Returns a zero-size rect when not visible.
 pub fn SvScrollbarRect(sv: ScrollView) -> bmath.Rect {
-    const x = sv.view.x + sv.view.w - sv.bar_w;
-    if (!SvScrollbarVisible(sv)) {
-        return new bmath.Rect { x: x, y: sv.view.y, w: 0.0, h: 0.0 };
-    }
-    var thumb = sv.view.h * SvScrollRatio(sv);
-    if (thumb < sv.min_thumb) {
-        thumb = sv.min_thumb;
-    }
-    if (thumb > sv.view.h) {
-        thumb = sv.view.h;
-    }
-    const mx = SvMaxOffsetY(sv);
-    var t = 0.0;
-    if (mx > 0.0) {
-        t = bmath.Clampf(sv.offset_y / mx, 0.0, 1.0);
-    }
-    const y = sv.view.y + t * (sv.view.h - thumb);
-    return new bmath.Rect { x: x, y: y, w: sv.bar_w, h: thumb };
+    const thumb=NewThumb();thumb.Read(sv,false);return thumb.rect;
 }
 
 pub fn SvHscrollbarVisible(sv: ScrollView) -> bool {
-    return sv.content_w > sv.view.w;
+    return ValidView(sv) && event.IsFinite(sv.bar_w) && sv.bar_w>0.0 && sv.content_w > sv.view.w;
 }
 
 pub fn SvHscrollRatio(sv: ScrollView) -> float64 {
@@ -325,25 +388,30 @@ pub fn SvHscrollRatio(sv: ScrollView) -> float64 {
 }
 
 pub fn SvHscrollbarRect(sv: ScrollView) -> bmath.Rect {
-    const y = sv.view.y + sv.view.h - sv.bar_w;
-    if (!SvHscrollbarVisible(sv)) {
-        return new bmath.Rect { x: sv.view.x, y: y, w: 0.0, h: 0.0 };
-    }
-    var thumb = sv.view.w * SvHscrollRatio(sv);
-    if (thumb < sv.min_thumb) {
-        thumb = sv.min_thumb;
-    }
-    if (thumb > sv.view.w) {
-        thumb = sv.view.w;
-    }
-    const mx = SvMaxOffsetX(sv);
-    var t = 0.0;
-    if (mx > 0.0) {
-        t = bmath.Clampf(sv.offset_x / mx, 0.0, 1.0);
-    }
-    const x = sv.view.x + t * (sv.view.w - thumb);
-    return new bmath.Rect { x: x, y: y, w: thumb, h: sv.bar_w };
+    const thumb=NewThumb();thumb.Read(sv,true);return thumb.rect;
 }
+
+// Retained renderers keep their own output rectangles and reuse them.
+pub class ThumbBox {
+    rect:bmath.Rect;
+    pub fn Read(sv:ScrollView,horizontal:bool){
+        const rect=self.rect;
+        if(horizontal && SvHscrollbarVisible(sv)){
+            rect.h=Math.Min(sv.view.h,sv.bar_w);
+            rect.w=Thumb(sv.view.w,SvHscrollRatio(sv),sv.min_thumb);
+            const t=bmath.Clampf(sv.offset_x/SvMaxOffsetX(sv),0.0,1.0);
+            rect.x=sv.view.x+t*(sv.view.w-rect.w);rect.y=sv.view.y+sv.view.h-rect.h;
+        }else if(!horizontal && SvScrollbarVisible(sv)){
+            rect.w=Math.Min(sv.view.w,sv.bar_w);
+            rect.h=Thumb(sv.view.h,SvScrollRatio(sv),sv.min_thumb);
+            const t=bmath.Clampf(sv.offset_y/SvMaxOffsetY(sv),0.0,1.0);
+            rect.x=sv.view.x+sv.view.w-rect.w;rect.y=sv.view.y+t*(sv.view.h-rect.h);
+        }else{
+            rect.x=0.0;rect.y=0.0;rect.w=0.0;rect.h=0.0;
+        }
+    }
+}
+pub fn NewThumb()->ThumbBox{return new ThumbBox{rect:new bmath.Rect{x:0.0,y:0.0,w:0.0,h:0.0}};}
 
 // ---------------------------------------------------------------------------
 // clipping

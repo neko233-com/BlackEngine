@@ -12,7 +12,9 @@ build/cli/blackengine self-test
 
 ## 选择 Wang 编译器
 
-[GetWang](../tools/source/Host.wang) 优先使用显式的 `WANG_EXE`，无效时直接报错。源码开发默认从 PATH 的绝对目录选择最新全局 Wang，macOS 也支持 `~/.local/bin/wang`。制包时编译器及宿主库必须符合[发行版摘要](../editor/wang-release.json)。从 0.4.13 起，源码检查、测试、编辑器和平台运行库统一使用 Wang 1.0.9。macOS 仅支持 Apple Silicon。首次构建前运行 `be prepare-gui`，它会一并准备独立的 [Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 库。
+[GetWang](../tools/source/Host.wang) 优先使用显式的 `WANG_EXE`，无效时直接报错。源码开发默认从 PATH 的绝对目录选择最新全局 Wang，macOS 也支持 `~/.local/bin/wang`。制包时编译器及宿主库必须符合[发行版摘要](../editor/wang-release.json)。当前源码要求支持 `const` 和 PascalCase 注解的新工具链。仅凭版本号不能判断语法支持，入口会直接编译 `Host.wang` 做能力检查。macOS 仅支持 Apple Silicon。首次构建前运行 `be prepare-gui`，它会一并准备独立的 [Spine2D](https://github.com/neko233-com/BlackEngine-Spine2D) 库。
+
+`be editor build` 在 `build/source-editor` 生成编辑器、CLI 和本机构建所需的资源。使用 `be new` 或 `be build PROJECT` 时，源码入口会先验证工具摘要。配置了 `BE_SOURCE_FULL` 的工作流会使用指定的完整安装目录。
 
 ## 本地循环
 

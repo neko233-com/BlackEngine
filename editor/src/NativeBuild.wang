@@ -3,8 +3,9 @@
 import os;
 import "Host.wang" as host;
 import "DownloadStore.wang" as store;
+import "SourceTools.wang" as tools;
 import "DownloadManager.wang" as manager;
-import "InstalledStartup.wang" as startup;
+import "ProjectLocator.wang" as locator;
 import "Source.wang" as source;
 import "NativeExport.wang" as export;
 import "DesktopEffects.wang" as effects;
@@ -27,19 +28,10 @@ fn Copy(from:string,to:string)->bool{
     return store.Safe(from) && store.File(from) && store.Ok(Sys.FsMkdirAll(store.Parent(to))) && store.Ok(Sys.FsCopy(from,to));
 }
 pub fn Create(engine:string,out:string)->string{
-    if(!store.Safe(out) || !host.PlainDirectory(store.Parent(out)) || host.Exists(out) || out.StartsWith(engine+"/")){return "Choose a new directory outside the engine";}
-    const id=host.NewRoom();
-    if(id.Len()!=32){return "Cannot generate project ID";}
-    const dir=store.Parent(out)+"/.be-project-"+id;
-    if(!store.Ok(Sys.FsMkdir(dir))){return "Cannot stage project";}
-    const data=startup.BlankFiles(id,store.Read(engine+"/templates/PROJECT-DESKTOP-AGENTS.md"));
-    const files=startup.Files();
-    var success=true;
-    for i in 0..files.Len(){
-        if(!Write(dir+"/"+files.Get(i as int32),data.Get(i as int32))){success=false;break;}
-    }
-    if(success && !host.Exists(out) && store.Ok(Sys.FsRename(dir,out))){return "";}
-    Sys.FsRemoveAll(dir);return "Cannot publish new project";
+    if(!store.Safe(out)){return "Choose a new directory outside the engine";}
+    const result=locator.Create(engine,out);
+    if(result.error!=""){return "Cannot create BlackEngine project ("+result.error+")";}
+    return "";
 }
 pub fn CopyCode(root:string,to:string)->bool{
     const r=Sys.FsWalk(root+"/src");
@@ -54,6 +46,12 @@ pub fn CopyCode(root:string,to:string)->bool{
     return true;
 }
 fn Escape(s:string)->string{return s.Replace("&","&amp;").Replace("<","&lt;").Replace(">","&gt;");}
+pub fn BindConsole(entry:string,mask:int64,enabled:bool,hasLogs:bool)->string{
+    const main=entry.Replace("BE_MASK",ToString(mask)).Replace("BE_CONSOLE",ToString(enabled));
+    if(!hasLogs){return main;}
+    return main.Replace("// BE_ATTACH","game.PlayerLogs(console.mask);")
+        .Replace("// BE_DRAIN","const logs=game.PlayerLogs(console.mask);if(logs!=\"\")\{Io.Println(logs.Trim());console.Append(logs);}");
+}
 fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
     const meta=host.Manifest(root);
     const settings=store.Read(root+"/game.settings.json");
@@ -61,16 +59,16 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
     if(!source.Valid(meta) || !source.GameOk(settings) || !source.SceneOk(scene) || host.ScenePath(root,meta)!="assets/main.scene"){return "Invalid project, game settings or scene";}
     const kind=source.Str(meta,"template");
     const play=source.Str(meta,"gameplay");const worker=mode=="worker";
+    // Blank 2D projects use the static scene adapter until a sprite
+    // gameplay module supplies sprites(), its batch and the matching atlas.
+    const sprites=kind=="demo2d" && play!="";
     const gizmos=worker && token.Len()==25 && (token.EndsWith("E") || token.EndsWith("G"));
     if(worker && token.Len()!=24 && token.Len()!=25){return "Invalid Play worker token";}
     if(play!="" && play!="src/gameplay.wang" && play!="src/GamePlay.wang"){return "Unexpected gameplay entry";}
     if(!gizmos && play!="" && !store.Read(root+"/"+play).Contains("FrameApiVersion(")){return "The native build requires Frame API 2";}
-    const d=store.Spec(engine,"wang");
-    if(!manager.Installed(d)){
-        const install=Json.Parse(manager.Apply(engine,"install","wang",store.WangMirror(),false));
-        if(!Json.AsBool(Json.Get(install,"ready"))){return store.Str(install,"error");}
-    }
-    const bin=d.dir+"/"+d.entry;
+    const compiler=manager.Compiler(engine);
+    if(!Json.AsBool(Json.Get(compiler,"ready"))){return store.Str(compiler,"error");}
+    const bin=store.Str(compiler,"path");
     const app=dir+"/app";const src=app+"/src";
     if(!store.Ok(Sys.FsMkdirAll(src))){return "Cannot stage player";}
     const project=src+"/project";
@@ -82,10 +80,14 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
     if(export.Supported(mode)){return export.Stage(engine,root,dir,mode,bin);}
     const projectData=cfg.Open(engine,root,dir,"desktop",bin);
     if(projectData.error!=""){return projectData.error;}
-    const bundle=engine+"/bootstrap/"+d.target;
-    const lock=Json.Parse(store.Read(bundle+"/runtime.json"));
-    const gui=bundle+"/"+store.Str(lock,"gui.file");
-    if(store.Digest(gui)!=store.Str(lock,"gui.sha256")){return "Damaged GUI archive";}
+    const lock=tools.Runtime(engine);
+    const name=store.Str(lock,"gui.file");
+    const gui=tools.Bundle(engine)+"/"+name;
+    if(!name.EndsWith(".zip") || name.Contains("/") || name.Contains("\\") ||
+        !tools.Matches(gui,store.Str(lock,"gui.sha256"))){return "Damaged GUI archive";}
+    if(tools.Active(engine) && !tools.GuiCurrent(engine,store.Str(lock,"gui.commit"))){
+        return "The editor GUI lock changed. Run be editor build.";
+    }
     const unpack=store.Unpack(gui,dir+"/gui",true);if(unpack!=""){return unpack;}
     const toml="[package]\nname = \"BlackEngine\"\nversion = \"1.0.0\"\nentry = \"src/main.wang\"\n[dependencies]\ngui = \{ path = \"../gui\" \}\n";
     if(!Write(app+"/wang.toml",toml)){return "Cannot write isolated build manifest";}
@@ -98,7 +100,7 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
             "pub fn play_sample(s:gameplay.Session,ticks:int64,keys:int64,p:wire.Port,out:wire.Stream)\{\n"+
             "gameplay.frame(s,ticks,keys);for i in 0..68\{p.Write(i as int32,s.poses.Get(i as int32));}out.Put(0);out.Put(0);}\n";
         if(gizmos){
-            const tools=engine+"/editor/tools/play/";
+            const playTools=engine+"/editor/tools/play/";
             var leaf="gameplay.wang";if(token.EndsWith("G") && play=="src/GamePlay.wang"){leaf="GamePlay.wang";}
             const hooks=store.Read(project+"/"+leaf).Replace("core/Gizmos.wang","core/Debug.wang");
             var always="";var selected="";
@@ -106,19 +108,25 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
             if(hooks.Contains("pub fn OnDrawGizmosSelected(")){selected="hooks.OnDrawGizmosSelected(g);";}
             if(always=="" && selected==""){return "Missing Gizmos callbacks";}
             const debug="import \"../../PlayWire.wang\" as wire;\n"+store.Read(engine+"/src/core/Debug.wang")+
-                "\n"+store.Read(tools+"GizmoContext.wang.in");
+                "\n"+store.Read(playTools+"GizmoContext.wang.in");
             if(!Write(project+"/"+leaf,hooks) || !Write(project+"/core/Debug.wang",debug)){return "Cannot stage Gizmos";}
-            adapter=store.Read(tools+"Gizmos.wang.in").Replace("@ENTRY@",leaf).Replace("@ALWAYS@",always)
-                .Replace("@SELECTED@",selected).Replace("@STROKES@",store.Read(tools+"Strokes.wang.in"));
+            adapter=store.Read(playTools+"Gizmos.wang.in").Replace("@ENTRY@",leaf).Replace("@ALWAYS@",always)
+                .Replace("@SELECTED@",selected).Replace("@STROKES@",store.Read(playTools+"Strokes.wang.in"));
         }
         if(!Write(src+"/PlayerGeometry.wang",adapter)){return "Cannot stage Play adapter";}
     }else{
-        for file in store.Read(engine+"/tools/native/inputs.txt").Split("\n"){
+        const inventory=host.ToolRoot(engine)+"/tools/native/inputs.txt";
+        if(!store.Safe(inventory) || !store.File(inventory)){return "Missing player source inventory";}
+        if((tools.Active(engine) || store.Str(lock,"wang.delivery")=="bundled") &&
+            !tools.Matches(inventory,store.Str(lock,"inputsSha256"))){
+            return "Player source inventory changed.";
+        }
+        for file in store.Read(inventory).Split("\n"){
             const name=file.Trim();
             if(name=="" || name.StartsWith("tools/native/")){continue;}
             if(!Copy(engine+"/"+name,dir+"/"+name.Replace("editor/src/","runtime/src/"))){return "Missing player source "+name;}
         }
-        var view="SceneView";if(kind=="demo2d"){view="SpriteView";}
+        var view="SceneView";if(sprites){view="SpriteView";}
         var main=store.Read(engine+"/tools/native/Desktop.wang").Replace("project/gameplay.wang",game);
         var mask:int64=14;var enabled=false;
         if(store.File(root+"/logger.settings.json")){
@@ -130,11 +138,7 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
             if(source.Raw(log,"error")=="false"){mask-=8;}
             enabled=source.Raw(log,"DebugConsole")=="true";
         }
-        main=main.Replace("BE_MASK",ToString(mask)).Replace("BE_CONSOLE",ToString(enabled));
-        if(play!="" && store.Read(root+"/"+play).Contains("pub fn PlayerLogs(")){
-            main=main.Replace("// BE_ATTACH","game.PlayerLogs(console.mask);");
-            main=main.Replace("// BE_DRAIN","let logs=game.PlayerLogs(console.mask);if(logs!=\"\")\{Io.Println(logs.Trim());console.Append(logs);}");
-        }
+        main=BindConsole(main,mask,enabled,play!="" && store.Read(root+"/"+play).Contains("pub fn PlayerLogs("));
         main=effects.Source(projectData,main);
         if(projectData.error!=""){return projectData.error;}
         if(!Write(src+"/main.wang",main) ||
@@ -155,7 +159,7 @@ fn Stage(engine:string,root:string,dir:string,mode:string,token:string)->string{
     if(mac){data=contents+"/Resources";player=contents+"/MacOS/BlackEngine";}
     if(!Copy(program,player) || !Copy(root+"/game.settings.json",data+"/game.settings.json") ||
         !Copy(root+"/assets/main.scene",data+"/assets/main.scene")){return "Cannot stage the game executable and scene";}
-    if(kind=="demo2d" && !Copy(root+"/assets/sprites.png",data+"/assets/sprites.png")){return "Missing sprite atlas";}
+    if(sprites && !Copy(root+"/assets/sprites.png",data+"/assets/sprites.png")){return "Missing sprite atlas";}
     effects.Assets(projectData,data);if(projectData.error!=""){return projectData.error;}
     for row in source.Rows(scene){
         const mesh=source.Str(row,"mesh");

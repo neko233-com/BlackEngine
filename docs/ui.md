@@ -1,5 +1,16 @@
 # UI framework（UI 框架）
 
+需要从 PSD、画布或预制体开始时，先看[编辑器与 Agent 工作流](canvas-assets.md)。同一份 UI 文档可用于屏幕覆盖层和带深度的世界画布。
+
+| 使用情景 | 内置模块与调用顺序 |
+|---|---|
+| 角色卡、对话和商店 | `UiDocument.Open` 读取画布，`UiProfile.Configure` 绑定文案和操作，`Write` 更新字段，`Draw` 或 `Project` 绘制。 |
+| 响应式菜单 | `LayoutGroup.New` 选择 horizontal、vertical 或 grid，调用 Add、Padding、Gaps、SafeArea 后 Apply。 |
+| 背包与图鉴 | `CollectionView.New` 配置列数和行高，Refresh 提交有稳定键的数据源。滚动或布局变化后 Sync，多个列表共用一次路由时分别调用 Handle。 |
+| 页面与弹窗 | `Navigation.New` 注册页面根节点和初始焦点，用 Open、Back 切换。模态层应位于被遮挡页面上方。键盘、手柄和指针走同一个栈。 |
+| 2D 动画与拾取 | `Sprite2D.Png` 创建图集，Add 记录区域和轴心，Clip 指定帧和刻度，Actor 按 Play、Seek、Sync 更新。Pick 依据透明度和裁剪拾取。 |
+| 字体和可读性 | `Typography.New` 的 Register 和 Define 共享字库和样式，Scale 统一调整字号，fit 在空间不足时缩小，ellipsis 以省略号截断。 |
+
 命名：本引擎的 UI 系统一律叫 **UI framework / UI 框架**，不叫 UGUI。Unity 的 UGUI 只作能力与性能对照对象。
 
 ## 1. 已实现（`done`，实测数字见 `docs/bench.md`）

@@ -1,5 +1,54 @@
 # 在编辑器和命令行检查空间 UI
 
+## 从设计稿到运行时
+
+项目的 `assets/` 目录需要先存在。下文用 `be` 表示安装后的原生命令行。源码开发先运行 `../wang/target/release/wang run tools/be.wang -- editor build`，再用 `build/source-editor/be` 执行同名命令。所有输出使用新文件或目录。一个项目只需一份画布，屏幕、空间预览和编辑器共用它。
+
+1. 在 Project 选中 PSD，点击「导入 PSD」，填写新目录名并确认。也可运行 `be ui import-psd menu.psd Game/assets/Menu`，然后选中 `assets/Menu/screen.canvas`。没有设计稿时运行 `be ui create Game/assets/Home.canvas`。[PSD 支持范围](psd.md)。
+2. 在 Inspector 选择编辑。V2 新建文字使用 Label。F2 命名，选择父节点和 RectTransform 锚点，切换可见性。可直接输入简繁中文或英文。预设为 title、heading、body、caption、action、number，也可输入 `serif,26,center,fit`。内置字体为 sans 和 serif，字号 8 到 160，对齐为 left、center、right，溢出策略为 fit、wrap、ellipsis、clip。
+3. 用 `be ui inspect Game/assets/Home.canvas` 查看图层 UID、父 UID、按父级解算的矩形、名称、样式和显隐。数值 UID 跨重排保持不变。名称冲突时使用 UID。
+4. 将下列数组保存为 `ops.json`。先校验所有操作，成功后才写出完整新画布。位置和尺寸用解算后的父级局部像素。切换 anchor 时默认保留矩形，传入 `"align":true` 将元素对齐到锚点。
+
+```json
+[
+  {"target":"title","text":"队伍配装","style":"serif,34,left,fit"},
+  {"target":3,"text":"42"},
+  {"target":"value","text":"42 / 100"},
+  {"add":"Label","parent":"root","name":"level","x":48,"y":232,"w":240,"h":40,"text":"LV. 42","style":"heading"},
+  {"target":5,"copy":true,"name":"cancel","x":48},
+  {"target":9,"text":"取消"}
+]
+```
+
+```text
+be ui patch Game/assets/Home.canvas ops.json Game/assets/Gear.canvas
+be ui prefab Game/assets/Home.canvas 5 Game/assets/Confirm.prefab.canvas
+be ui instantiate Game/assets/Home.canvas Game/assets/Confirm.prefab.canvas 1 Game/assets/TwoButtons.canvas
+be ui profile Game/assets/Gear.canvas Gear.json
+be ui render Game/assets/Gear.canvas screen.png --profile Gear.json --lang zh-CN
+be ui render Game/assets/Gear.canvas scene.png --world --profile Gear.json --lang zh-TW --scale 125
+```
+
+可用 `{"target":4,"parent":0}` 移到根层并保持画布坐标，用 `{"target":5,"remove":true}` 移除整个分支。复制和实例化为子树分配新的 UID，初始位置可与原件重合。预制体只保存分支和资源引用，跨项目使用时需要同时提供对应的资源。
+
+### 字体、译文与事件
+
+`profile` 从 V2 画布提取 `be.ui/1` 模板。按 UID 填写 en、zh-CN、zh-TW，中文空值回退到 en。图层可以绑定一个字段和属性，也可以用运行时代码添加其它绑定。以下示例用于初始 Home 画布。省略 `--lang` 时，带 profile 的预览使用系统语言。`--scale` 支持 50 到 200 的字号百分比。渲染报告的 missingGlyphs 和 overflow 统计可见文字缺字和溢出，包含省略的标签。
+
+```json
+{"format":"be.ui/1","layers":[
+  {"target":2,"en":"Loadout","zh-CN":"队伍配装","zh-TW":"隊伍配裝","style":"title"},
+  {"target":3,"field":"hp","property":"value"},
+  {"target":4,"field":"hp","property":"text"},
+  {"target":5,"action":"gear.confirm"},
+  {"target":6,"en":"Confirm","zh-CN":"确定","zh-TW":"確定"}
+]}
+```
+
+运行时用 `Typography.New()` 创建共享字体表，`Register` 注册宿主信任的 DynamicFont。用 `UiDocument.Open(text,book)` 创建文档。需要图片或模型时，宿主解析项目资源并调用 `BindImage` 和 `BindModel`。在新文档上调用 `UiProfile.Configure(doc,raw,systemLocale)`，检查返回的错误字符串。随后 `doc.Write("hp","42")` 同时更新数值标签和血条，`doc.Language("zh-TW")` 可切换译文。属性支持 text、value、color、visible。color 使用十进制 RGB，visible 接受 0 或 1。
+
+屏幕覆盖层用 `doc.Draw(img)`，输入走 `doc.Pointer` 和 `doc.Key`。先调用 `WorldCanvas.Begin` 或 `BeginOrtho`，设置面板世界坐标或用 `doc.Pin` 限定视口，再用 `doc.Project(frame)` 投影。用 `doc.WorldHit(WorldCanvas.Route(frame,pointer))` 取得相同的动作名。CLI 屏幕图是画布逻辑尺寸，空间预览为 1920×1080。设计器中的 Label、Image、ModelView 使用软件画布，GPU 混合合成器有独立的验证入口。
+
 把[示例](../examples/preview/Station.canvas)放进工程的 `assets/` 目录，在 Project 搜索 `t:canvas`，单击资产。Inspector 会显示一个共用引擎深度缓冲的检查场景。2D 和 3D 工程采用相同的画布格式，预览不会启动玩家、执行工程脚本或写入工程。
 
 ## 找出点击被遮挡的位置
@@ -18,7 +67,7 @@
 - 用行尾的六点手柄拖动图层，放到同级行的上半区或下半区。也可在 Inspector 点击「上移」或「下移」。子元素随父节点一起移动。拖动中用滚轮浏览长列表，Esc 或丢失捕获会取消。首次有效排序需要确认，每次移动占一条撤销记录。设计器会重写文件内父行号。外部按行号引用的旧数据仍需人工核对。
 - 拖动选择框移动元素，八个手柄调整大小。选框显示待提交位置，松开时重绘内容。Esc、失焦、丢失捕获或窗口变尺寸取消控件拖动。方向键微调 1 px，按住 Shift 每次 10 px。拖动时可按父级局部坐标吸附到 4 px 网格。
 - 滚轮以指针为锚点，支持 1 至 16 倍整数缩放。开启平移工具后拖动画布，点击「适应」恢复自动居中。较大画布的像素不会自动缩小。复杂纹理超出 6144 个矩形时显示采样间隔，编辑仍按原始坐标。
-- 点击属性值后直接输入，Enter 提交，Esc 取消。支持十六进制 RGB、位置、尺寸、文本和整张画布的圆角半径。画布分辨率沿用源文件。内置字库仅接受可打印 ASCII。
+- 点击属性值后直接输入，Enter 提交，Esc 取消。支持十六进制 RGB、位置、尺寸、文本和整张画布的圆角半径。画布分辨率沿用源文件。旧 text 控件只接受可打印 ASCII。
 - Ctrl+D 复制，Ctrl+Z / Y 撤销与重做，最多 32 步。Ctrl+S 只保存当前已有的 `.canvas`，保留未编辑行和原换行。保存前校验路径和原文，文件被锁定、损坏或版本不一致时保留草稿。写入使用同目录临时文件与原子替换，协作锁适用于使用同一协议的写入方。
 - 工作区定期检查文件时间和大小。磁盘版本变化且没有本地修改、手势、输入框或确认操作时，校验后热重载，重置历史。V2 按 UID 恢复选择，原元素已删除时清空选择。相同时间和大小的覆盖请手动重新载入。关闭脏文档和主动重新载入均需确认。F8 展开诊断，可以复制 JSON。textureHash 来自圆角遮罩前的 RGB 纹理，与窗口截图的摘要不同。
 
@@ -83,7 +132,7 @@ pwsh -NoProfile -File ./tools/be.ps1 cui canvas ./examples/preview/Station.canva
 
 ### BECANVAS2 字段
 
-沿用上述编码、尺寸与父行号规则，每行内容最多 160 字节。首列版本改为 `BECANVAS2`，表头末尾追加下次可分配的 nextUid，元素末尾追加各自的 UID。两者均为无前导零的正整数。nextUid 最大为 2147483647，元素 UID 必须唯一且小于它。
+沿用上述编码、尺寸与父行号规则，每行内容最多 1536 字节。首列版本改为 `BECANVAS2`，表头末尾追加下次可分配的 nextUid，元素第九列是 UID。两者均为无前导零的正整数。nextUid 最大为 2147483647，元素 UID 必须唯一且小于它。可只加第十列锚点，或完整追加第十到第十三列锚点、名称、显示标志和样式。名称不超过 96 个字符，空名称填 `-`，显示填 1，隐藏填 0。Label 文本最多 256 个字符，默认使用 body 样式，其它组件样式填 `-`。
 
 新增种类 `particles`，用逗号分隔的八项参数替代文字列。例如 `add,24,2,200,0,-32,90,7` 表示 24 颗向上运动的加色粒子。每张画布最多 32 个发射器、1024 个粒子槽。
 

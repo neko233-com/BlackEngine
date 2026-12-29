@@ -144,9 +144,11 @@ try {
         }
     }
 '@)
-    $adapter=$adapter.Replace('    return new Session { state:',@'
+    # Render presets insert their own fields before state. Keep the entire
+    # preset initializer when attaching the damage component and event buffer.
+    $adapter=$adapter.Replace('    return new Session {',@'
     const hits: List<float64> = List.New();
-    return new Session { damageText: damage.create(), hits: hits, state:
+    return new Session { damageText: damage.create(), hits: hits,
 '@)
     $adapter=$adapter.Replace('            p.state = game.NewState();',@'
             p.state = game.NewState();

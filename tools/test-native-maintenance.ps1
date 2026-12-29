@@ -66,7 +66,8 @@ try{
         $null=Request @('target','Remove','-Project',$root,'-Target','snapshot','-Trusted')
         $null=Request @('skill','list')
         $null=Request @('package','list')
-        $null=Request @('package','plan',$root,'tween')
+        $null=Request @('package','plan',$root,'input')
+        $null=Request @('package','plan',$root,'tween') -Refuse
         $null=Request @('pack','plan')
         $null=Request @('sdk','ensure','SDK_IOS','--sibling-root',$base,'--dry-run')
         if(Test-Path "$base/BlackEngine-SDK-iOS"){throw 'SDK preview wrote files'}

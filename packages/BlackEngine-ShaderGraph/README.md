@@ -13,7 +13,7 @@ shader_graph = { path = "packages/BlackEngine-ShaderGraph" }
 import shader_graph;
 @Version("1")
 
-fn Main() {
+fn main() {
     const g = shader_graph.Compile(shader_graph.Rim());
     Assert(g.ok);
     const wgsl = g.Wgsl();

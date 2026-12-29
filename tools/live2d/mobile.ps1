@@ -101,50 +101,32 @@ function Replace-BeLive2DHook([string]$Text,[string]$Anchor,[string]$Patch) {
     if($Text.Split($Anchor,[StringSplitOptions]::None).Length -ne 2){throw "Live2D host contract changed: $Anchor"}
     $Text.Replace($Anchor,$Patch)
 }
+# Use the same host edits and owned-session callbacks as the native exporter.
+function Get-BeLive2DHost([string]$File,[ValidateSet('jni','vm')][string]$Kind) {
+    $text=[IO.File]::ReadAllText($File).Replace("`r`n","`n")
+    $hooks=Get-Content -LiteralPath "$PSScriptRoot/../native/export/LiveHooks.json" -Raw | ConvertFrom-Json -AsHashtable
+    if (!$hooks[$Kind]) {throw "Missing Live2D host hooks for $Kind"}
+    foreach($hook in $hooks[$Kind]){
+        $text=Replace-BeLive2DHook $text $hook.find $hook.replace
+    }
+    return $text
+}
 function Add-BeLive2DFrame([string]$Entry,[bool]$Batch){
-    # Wang Embed verifies the WBC unit at each export call. Evaluate the model
-    # and reusable sprite batch inside the existing game tick after first bind.
+    $frame=[IO.File]::ReadAllText("$PSScriptRoot/../native/export/LiveFrame.wang.in").Replace("`r`n","`n")
+    $parts=$frame.Split('// ENTRY',[StringSplitOptions]::None)
+    if($parts.Count -ne 2){throw 'Invalid Live2D session template'}
     $text=Replace-BeLive2DHook ([IO.File]::ReadAllText($Entry)) 'pub fn project_frame(' 'fn live2d_game_frame('
+    $text=Add-BeLive2DHook $text 'pub class NativePlayerSession { game:gameplay.Session;' $parts[0]
     $sprites=''
     if($Batch){
-        $text=Add-BeLive2DHook $text 'pub fn project_sprites(session:gameplay.Session,width:int64,height:int64)->List<float64> {' 'session.avatar.viewportWidth=width;session.avatar.viewportHeight=height;'
-        $sprites='if(session.avatar.viewportWidth>0){gameplay.sprites(session,session.avatar.viewportWidth,session.avatar.viewportHeight);}'
+        $text=Add-BeLive2DHook $text 'pub fn project_sprites(session:NativePlayerSession,width:int64,height:int64)->List<float64> {' 'session.SetLiveViewport(width,height);'
+        $sprites='if(session.game.avatar.viewportWidth>0){gameplay.sprites(session.game,session.game.avatar.viewportWidth,session.game.avatar.viewportHeight);}'
     }
-    $text+=@"
-
-pub fn project_frame(session:gameplay.Session,ticks:int64,keys:int64)->List<float64> {
-    const poses=live2d_game_frame(session,ticks,keys);
-    $sprites
-    if(session.avatar.path!=""){
-        session.avatar.Frame("",ticks);
-        if(session.avatar.packet.Get(0)== -10.0){session.avatar.packet.Push(project_light(session) as float64);}
-    }
-    return poses;
-}
-pub fn project_live2d(session:gameplay.Session,setup:string,ticks:int64)->List<float64> {
-    session.avatar.Frame(setup,ticks);
-    if(session.avatar.packet.Get(0)== -10.0){session.avatar.packet.Push(project_light(session) as float64);}
-    return session.avatar.packet;
-}
-
-"@
+    $text+=[char]10+(Replace-BeLive2DHook $parts[1] '// BATCH' $sprites)
     [IO.File]::WriteAllText($Entry,$text)
 }
 function Install-BeLive2DJni([string]$Source){
-    $text=[IO.File]::ReadAllText($Source)
-    $text=Add-BeLive2DHook $text 'struct BeGame {' '    int64_t liveWidth=0,liveHeight=0;'
-    $text=Replace-BeLive2DHook $text 'static bool ReadArray(WangEngine* engine,float* output,size_t capacity,size_t* count) {' 'static bool ReadArray(WangEngine* engine,float* output,size_t capacity,size_t* count,uint64_t retained=0) {'
-    $text=Replace-BeLive2DHook $text 'const uint64_t handle=wang_embed_result_handle(engine);' 'const uint64_t handle=retained?retained:wang_embed_result_handle(engine);'
-    $text=Replace-BeLive2DHook $text 'if(Call(game->engine,nullptr,"project_sprites",args,3,&result)!=WANG_OK || !ReadArray(game->engine,data,8192,&count) ||' @'
-uint64_t batch=0;
-    if(game->frameApi==2 && width==game->liveWidth && height==game->liveHeight){
-        if(wang_embed_value_retain_key(game->engine,game->session,"batch",5,&batch)!=WANG_OK || !batch)return -1;
-    }else{
-        if(Call(game->engine,nullptr,"project_sprites",args,3,&result)!=WANG_OK)return -1;
-        game->liveWidth=width;game->liveHeight=height;
-    }
-    if(!ReadArray(game->engine,data,8192,&count,batch) ||
-'@
+    $text=Get-BeLive2DHost $Source 'jni'
     [IO.File]::WriteAllText($Source,$text+[char]10+[IO.File]::ReadAllText("$PSScriptRoot/AndroidBridge.inc"))
 }
 function Install-BeLive2DAndroid([string]$Folder,[string[]]$Sources){
@@ -196,22 +178,7 @@ function Install-BeLive2DAndroid([string]$Folder,[string[]]$Sources){
 function Install-BeLive2DIos([string]$Player,[string]$Spec){
     [IO.File]::Copy("$PSScriptRoot/Live2DView.swift","$Player/Live2DView.swift")
     [IO.File]::AppendAllText("$Player/Bridge.h","`n#include `"Live2DDraw.h`"`n")
-    $vm=[IO.File]::ReadAllText("$Player/WangGame.swift").Replace("`r`n","`n")
-    $vm=Add-BeLive2DHook $vm 'private final class WangGameState {' '    var liveWidth:Int64 = 0, liveHeight:Int64 = 0, liveBatch = false'
-    $vm=Add-BeLive2DHook $vm 'session = wang_embed_result_handle(e)' '        liveBatch = api.i == 2'
-    $vm=Replace-BeLive2DHook $vm @'
-        guard call("", "project_sprites", [s, wv, hv]) != nil else { return -1 }
-        let h = wang_embed_result_handle(e)
-'@ @'
-        var h:UInt64=0
-        if liveBatch && w==liveWidth && hgt==liveHeight {
-            guard wang_embed_value_retain_key(e,session,"batch",5,&h)==Int32(WANG_OK.rawValue) else {return -1}
-        }else{
-            guard call("", "project_sprites", [s, wv, hv]) != nil else { return -1 }
-            h=wang_embed_result_handle(e)
-            liveWidth=w;liveHeight=hgt
-        }
-'@
+    $vm=Get-BeLive2DHost "$Player/WangGame.swift" 'vm'
     [IO.File]::WriteAllText("$Player/WangGame.swift",$vm+[char]10+[IO.File]::ReadAllText("$PSScriptRoot/AppleBridge.inc"))
     $text=[IO.File]::ReadAllText("$Player/Player.swift").Replace("`r`n","`n")
     $text=Add-BeLive2DHook $text 'private var game: GameInstance?' '    private var avatar: Live2DView?'

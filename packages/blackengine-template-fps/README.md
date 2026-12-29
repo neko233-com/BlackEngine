@@ -31,7 +31,7 @@ pwsh -NoProfile -File ./run.ps1 -Mode smoke
 pwsh -NoProfile -File ./measure-gi.ps1
 ```
 
-`verify` runs FPS, SLG, and simulation management gameplay suites on both VM and native backends, then compiles the window entry. `smoke` saves 19 frames at 1920×1080 to `window/build/shots/` (BMP, plus PNG on macOS) and compares diffuse response, the reflected guard and light restoration. `measure-gi.ps1` runs two 48-frame batches per mode with eight warm-up frames each. It measures scene and PostFX, excluding HUD, presentation and screenshots. Mode 6 is direct only and mode 0 is full rendering. It reports unavailable GPU counters explicitly. `wang-gui v0.4.0` is pinned in `window/wang.lock`.
+`verify` runs FPS, SLG, and simulation management gameplay suites on both VM and native backends, then compiles the window entry. `smoke` saves 19 frames at 1920×1080 to `window/build/shots/` (BMP, plus PNG on macOS) and compares diffuse response, the reflected guard and light restoration. `measure-gi.ps1` runs two 48-frame batches per mode with eight warm-up frames each. It measures scene and PostFX, excluding HUD, presentation and screenshots. Mode 6 is direct only and mode 0 is full rendering. It reports unavailable GPU counters explicitly. `window/wang.lock` pins the same `wang-gui` release tag and commit as the editor.
 
 ## Art
 

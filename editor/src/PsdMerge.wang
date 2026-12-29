@@ -1,0 +1,245 @@
+// Three-way reconciliation. The ledger stores design values only. A saved
+// canvas remains an ordinary editable document, including its own UID floor.
+// Parent links in this file use UIDs and are resolved to row numbers last.
+import "CanvasDraft.wang" as draft;
+import "../../src/ui/CanvasAsset.wang" as asset;
+@Version("1")
+
+pub class Result {
+    error:string;body:string;state:string;added:int64;kept:int64;removed:int64;skipped:int64;
+}
+fn Start()->Result{return new Result{error:"",body:"",state:"",added:0,kept:0,removed:0,skipped:0};}
+fn Fail(why:string)->Result{const r=Start();r.error=why;return r;}
+pub fn Revision(d:draft.Draft)->string{
+    if(!d.valid){return "";}
+    const f=d.lines.Get(0).Split("\t");if(f.Len()!=7){return "";}return f.Get(6);
+}
+fn Copy(values:List<string>,start:int32,end:int32)->List<string>{
+    const out:List<string> = List.New();
+    for i in start..end{out.Push(values.Get(i as int32));}
+    return out;
+}
+fn Parts(text:string,sep:string)->List<string>{
+    const out:List<string> = List.New();for v in text.Split(sep){out.Push(v);}return out;
+}
+class Layer {
+    key:string;flags:string;fields:List<string>;
+    fn Uid()->string{return self.fields.Get(8);}
+    fn Parent()->string{return self.fields.Get(1);}
+    fn Save()->string{return self.key+"\t"+self.flags+"\t"+self.fields.Join("\t");}
+    fn Canvas(parent:int32)->string{
+        const f=Copy(self.fields,0,13);f.Set(1,ToString(parent));
+        if(f.Get(0)=="Label"){f.Push(self.fields.Get(13));}
+        return f.Join("\t");
+    }
+    fn Override(old:Layer,baseline:Layer,i:int32,flag:string){
+        if(baseline.flags.Contains(flag) || old.fields.Get(i)!=baseline.fields.Get(i)){
+            self.flags+=flag;
+        }
+    }
+    fn Merge(old:Layer,baseline:Layer)->Layer{
+        // Group anchor, pivot, parent and the four offsets as one transform.
+        // Mixing size deltas from two coordinate systems corrupts stretching.
+        self.Override(old,baseline,1,"P");
+        for i in 2..6{if(old.fields.Get(i)!=baseline.fields.Get(i)){self.flags+="T";break;}}
+        self.Override(old,baseline,9,"A");self.Override(old,baseline,6,"C");
+        self.Override(old,baseline,7,"L");self.Override(old,baseline,11,"V");
+        self.Override(old,baseline,12,"F");self.Override(old,baseline,13,"R");
+        if(!self.flags.Contains("T") && (self.flags.Contains("P") || self.flags.Contains("A") || baseline.flags.Contains("T"))){self.flags+="T";}
+        const f=Copy(self.fields,0,14);
+        if(old.fields.Get(0)!=baseline.fields.Get(0)){f.Set(0,old.fields.Get(0));self.flags+="M";}
+        if(self.flags.Contains("T")){
+            for i in 1..6{f.Set(i as int32,old.fields.Get(i));}
+            f.Set(9,old.fields.Get(9));
+        }
+        if(self.flags.Contains("C")){f.Set(6,old.fields.Get(6));}
+        if(self.flags.Contains("L")){f.Set(7,old.fields.Get(7));}
+        if(self.flags.Contains("V")){f.Set(11,old.fields.Get(11));}
+        if(self.flags.Contains("F")){f.Set(12,old.fields.Get(12));}
+        if(self.flags.Contains("R") || self.flags.Contains("F")){f.Set(13,old.fields.Get(13));}
+        // Names can be referenced by scripts and translation profiles.
+        f.Set(10,old.fields.Get(10));
+        return new Layer{key:self.key,flags:self.flags,fields:f};
+    }
+}
+fn From(d:draft.Draft,i:int32,key:string)->Layer{
+    const r=d.rows.Get(i);const f=Parts(d.lines.Get(i+1),"\t");
+    if(r.parent<0){f.Set(1,"0");}else{f.Set(1,ToString(d.rows.Get(r.parent).uid));}
+    if(f.Len()==9){f.Push("LT");}
+    if(f.Len()==10){f.Push("-");f.Push("1");f.Push("-");}
+    if(f.Len()==13){f.Push("-");}
+    if(r.kind=="Label"){f.Set(7,asset.EncodeLabel(r.label));f.Set(12,d.styles.Get(i));}
+    return new Layer{key:key,flags:"",fields:f};
+}
+fn Pack(rows:List<string>)->string{
+    const body=rows.Join("\n");return "BEPSD1\t"+Crypto.Sha256(body)+"\n"+body;
+}
+fn ValidId(text:string)->bool{
+    if(text.Len()<1 || text.Len()>10 || text.StartsWith("0")){return false;}
+    for c in text.AsBytes(){if(c<48 || c>57){return false;}}
+    return ParseI64(text)<2147483647;
+}
+class History {
+    byKey:Map<string,Layer>;byUid:Map<string,Layer>;order:List<string>;
+    fn Load(state:string)->bool{
+        if(state.Len()>524288){return false;}
+        const lines=Parts(state,"\n");
+        if(lines.Len()<2 || lines.Len()>2049 || lines.Get(0)!="BEPSD1\t"+Crypto.Sha256(Copy(lines,1,lines.Len()).Join("\n"))){return false;}
+        for i in 1..lines.Len(){
+            const f=Parts(lines.Get(i as int32),"\t");
+            if(f.Len()!=16 || !ValidId(f.Get(10)) || f.Get(0)==""){return false;}
+            const layer=new Layer{key:f.Get(0),flags:f.Get(1),fields:Copy(f,2,16)};
+            const id=layer.Uid();if(self.byUid.Has(id) || self.byKey.Has(layer.key)){return false;}
+            self.byUid.Set(id,layer);self.byKey.Set(layer.key,layer);self.order.Push(id);
+        }
+        return true;
+    }
+}
+pub fn ValidState(state:string)->bool{
+    const before=new History{byKey:Map.New(),byUid:Map.New(),order:List.New()};return before.Load(state);
+}
+pub fn Managed(state:string,d:draft.Draft)->List<string>{
+    const result:List<string> = List.New();
+    const before=new History{byKey:Map.New(),byUid:Map.New(),order:List.New()};
+    if(!before.Load(state)){return result;}
+    for row in d.rows{
+        const id=ToString(row.uid);
+        if(row.kind=="Image" && before.byUid.Has(id)){
+            const base=before.byUid.Get(id);
+            if(!base.flags.Contains("X") && base.fields.Get(7)==row.label){result.Push(row.label);}
+        }
+    }
+    return result;
+}
+pub fn Initial(text:string,keys:List<string>,rev:string)->Result{
+    const d=draft.Open(text);if(!d.valid || d.nextUid==0 || Revision(d)!="" ||
+        keys.Len()!=d.rows.Len() || !asset.SourceRevision(rev)){return Fail("Invalid PSD baseline");}
+    const list:List<string> = List.New();
+    const used:Map<string,bool> = Map.New();
+    for i in 0..keys.Len(){
+        const key=keys.Get(i);
+        if(key=="" || used.Has(key)){return Fail("Ambiguous layer. Give unnamed or duplicate layers unique names or persistent PSD IDs");}
+        used.Set(key,true);list.Push(From(d,i as int32,key).Save());
+    }
+    const result=Start();result.state=Pack(list);
+    const lines=Copy(d.lines,0,d.lines.Len());lines.Set(0,lines.Get(0)+"\t"+rev);
+    result.body=lines.Join("\n");result.added=d.rows.Len();
+    if(result.body.AsBytes().Len()>32768){return Fail("No room for PSD revision in canvas");}
+    return result;
+}
+// Retain locally inserted branches relative to the next known sibling.
+// The final parent-before-child pass also detects cycles.
+fn Interleave(primary:List<string>,other:List<string>)->List<string>{
+    const order=Copy(primary,0,primary.Len());
+    var at=order.Len();var i=other.Len();
+    while(i>0){
+        i-=1;const id=other.Get(i);var pos:int32=0;
+        while(pos<order.Len() && order.Get(pos)!=id){pos+=1;}
+        if(pos<order.Len()){at=pos;continue;}
+        order.Push(id);while(pos>at){order.Swap(pos,pos-1);pos-=1;}
+    }
+    return order;
+}
+pub fn Merge(state:string,current:string,incoming:string,keys:List<string>,rev:string)->Result{
+    const before=new History{byKey:Map.New(),byUid:Map.New(),order:List.New()};
+    if(!before.Load(state)){return Fail("Missing, ambiguous or corrupt PSD baseline. No changes written");}
+    const local=draft.Open(current);const source=draft.Open(incoming);
+    if(!local.valid || !source.valid || local.nextUid==0 || source.nextUid==0 || source.rows.Len()!=keys.Len() ||
+       !asset.SourceRevision(rev)){return Fail("Invalid canvas or source revision");}
+    const output:Map<string,Layer> = Map.New();const localOrder:List<string> = List.New();
+    const order:List<string> = List.New();const seen:Map<string,bool> = Map.New();
+    const result=Start();const metadata:List<string> = List.New();
+    const ids:Map<string,string> = Map.New();ids.Set("0","0");var next=local.nextUid;
+    const positionsByParent:Map<string,int32> = Map.New();const reordered:Map<string,bool> = Map.New();
+    const active:Map<string,bool> = Map.New();for i in 0..keys.Len(){active.Set(keys.Get(i as int32),true);}
+    for i in 0..local.rows.Len(){
+        const row=From(local,i as int32,"");const id=row.Uid();
+        localOrder.Push(id);output.Set(id,row);
+        if(before.byUid.Has(id)){
+            const prior=before.byUid.Get(id);const parent=row.Parent();
+            if(prior.flags.Contains("X") || !active.Has(prior.key) || parent!=prior.Parent()){continue;}
+            var position:int32=0;
+            while(before.order.Get(position)!=id){position+=1;}
+            if(position<positionsByParent.GetOr(parent,-1)){reordered.Set(parent,true);}
+            positionsByParent.Set(parent,position);
+        }
+    }
+    for id in before.order{if(ParseI64(id)>=next){return Fail("Canvas UID floor precedes PSD history");}}
+    for i in 0..source.rows.Len(){
+        const key=keys.Get(i as int32);
+        if(seen.Has(key) || key==""){return Fail("Ambiguous PSD identity. Assign unique names or persistent layer IDs");}
+        seen.Set(key,true);
+        const layer=From(source,i as int32,key);const original=layer.Uid();var id="";
+        if(before.byKey.Has(key)){id=before.byKey.Get(key).Uid();}
+        else{
+            if(next>=2147483647){return Fail("Canvas UID space exhausted");}
+            id=ToString(next);next+=1;
+        }
+        ids.Set(original,id);layer.fields.Set(8,id);layer.fields.Set(1,ids.Get(layer.Parent()));
+        if(before.byKey.Has(key)){
+            const base=before.byKey.Get(key);
+            if(!output.Has(id)){
+                // Authored deletion. Remember the tombstone across reloads.
+                result.skipped+=1;metadata.Push(base.Save());continue;
+            }
+            const old=output.Get(id);
+            const oldMask=layer.fields.Get(0)=="RectTransform" && ["RectMask","RectMask2D"].Contains(old.fields.Get(0));
+            if(base.fields.Get(0)!=layer.fields.Get(0) || (!oldMask && old.fields.Get(0)!=layer.fields.Get(0))){
+                return Fail("Layer kind conflict at UID "+id+". Reconcile this layer before reimport");
+            }
+            output.Set(id,layer.Merge(old,base));
+            if(layer.flags!=""){result.kept+=1;}
+        }else{
+            if(layer.Parent()!="0" && !output.Has(layer.Parent())){
+                result.skipped+=1;metadata.Push(layer.Save());continue;
+            }
+            output.Set(id,layer);result.added+=1;
+        }
+        metadata.Push(layer.Save());order.Push(id);
+    }
+    for id in before.order{
+        const prior=before.byUid.Get(id);
+        if(!seen.Has(prior.key)){
+            // A deleted PSD layer may still have live controls and bindings.
+            // Keep the local layer and reserve its identity if it returns.
+            if(!prior.flags.Contains("X")){prior.flags+="X";}
+            metadata.Push(prior.Save());if(output.Has(id)){result.removed+=1;}
+        }
+    }
+    if(metadata.Len()>2048){return Fail("PSD history exceeds 2048 identities");}
+    const paint=Interleave(order,localOrder);
+    // Only the manually reordered sibling sets override design stacking.
+    if(reordered.Len()>0){
+        const manual=Interleave(localOrder,order);
+        for parent in reordered.Keys(){
+            var j:int32=0;
+            for i in 0..paint.Len(){
+                if(output.Get(paint.Get(i)).Parent()!=parent){continue;}
+                while(j<manual.Len() && output.Get(manual.Get(j)).Parent()!=parent){j+=1;}
+                if(j>=manual.Len()){return Fail("Cannot resolve sibling order");}
+                paint.Set(i as int32,manual.Get(j));j+=1;
+            }
+        }
+    }
+    if(paint.Len()>256){return Fail("Merged canvas exceeds 256 layers");}
+    const lines:List<string> = List.New();
+    const header=Copy(Parts(local.lines.Get(0),"\t"),0,6);
+    header.Set(1,ToString(source.width));header.Set(2,ToString(source.height));
+    header.Set(5,ToString(next));header.Push(rev);lines.Push(header.Join("\t"));
+    const positions:Map<string,int32> = Map.New();positions.Set("0",-1);
+    while(lines.Len()<=paint.Len()){
+        const start=lines.Len();
+        for ix in 0..paint.Len(){
+            const id=paint.Get(ix as int32);
+            if(positions.Has(id)){continue;}
+            const row=output.Get(id);if(!positions.Has(row.Parent())){continue;}
+            positions.Set(id,lines.Len()-1);lines.Push(row.Canvas(positions.Get(row.Parent())));
+        }
+        if(start==lines.Len()){return Fail("Hierarchy conflict with a moved or deleted parent");}
+    }
+    result.body=lines.Join("\n");const err=asset.Decode(result.body).error;
+    if(err!=""){return Fail(err);}
+    result.state=Pack(metadata);
+    if(result.state.AsBytes().Len()>524288){return Fail("PSD history byte limit");}
+    return result;
+}

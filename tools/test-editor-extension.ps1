@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/../editor/tools/resolve-compiler.ps1"
-$wang=Resolve-PublishedEditorCompiler
+$wang=Resolve-EditorCompiler
 $run=New-BeRunCache
 $project="$($run.FullName)/编辑器 QA"
 $entry="$project/Editor/Extensions.wang"

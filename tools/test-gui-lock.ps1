@@ -13,8 +13,8 @@ foreach($target in '../gui','../wang-gui'){
     $staged=ConvertTo-BeGuiPath -Manifest $manifest -Path $target
     if($staged.Replace(('gui = { path = "'+$target+'" }'),$line) -cne $manifest){throw 'Staging changed other dependencies'}
 }
-Expect-Rejection { Read-BeGuiPin ($manifest.Replace('tag =','branch =')) $lock }
-Expect-Rejection { Read-BeGuiPin ($manifest.Replace($pin.Tag,'main')) $lock }
+if ($pin.Selector -cne 'tag') {throw 'Expected a GUI release tag'}
+Expect-Rejection { Read-BeGuiPin ($manifest.Replace($line,$line.Replace('tag =','branch ='))) $lock }
 Expect-Rejection { Read-BeGuiPin ($manifest.Replace($pin.Git,$pin.Git+'.git')) $lock }
 Expect-Rejection { Read-BeGuiPin ($manifest+[Environment]::NewLine+$line) $lock }
 Expect-Rejection { Read-BeGuiPin $manifest ($lock.Replace($pin.Commit,'abc')) }
@@ -32,7 +32,17 @@ commit = "$($pin.Commit)"
 "@
 $second=Read-BeGuiPin $manifest $typed
 Expect-Rejection { Read-BeGuiPin $manifest ($typed.Replace('"tag"','"branch"')) }
-if(!$second.Typed -or (Get-BeGuiSlot $second) -cnotmatch '^selector-v2-[0-9a-f]{64}$'){throw 'Invalid typed slot'}
-$first=Read-BeGuiPin $manifest ($typed.Replace('version = 2','version = 1') -replace '(?m)^selector = "tag"\r?\n','')
-if($first.Typed -or (Get-BeGuiSlot $first) -cne "github.com-neko233-com-wang-gui-$($pin.Tag)"){throw 'Invalid v1 slot'}
-"wang-gui $($pin.Tag) staging, v1/v2 locks and rejection tests passed"
+# Even a matching branch selector and commit must not select a floating GUI.
+$floating=$line.Replace('tag =','branch =').Replace($pin.Tag,'main')
+Expect-Rejection { Read-BeGuiPin ($manifest.Replace($line,$floating)) ($typed.Replace('"tag"','"branch"').Replace($pin.Tag,'main')) }
+Expect-Rejection { Get-BeGuiSlot ([pscustomobject]@{Git=$pin.Git;Selector='branch';Tag='main'}) }
+foreach ($invalid in 'main','v1.2.3-rc.1','v1.2.3+build','v1.02.3','v1.2','v1.2.0000000001') {
+    Expect-Rejection { Read-BeGuiPin ($manifest.Replace($pin.Tag,$invalid)) ($typed.Replace($pin.Tag,$invalid)) }
+}
+Expect-Rejection { Read-BeGuiPin $manifest ($typed.Replace('version = 2','version = 1') -replace '(?m)^selector = "tag"\r?\n','') }
+Expect-Rejection { Read-BeGuiPin $manifest ($typed.Replace($pin.Git,$pin.Git+'.git')) }
+Expect-Rejection { Read-BeGuiPin $manifest ($typed + "`nselector = `"branch`"") }
+$reference=[pscustomobject]@{Git=$pin.Git;Selector='tag';Tag='v0.6.0'}
+if((Get-BeGuiSlot $reference) -cne 'selector-v2-bf6bb69ed5f961528a5897e3daeac84fdf9a2e211626b08cd473e64eca2a246c'){throw 'Invalid release slot'}
+if((Get-BeGuiSlot $second) -cne (Get-BeGuiSlot $pin)){throw 'Different GUI cache slots'}
+"wang-gui $($pin.Tag) staging, typed lock and rejection tests passed"

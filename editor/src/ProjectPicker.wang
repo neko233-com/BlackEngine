@@ -1,0 +1,246 @@
+// Native modal pickers return only a candidate. The project loader validates
+// the selected directory and manifest before adding it to the recent list.
+import os;
+import uri;
+import gui;
+import "Host.wang" as host;
+import "ProjectLocator.wang" as locator;
+@Version("1")
+
+pub class Pick {
+    path:string;
+    error:string;
+    cancelled:bool;
+    manual:bool;
+}
+fn Empty(error:string,manual:bool)->Pick{
+    return new Pick{path:"",error:error,cancelled:error=="" && !manual,manual:manual};
+}
+pub fn CombineOpen()->bool{return os.platform()=="macos";}
+fn Clean(text:string)->bool{
+    for b in text.AsBytes(){if(b<32 || b==127){return false;}}
+    return true;
+}
+// Only local file URLs are accepted. Never percent-decode a plain filesystem
+// name, treat '+' as whitespace, interpolate environment variables or resolve
+// a shell escape. Preserve the clipboard until the user confirms the field.
+pub fn ClipboardPath(text:string,windows:bool,home:string)->string{
+    // At most 4096 Unicode scalars in the launcher, up to twelve URI bytes each.
+    if(text=="" || text.Len()>49184 || !Clean(text)){return "";}
+    var path=text.Trim();
+    if(path.Len()>=2 && ((path.StartsWith("\"") && path.EndsWith("\"")) ||
+                         (path.StartsWith("'") && path.EndsWith("'")))){
+        path=path.Substr(1,path.Len()-2);
+    }
+    const lower=path.ToLower();
+    if(lower.StartsWith("file:")){
+        var skip:int32=7;
+        if(lower.StartsWith("file://localhost/")){skip=16;}
+        else if(!lower.StartsWith("file:///")){return "";}
+        if(path.Contains("?") || path.Contains("#") || lower.Contains("%2f") || lower.Contains("%5c")){return "";}
+        const result=uri.unescape(path.Substr(skip,path.Len()-skip));
+        if(!result.ok || result.value.StartsWith("//")){return "";}
+        path=result.value;
+        if(windows && path.Len()>3 && path.Substr(2,2)==":/"){path=path.Substr(1,path.Len()-1);}
+    }else if(path=="~" || path.StartsWith("~/") || (windows && path.StartsWith("~\\"))){
+        if(home==""){return "";}
+        path=home+path.Substr(1,path.Len()-1);
+    }
+    return locator.Canonical(path,windows);
+}
+pub fn PastePath(text:string)->string{
+    if(host.IsWindows()){return ClipboardPath(text,true,host.Getenv("USERPROFILE"));}
+    return ClipboardPath(text,false,host.Getenv("HOME"));
+}
+// Distinguish a selected folder from a file with a matching extension. Never
+// infer a project from any other *.toml or *.json in its parent directory.
+pub fn Selected(mode:string,raw:string,folder:bool,windows:bool)->Pick{
+    if(mode!="open" && mode!="folder"){return Empty("invalid-mode",false);}
+    const path=locator.Canonical(raw,windows);
+    if(path=="" || (!folder && mode=="folder")){return Empty("invalid-selection",false);}
+    if(!folder){
+        var leaf=locator.Label(path);
+        if(windows){leaf=leaf.ToLower();}
+        if(leaf!="project.toml" && leaf!="blackengine.project.json"){return Empty("invalid-selection",false);}
+    }
+    return new Pick{path:path,error:"",cancelled:false,manual:false};
+}
+
+fn Obj(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Named(api:string,name:string)->ptr{
+    const raw=Ptr.ToCstr(name);
+    const result=Ptr.CallPtr(Obj(api),raw);
+    Ptr.Free(raw);return result;
+}
+fn Class(name:string)->ptr{return Named("objc_getClass",name);}
+fn Sel(name:string)->ptr{return Named("sel_registerName",name);}
+fn Text(value:string)->ptr{
+    const raw=Ptr.ToCstr(value);
+    const result=Ptr.CallPtr(Obj("objc_msgSend"),Class("NSString"),Sel("stringWithUTF8String:"),raw);
+    Ptr.Free(raw);return result;
+}
+fn ApplePanel(mode:string,title:string,initial:string)->ptr{
+    const send=Obj("objc_msgSend");
+    const panel=Ptr.CallPtr(send,Class("NSOpenPanel"),Sel("openPanel"));
+    if(Ptr.IsNull(panel)){return panel;}
+    if(mode=="open"){
+        const framework="/System/Library/Frameworks/UniformTypeIdentifiers.framework/UniformTypeIdentifiers";
+        const items=Ptr.Alloc(24);
+        Ptr.StorePtr(items,Ptr.LoadPtr(Ptr.Resolve(framework,"UTTypeFolder")));
+        Ptr.StorePtr(Ptr.Add(items,8),Ptr.LoadPtr(Ptr.Resolve(framework,"UTTypeJSON")));
+        const toml=Ptr.CallPtr(send,Class("UTType"),Sel("typeWithFilenameExtension:"),Text("toml"));
+        if(!Ptr.IsNull(toml)){
+            Ptr.StorePtr(Ptr.Add(items,16),toml);
+            const types=Ptr.CallPtr(send,Class("NSArray"),Sel("arrayWithObjects:count:"),items,3);
+            Ptr.CallVoid(send,panel,Sel("setAllowedContentTypes:"),types);
+        }
+        Ptr.Free(items);
+    }
+    // Set both switches after the type filter. AppKit can infer new defaults
+    // when allowedContentTypes changes.
+    var files:int64=0;if(mode=="open"){files=1;}
+    Ptr.CallVoid(send,panel,Sel("setCanChooseFiles:"),files);
+    Ptr.CallVoid(send,panel,Sel("setCanChooseDirectories:"),1);
+    Ptr.CallVoid(send,panel,Sel("setAllowsMultipleSelection:"),0);
+    Ptr.CallVoid(send,panel,Sel("setResolvesAliases:"),0);
+    Ptr.CallVoid(send,panel,Sel("setCanCreateDirectories:"),0);
+    Ptr.CallVoid(send,panel,Sel("setCanDownloadUbiquitousContents:"),0);
+    Ptr.CallVoid(send,panel,Sel("setCanResolveUbiquitousConflicts:"),0);
+    Ptr.CallVoid(send,panel,Sel("setMessage:"),Text(title));
+    if(initial!=""){
+        const dir=Ptr.CallPtr(send,Class("NSURL"),Sel("fileURLWithPath:isDirectory:"),Text(initial),1);
+        Ptr.CallVoid(send,panel,Sel("setDirectoryURL:"),dir);
+    }
+    return panel;
+}
+fn AppleResult(panel:ptr,mode:string)->Pick{
+    const send=Obj("objc_msgSend");
+    const response=Ptr.CallI64(send,panel,Sel("runModal"));
+    if(response==0){return Empty("",false);}
+    if(response!=1){return Empty("picker-failed",true);}
+    const url=Ptr.CallPtr(send,panel,Sel("URL"));
+    if(Ptr.IsNull(url) || Ptr.CallI32(send,url,Sel("isFileURL"))%256!=1){return Empty("invalid-selection",false);}
+    const name=Ptr.CallPtr(send,url,Sel("fileSystemRepresentation"));
+    if(Ptr.IsNull(name)){return Empty("invalid-selection",false);}
+    const path=Ptr.ReadCstr(name);
+    return Selected(mode,path,host.PlainDirectory(path),false);
+}
+fn Apple(mode:string,title:string,initial:string)->Pick{
+    const pool=Ptr.CallPtr(Obj("objc_autoreleasePoolPush"));
+    var answer=Empty("picker-failed",true);
+    if(Ptr.CallI32(Obj("objc_msgSend"),Class("NSThread"),Sel("isMainThread"))%256==1){
+        const panel=ApplePanel(mode,title,initial);
+        if(!Ptr.IsNull(panel)){answer=AppleResult(panel,mode);}
+    }
+    Ptr.CallVoid(Obj("objc_autoreleasePoolPop"),pool);
+    return answer;
+}
+
+// Windows x64, IFileOpenDialog and IShellItem. All returned shell pointers
+// have their original COM ownership, separate from Wang's temporary storage.
+fn Ole(name:string)->ptr{return Ptr.Resolve("ole32.dll",name);}
+fn Method(obj:ptr,index:int64)->ptr{return Ptr.LoadPtr(Ptr.Add(Ptr.LoadPtr(obj),8*index));}
+fn Release(obj:ptr){Ptr.CallI32(Method(obj,2),obj);}
+fn Id(text:string,out:ptr)->bool{
+    const str=gui.to_utf16(text);
+    const ok=Ptr.CallI32(Ole("CLSIDFromString"),str,out)==0;
+    Ptr.Free(str);return ok;
+}
+fn StartFolder(dialog:ptr,initial:string){
+    if(initial==""){return;}
+    const itemId=Ptr.Alloc(16);
+    if(Id("\{43826D1E-E718-42EE-BC55-A1E261C37BFE}",itemId)){
+        const name=gui.to_utf16(initial.Replace("/","\\"));
+        const slot=Ptr.Alloc(8);
+        const create=Ptr.Resolve("shell32.dll","SHCreateItemFromParsingName");
+        if(Ptr.CallI32(create,name,0,itemId,slot)==0){
+            const item=Ptr.LoadPtr(slot);
+            Ptr.CallI32(Method(dialog,12),dialog,item);
+            Release(item);
+        }
+        Ptr.Free(slot);Ptr.Free(name);
+    }
+    Ptr.Free(itemId);
+}
+fn WindowsSelection(dialog:ptr,mode:string)->Pick{
+    const slot=Ptr.Alloc(8);
+    var answer=Empty("picker-failed",true);
+    if(Ptr.CallI32(Method(dialog,20),dialog,slot)==0){
+        const item=Ptr.LoadPtr(slot);
+        // SIGDN_FILESYSPATH requests a physical name, never a display label.
+        if(Ptr.CallI32(Method(item,5),item,0x80058000,slot)==0){
+            const path=Ptr.LoadPtr(slot);
+            answer=Selected(mode,host.PathText(path),mode=="folder",true);
+            Ptr.CallVoid(Ole("CoTaskMemFree"),path);
+        }
+        Release(item);
+    }
+    Ptr.Free(slot);return answer;
+}
+fn WindowsDialog(dialog:ptr,mode:string,title:string,initial:string,show:bool)->Pick{
+    // Keep the current directory, avoid virtual items, shortcuts, MRU entries
+    // and trial writes. Require an existing path and a file or folder.
+    var flags:int64=0x02110848;
+    if(mode=="folder"){flags+=0x20;}else{flags+=0x1000;}
+    if(Ptr.CallI32(Method(dialog,9),dialog,flags)!=0){return Empty("picker-failed",true);}
+    if(mode=="open"){
+        const label=gui.to_utf16("project.toml, blackengine.project.json");
+        const match=gui.to_utf16("project.toml;blackengine.project.json");
+        const spec=Ptr.Alloc(16);
+        Ptr.StorePtr(spec,label);Ptr.StorePtr(Ptr.Add(spec,8),match);
+        const status=Ptr.CallI32(Method(dialog,4),dialog,1,spec);
+        Ptr.Free(spec);Ptr.Free(match);Ptr.Free(label);
+        if(status!=0){return Empty("picker-failed",true);}
+    }
+    const heading=gui.to_utf16(title);
+    const labeled=Ptr.CallI32(Method(dialog,17),dialog,heading)==0;Ptr.Free(heading);
+    if(!labeled){return Empty("picker-failed",true);}
+    if(!show){return Empty("",false);}
+    StartFolder(dialog,initial);
+    const owner=Ptr.CallPtr(Ptr.Resolve("user32.dll","GetActiveWindow"));
+    const code=Ptr.CallI32(Method(dialog,3),dialog,owner);
+    if(code== -2147023673){return Empty("",false);} // HRESULT_FROM_WIN32(ERROR_CANCELLED)
+    if(code!=0){return Empty("picker-failed",true);}
+    return WindowsSelection(dialog,mode);
+}
+fn Windows(mode:string,title:string,initial:string,show:bool)->Pick{
+    const hr=Ptr.CallI32(Ole("CoInitializeEx"),0,6);
+    if(hr!=0 && hr!=1){return Empty("picker-failed",true);}
+    const cls=Ptr.Alloc(16);const iid=Ptr.Alloc(16);const slot=Ptr.Alloc(8);
+    var answer=Empty("picker-failed",true);
+    if(Id("\{DC1C5A9C-E88A-4DDE-A5A1-60F82A20AEF7}",cls) &&
+       Id("\{D57C7288-D4AD-4768-BE02-9D969532D960}",iid) &&
+       Ptr.CallI32(Ole("CoCreateInstance"),cls,0,1,iid,slot)==0){
+        const dialog=Ptr.LoadPtr(slot);
+        answer=WindowsDialog(dialog,mode,title,initial,show);
+        Release(dialog);
+    }
+    Ptr.Free(slot);Ptr.Free(iid);Ptr.Free(cls);
+    Ptr.CallVoid(Ole("CoUninitialize"));return answer;
+}
+
+// Check once when opening the hub, never during painting. A non-STA Windows
+// host can still use the manual path field even if COM is unavailable.
+pub fn NativeAvailable()->bool{
+    if(host.IsWindows()){
+        return Windows("open","BlackEngine","",false).error=="" &&
+               Windows("folder","BlackEngine","",false).error=="";
+    }
+    if(os.platform()!="macos"){return false;}
+    const app=Ptr.Resolve("/System/Library/Frameworks/AppKit.framework/AppKit","NSApplicationMain");
+    return !Ptr.IsNull(app) && !Ptr.IsNull(Class("NSOpenPanel")) &&
+        Ptr.CallI32(Obj("objc_msgSend"),Class("NSThread"),Sel("isMainThread"))%256==1;
+}
+
+// Invoke from the launcher event loop only in response to an explicit click.
+// Hosts without a native panel focus the launcher's editable path instead.
+pub fn Choose(mode:string,title:string,initial:string)->Pick{
+    if(mode!="open" && mode!="folder"){return Empty("invalid-mode",false);}
+    if(!Clean(title)){return Empty("picker-failed",true);}
+    var directory="";
+    const start=locator.Canonical(initial,host.IsWindows());
+    if(start!="" && locator.Allowed(start) && locator.Directory(start)){directory=start;}
+    if(os.platform()=="macos"){return Apple(mode,title,directory);}
+    if(host.IsWindows()){return Windows(mode,title,directory,true);}
+    return Empty("",true);
+}

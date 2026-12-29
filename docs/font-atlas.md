@@ -17,19 +17,19 @@ import "../src/ui/FontAtlas.wang" as font;
 import "../src/core/Image.wang" as image;
 @Version("1")
 fn label(text: string, target: image.Image) {
-    const face = font.load(text);
+    const face = font.Load(text);
     Assert(face.valid);
-    const run = font.layout(face, "Hello 世界中文!", 720);
-    const drawn = font.draw(face, run, target, 24, 12, 0xffeedd);
+    const run = font.Layout(face, "Hello 世界中文!", 720);
+    const drawn = font.Draw(face, run, target, 24, 12, 0xffeedd);
     AssertEq(drawn, run.glyphs.Len());
 }
 ```
 
-- `load(source: string) -> Face`：失败返回 valid=false 和简短 error，不返回半个有效字体。成功可读 size、width、height、line_height、baseline、glyphs。不要修改内部列表、映射和度量。
-- `layout(face,text,max_width) -> Run`：结果 width、height 为逻辑测量，lines 为行数，missing 为替换标量数。行左上角为原点，x 向右，y 向下。按 advance 前进，不是字形墨迹边界；负偏移与悬垂可超出逻辑宽度。空格推进不画，Tab 等效 4 个空格，CRLF / CR / LF 换行。缺字替换为同一图集的问号。0 不折行；正数按标量折行，单字过宽仍放在本行。空串、超过 65536 个标量、负宽度或无效字体返回空 Run。
-- `draw(face,run,img,x,y,rgb) -> int64`：按 0..255 覆盖率调用 image.blend，裁剪到目标图像。成功返回非空字形数，含屏幕外字形；不是写入像素计数。使用创建该 Run 的同一个 Face。颜色为 0..0xffffff 的 RGB。
-- `row(face,y) -> List<int64>`：按 y 从 0 至 height−1，将每行元素作为 unsigned byte 送入 R8 纹理，保持第一行为上侧（v=0），建议 clamp；越界返回空。
-- `quads(face,run,x,y) -> List<float64>`：每 8 项为 [像素左,像素上,宽,高,u0,v0,u1,v1]。按顺序构造两三角形并以纹理红通道作为覆盖率。调用方负责颜色、透明混合、过滤、裁剪、纹理寿命和提交；此处没有改动各原生玩家着色器或自动打包流程。
+- `Load(source: string) -> Face`：失败返回 valid=false 和简短 error，不返回半个有效字体。成功可读 size、width、height、line_height、baseline、glyphs。不要修改内部列表、映射和度量。
+- `Layout(face,text,max_width) -> Run`：结果 width、height 为逻辑测量，lines 为行数，missing 为替换标量数。行左上角为原点，x 向右，y 向下。按 advance 前进，不是字形墨迹边界；负偏移与悬垂可超出逻辑宽度。空格推进不画，Tab 等效 4 个空格，CRLF / CR / LF 换行。缺字替换为同一图集的问号。0 不折行；正数按标量折行，单字过宽仍放在本行。空串、超过 65536 个标量、负宽度或无效字体返回空 Run。
+- `Draw(face,run,img,x,y,rgb) -> int64`：按 0..255 覆盖率调用 image.blend，裁剪到目标图像。成功返回非空字形数，含屏幕外字形；不是写入像素计数。使用创建该 Run 的同一个 Face。颜色为 0..0xffffff 的 RGB。
+- `Row(face,y) -> List<int64>`：按 y 从 0 至 height−1，将每行元素作为 unsigned byte 送入 R8 纹理，保持第一行为上侧（v=0），建议 clamp；越界返回空。
+- `Quads(face,run,x,y) -> List<float64>`：每 8 项为 [像素左,像素上,宽,高,u0,v0,u1,v1]。按顺序构造两三角形并以纹理红通道作为覆盖率。调用方负责颜色、透明混合、过滤、裁剪、纹理寿命和提交；此处没有改动各原生玩家着色器或自动打包流程。
 
 ## 文件约束
 

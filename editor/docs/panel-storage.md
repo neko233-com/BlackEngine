@@ -4,7 +4,7 @@
 
 ## 读取和保存
 
-`read(root)` 和 `save(root,expected,text)` 都返回 `Snapshot`。
+`Read(root)` 和 `Save(root,expected,text)` 都返回 `Snapshot`。
 
 | 情况 | `ok` | `missing` | `text` 与 `error` |
 | --- | --- | --- | --- |
@@ -16,9 +16,9 @@
 
 ```wang
 // In editor/src/, import "PanelStorage.wang" as storage.
-const baseline=storage.read(root);
+const baseline=storage.Read(root);
 if(baseline.ok){
-    const saved=storage.save(root,baseline.text,draft);
+    const saved=storage.Save(root,baseline.text,draft);
     if(saved.ok){baseline.text=saved.text;baseline.missing=false;}
     else{Io.Println(saved.error);}
 }

@@ -38,6 +38,7 @@ pub class Session {
     buffer:inspector.SpanBuffer;cached:string;step:int32;hash:int64;
     width:int64;height:int64;drag:string;px:int64;py:int64;published:bool;renders:int64;watchCount:int64;conflict:bool;debug:bool;
     orderConfirmed:bool;target:device.Target;
+    fonts:models.Fonts;
     live:List<asset.Asset>;lastTick:int64;lastMs:int64;remainder:int64;
     draftSlot:recovery.Slot;draftKey:string;recovered:bool;
     pub fn Shutdown(){
@@ -71,7 +72,7 @@ pub class Session {
             self.live.Clear();self.buffer.spans.Clear();self.hash=0;self.lastTick= -1;
             const fresh=asset.Decode(self.doc.body);
             if(fresh.error!=""){self.doc.error=fresh.error;u.playing=false;return;}
-            const error=models.Bind(fresh,self.root);
+            const error=models.BindCached(fresh,self.root,self.fonts);
             if(error!=""){self.doc.error=error;}
             self.live.Push(fresh);self.cached=self.doc.body;
         }
@@ -79,10 +80,17 @@ pub class Session {
         if(preview){
             // Change only the transient render tree. The mouse-up transaction
             // re-encodes the exact same bounds with the original anchors.
-            const sys=a.panel.sys;const rt=sys.elements.Get(g.index).rt;const r=g.rect;
-            rt.anchor_min.x=0.0;rt.anchor_min.y=0.0;rt.anchor_max.x=0.0;rt.anchor_max.y=0.0;
-            rt.offset_min.x=r.x as float64;rt.offset_min.y=r.y as float64;
-            rt.offset_max.x=(r.x+r.w) as float64;rt.offset_max.y=(r.y+r.h) as float64;
+            const sys=a.panel.sys;
+            for i in 0..self.doc.rows.Len(){
+                const at=i as int32;
+                if(!self.doc.Chosen(at)){continue;}
+                const rt=sys.elements.Get(at).rt;const row=self.doc.rows.Get(at);
+                const x=row.x+g.rect.x-g.original.x;const y=row.y+g.rect.y-g.original.y;
+                const w=row.w+g.rect.w-g.original.w;const h=row.h+g.rect.h-g.original.h;
+                rt.anchor_min.x=0.0;rt.anchor_min.y=0.0;rt.anchor_max.x=0.0;rt.anchor_max.y=0.0;
+                rt.offset_min.x=x as float64;rt.offset_min.y=y as float64;
+                rt.offset_max.x=(x+w) as float64;rt.offset_max.y=(y+h) as float64;
+            }
             sys.layout_dirty=true;self.lastTick= -1;
         }
         if(self.lastTick==u.tick){return;}
@@ -104,6 +112,7 @@ pub class Session {
     fn Reveal(v:gui.Ui){
         Arrange(self,v);
         if(self.doc.selected<0){self.form.child=false;}
+        if(self.doc.SelectionCount()>1){self.form.rectPanel=false;self.form.child=false;}
         ui.Reveal(self.form,self.layout,self.doc.selected,v.height);
     }
     pub fn Draw(v:gui.Ui,zh:bool){
@@ -152,29 +161,54 @@ pub class Session {
     }
     fn Clear(){
         const u=self.form;
-        u.field="";u.buffer="";u.replace=false;u.note="";u.warning=false;self.doc.error="";
+        u.field="";u.buffer="";u.caret=0;u.replace=false;u.note="";u.warning=false;self.doc.error="";
     }
-    fn Input(v:gui.Ui){
+    fn Input(v:gui.Ui,zh:bool){
         const u=self.form;
-        if(v.key==13 || v.key==9){Apply(self);return;}
+        const multi=u.field=="label" && self.doc.selected>=0 && self.doc.rows.Get(self.doc.selected).kind=="Label";
+        const newline=multi && v.key==13 && (v.ctrl || mouse.Pressed(v,16));
+        if(!newline && (v.key==13 || v.key==9)){self.Apply(zh);return;}
         if(v.ctrl && v.key==65){u.replace=true;return;}
-        var value=u.buffer;
-        if(u.replace){value="";}
-        if(v.key==8 || (v.key==46 && u.replace)){
-            if(value.Len()>0){value=value.Substr(0,value.Len()-1);}
-        }else{
-            var more="";
-            if(v.key==258){more=v.text;}else if(v.ctrl && v.key==86){more=gui.paste();}
-            if(more==""){return;}
-            if(more.Len()>96-value.Len()){self.doc.error="Maximum 96 characters";return;}
-            const bytes=more.AsBytes();var i:int32=0;
-            while(i<bytes.Len()){
-                if(bytes[i]<32 || bytes[i]>126){self.doc.error="Expected printable ASCII";return;}
-                i+=1;
+        if(v.ctrl && (v.key==67 || v.key==88)){
+            if(u.replace && gui.copy(u.buffer) && v.key==88){
+                u.caret=0;u.replace=false;u.buffer="";self.doc.error="";
             }
-            value+=more;
+            return;
         }
-        u.buffer=value;u.replace=false;self.doc.error="";
+        const n=u.buffer.Len();
+        if(v.key==36 || v.key==35 || v.key==37 || v.key==39){
+            if(v.key==36 || (v.key==37 && u.replace)){u.caret=0;}
+            else if(v.key==35 || (v.key==39 && u.replace)){u.caret=n;}
+            else if(v.key==37 && u.caret>0){u.caret-=1;}
+            else if(v.key==39 && u.caret<n){u.caret+=1;}
+            u.replace=false;return;
+        }
+        var lo=u.caret;var hi=u.caret;
+        if(u.replace){lo=0;hi=n;}
+        var more="";
+        if(v.key==8){if(lo==hi && lo>0){lo-=1;}}
+        else if(v.key==46){if(lo==hi && hi<n){hi+=1;}}
+        else{
+            if(newline){more="\n";}
+            else if(v.key==258 || (!v.ctrl && v.text!="" && (v.key<112 || v.key>135))){more=v.text;}
+            else if(v.ctrl && v.key==86){more=gui.paste();}
+            if(more==""){return;}
+            const label=u.field=="label" && self.doc.selected>=0 && self.doc.rows.Get(self.doc.selected).kind=="Label";
+            const unicode=label || u.field=="name";
+            if(label){more=more.Replace("\r\n","\n").Replace("\r","\n");}
+            var limit:int64=96;if(label){limit=1024;}else if(u.field=="rich"){limit=32768;}
+            if(n-hi+lo+more.Len()>limit){
+                self.doc.error=lang.Pick(zh,"最多 "+ToString(limit)+" 个字符","Maximum "+ToString(limit)+" characters");return;
+            }
+            // Line breaks are escaped on commit. Tabs always delimit columns.
+            for c in more.AsBytes(){
+                if(c==10 && label){continue;}
+                if(c<32 || c==127){self.doc.error=lang.Pick(zh,"请输入单行文本","Expected single-line text");return;}
+                if(c>126 && !unicode){self.doc.error=lang.Pick(zh,"此字段仅接受 ASCII","Expected printable ASCII");return;}
+            }
+        }
+        u.buffer=u.buffer.Substr(0,lo)+more+u.buffer.Substr(hi,n-hi);
+        u.caret=lo+more.Len();u.replace=false;self.doc.error="";
     }
     fn Save(zh:bool){
         const d=self.doc;
@@ -194,10 +228,7 @@ pub class Session {
         if(!candidate.valid){return candidate.error;}
         const d=self.doc;
         if(candidate.nextUid>0 && d.nextUid>0){
-            candidate.selected= -1;
-            if(d.selected>=0){
-                candidate.selected=draft.Resolve(candidate,d.rows.Get(d.selected).uid);
-            }
+            candidate.MatchSelection(d);
             candidate.uidFloor=Math.Imax(candidate.uidFloor,d.uidFloor);
         }
         Clear(self);self.doc=candidate;self.conflict=false;self.layout.fitted=true;return "";
@@ -247,7 +278,7 @@ pub class Session {
             !mouse.Pressed(v,1) || !mouse.Foreground(v)){return;}
         mouse.Capture(v);
         if(!mouse.Owns(v)){return;}
-        self.ClearDrop();d.selected=id as int32;u.dragId=d.selected;
+        self.ClearDrop();d.Select(id as int32);u.dragId=d.selected;
         self.drag="layer";self.width=v.width;self.height=v.height;gui.drag_samples(v,true);
     }
     fn Drag(v:gui.Ui){
@@ -263,9 +294,11 @@ pub class Session {
                 PreviewDrop(self,v);
             }else if(self.drag=="pan"){
                 geo.Pan(g,v.host.x-self.px,v.host.y-self.py);self.px=v.host.x;self.py=v.host.y;
+            }else if(self.drag=="details"){
+                u.DragInspector(v.height,self.px,v.host.y-self.py);
             }else{
-                var grid:int64=1;if(u.snap){grid=4;}
-                geo.Update(g,v.host.x,v.host.y,grid);
+                var grid:int64=1;if(u.snap && !v.ctrl){grid=4;}
+                g.Drag(v.host.x,v.host.y,grid,u.guides && !v.ctrl,g.edge<0 && mouse.Pressed(v,16));
             }
         }
         if(!abort && v.key!=514){return;}
@@ -280,14 +313,16 @@ pub class Session {
             u.dragId= -1;
             OrderLayers(self,v,action,false);return;
         }
-        if(!abort && g.dragging && g.changed){
-            const r=g.rect;draft.SetRect(self.doc,r.x,r.y,r.w,r.h);
-        }
+        if(!abort){g.CommitDrag(self.doc);}
         geo.Cancel(g);Reveal(self,v);
     }
     fn Begin(v:gui.Ui){
         const g=self.layout;const d=self.doc;
         self.px=v.host.x;self.py=v.host.y;
+        if(v.ctrl && !self.form.pan){
+            geo.ToggleAt(d,geo.Hit(g,self.px,self.py));
+            Reveal(self,v);return;
+        }
         if(!self.form.pan && !geo.Begin(g,d,self.px,self.py)){Reveal(self,v);return;}
         Reveal(self,v);
         if(mouse.Pressed(v,1)){mouse.Capture(v);}
@@ -324,6 +359,7 @@ pub class Session {
         }
         if(v.key==27 && u.field!="" && !v.close){Clear(self);return false;}
         if(v.key==27 && u.rectPanel && !v.close){u.rectPanel=false;return false;}
+        if(v.key==27 && d.SelectionCount()>1 && !v.close){d.Select(d.selected);Clear(self);Reveal(self,v);return false;}
         if(v.close || v.key==27 || id=="close"){
             if(!Dirty(self)){return true;}
             u.confirm="close";return false;
@@ -334,13 +370,31 @@ pub class Session {
         }
         if(v.wheel!=0){
             if(v.target=="cd:board"){geo.Zoom(g,v.host.x,v.host.y,v.wheel);}
-            else{ScrollLayers(self,v);}
+            else if(!u.DetailWheel(v.host.x,v.host.y,v.width,v.height,v.wheel)){ScrollLayers(self,v);}
+            return false;
+        }
+        if(u.detailsMax>0 && (id=="detailsTop" || id=="detailsBottom" || (u.field=="" && (v.key==33 || v.key==34)))){
+            var step=u.detailsMax;
+            if(id=="detailsTop" || v.key==33){step= -step;}
+            u.ScrollInspector(step);return false;
+        }
+        if(id=="detailsThumb" && u.detailsMax>0){
+            if(mouse.Pressed(v,1)){mouse.Capture(v);}
+            if(mouse.Owns(v)){
+                self.px=u.details;self.py=v.host.y;self.width=v.width;self.height=v.height;
+                self.drag="details";gui.drag_samples(v,true);
+            }
             return false;
         }
         if(v.ctrl && v.key==83){id="save";}
         else if(v.ctrl && v.key==90){id="undo";}
         else if(v.ctrl && v.key==89){id="redo";}
-        else if(u.field!="" && v.key!=513){Input(self,v);return false;}
+        else if(u.field!="" && v.key!=513){self.Input(v,zh);return false;}
+        else if(v.key==113 && d.nextUid>0 && d.SelectionCount()==1){
+            u.rectPanel=false;u.details=0;id="field:name";
+        }
+        else if(v.ctrl && v.key==65){id="siblings";}
+        else if(v.key==71 && !v.ctrl){id="guides";}
         else if(v.ctrl && v.key==68){id="duplicate";}
         else if(v.ctrl && v.key==67 && d.nextUid>0){id="copyBranch";}
         else if(v.ctrl && v.key==86 && d.nextUid>0){id="pasteBranch";}
@@ -348,7 +402,7 @@ pub class Session {
         else if(v.key>=37 && v.key<=40){id="move";}
         if(id==""){return false;}
         if(id=="undo" && u.field!="" && u.buffer!=ui.Value(d,u.field)){Clear(self);return false;}
-        if(!Apply(self)){return false;}
+        if(!self.Apply(zh)){return false;}
         if(id=="upgrade" && d.nextUid==0){u.confirm="upgrade";return false;}
         if(d.nextUid>0 && (id=="play" || id=="prev" || id=="next" || id=="rewind")){
             if(id=="play"){
@@ -361,6 +415,9 @@ pub class Session {
                 else{u.tick=0;}
             }
             return false;
+        }
+        if(id.StartsWith("fx:") && d.SelectionCount()==1 && d.rows.Get(d.selected).kind=="Label"){
+            draft.ToggleEffect(d,id.Substr(3,id.Len()-3));return false;
         }
         if(id=="rectPanel" || id=="done"){u.rectPanel=id=="rectPanel";return false;}
         if(id=="keep" || id=="align" || id=="pivot"){u.anchorMode=id;return false;}
@@ -375,8 +432,18 @@ pub class Session {
         }
         else if(id=="root"){draft.Reparent(d,-1);}
         else if(id=="mask"){draft.ToggleMask(d);}
+        else if(id=="visible" && d.nextUid>0 && d.SelectionCount()==1){
+            const i=d.selected;
+            draft.Details(d,d.names.Get(i),!d.shown.Get(i),d.styles.Get(i));
+        }
+        else if(id.StartsWith("style:") && d.SelectionCount()==1 && d.rows.Get(d.selected).kind=="Label"){
+            const i=d.selected;const style=id.Substr(6,id.Len()-6);
+            if(style!=d.styles.Get(i)){draft.Details(d,d.names.Get(i),d.shown.Get(i),style);}
+        }
         else if(id=="copyBranch" || id=="export"){
-            const part=draft.Prefab(d);if(part==""){return false;}
+            var part="";
+            if(id=="export"){part=draft.Prefab(d);}else{part=draft.CopyBranches(d);}
+            if(part==""){return false;}
             if(id=="export"){
                 const file=files.Prefab(self.root,u.prefab,true,part);
                 if(!file.ok){d.error=file.error;return false;}
@@ -390,8 +457,11 @@ pub class Session {
             if(id=="instantiate"){
                 const file=files.Prefab(self.root,u.prefab,false,"");
                 if(!file.ok){d.error=file.error;return false;}text=file.text;
-            }else{text=gui.paste();}
-            draft.Instantiate(d,text,parent);
+                draft.Instantiate(d,text,parent);
+            }else{
+                if(d.SelectionCount()>1){parent=d.rows.Get(d.selected).parent;}
+                draft.PasteBranches(d,gui.paste(),parent);
+            }
         }
         else if(id=="blend"){
             var mode="add";if(ui.Value(d,"blend")=="add"){mode="alpha";}
@@ -401,31 +471,64 @@ pub class Session {
         else if(id=="undo"){draft.Undo(d);}
         else if(id=="redo"){draft.Redo(d);}
         else if(id=="fit"){g.fitted=true;}
-        else if(id=="snap"){u.snap=!u.snap;}
+        else if(id=="snap"){u.snap=!u.snap;u.guides=false;}
+        else if(id=="guides"){u.guides=!u.guides;u.snap=false;}
         else if(id=="child"){u.child=!u.child;}
         else if(id=="pan"){u.pan=!u.pan;}
         else if(id=="board"){Begin(self,v);return false;}
         else if(id.StartsWith("drag:")){BeginLayer(self,v,ParseI64(id.Substr(5,id.Len()-5)));return false;}
         else if(id=="earlier" || id=="later"){self.ClearDrop();OrderLayers(self,v,id,false);return false;}
         else if(id=="move"){Nudge(self,v,v.key);}
+        else if(id=="siblings"){d.SelectSiblings();}
+        else if(id=="single"){d.Select(d.selected);}
+        else if(id.StartsWith("batch:") && d.SelectionCount()>1){
+            draft.ArrangeSelection(d,id.Substr(6,id.Len()-6));
+            if(d.error=="Not enough room between the outer layers"){
+                d.error=lang.Pick(zh,"外侧元素之间空间不足。先拉开距离。","Move the outer layers farther apart.");
+            }
+        }
         else if(id=="duplicate"){draft.Duplicate(d);}
         else if(id=="delete" && d.selected>=0){u.confirm="delete";}
-        else if(id=="panel" || id=="button" || id=="text" || id=="particles" || progress.IsBar(id) || id=="RectTransform" || id=="RectMask2D" || id=="ModelView" || id=="Image"){
+        else if(id=="panel" || id=="button" || id=="text" || id=="Label" || id=="particles" || progress.IsBar(id) || id=="RectTransform" || id=="RectMask2D" || id=="ModelView" || id=="Image"){
             var parent:int32= -1;if(u.child){parent=d.selected;}
-            draft.Append(d,id,parent);
+            if(draft.Append(d,id,parent)){u.rectPanel=false;}
         }else if(id.StartsWith("row:")){
             const n=ParseI64(id.Substr(4,id.Len()-4));
-            if(n>=0 && n<d.rows.Len()){d.selected=n as int32;}
+            if(n>=0 && n<d.rows.Len()){d.Pick(n as int32,v.ctrl,mouse.Pressed(v,16));}
         }else if(id.StartsWith("field:")){
-            u.field=id.Substr(6,id.Len()-6);u.buffer=ui.Value(d,u.field);if(u.field=="prefab"){u.buffer=u.prefab;}u.replace=true;
+            u.field=id.Substr(6,id.Len()-6);u.buffer=ui.Value(d,u.field);if(u.field=="prefab"){u.buffer=u.prefab;}
+            u.caret=u.buffer.Len();u.replace=true;
         }
         Reveal(self,v);return false;
     }
-    fn Apply()->bool{
+    fn Apply(zh:bool)->bool{
         const u=self.form;const d=self.doc;const id=u.field;const value=u.buffer;
         if(id=="prefab"){u.prefab=value;Clear(self);return true;}
         if(id=="" || ui.Value(d,id)==value){Clear(self);return true;}
         if(id=="background"){draft.SetCanvas(d,d.radius,value);}
+        else if(id=="rich"){draft.SetRich(d,value);}
+        else if(id=="name" || id=="style"){
+            const i=d.selected;
+            if(i<0 || d.nextUid==0){return false;}
+            var name=d.names.Get(i);var style=d.styles.Get(i);
+            if(id=="name"){
+                name=value;
+                if(name.Trim()!=name || name=="-" || name.StartsWith("#")){
+                    d.error=lang.Pick(zh,"名称不可带首尾空格、以 # 开头或仅含 -","Avoid outer spaces, leading # or a lone -");return false;
+                }
+            }else{
+                const spec=self.fonts.book.Resolve(value);
+                if(spec==""){
+                    d.error=lang.Pick(zh,"请输入预设或排版规格，如 sans,22,center,fit","Use a preset or e.g. sans,22,center,fit");return false;
+                }
+                const family=spec.Split(",").Get(0);
+                if(family!="sans" && family!="serif" && !self.fonts.book.index.Has(family)){
+                    d.error=lang.Pick(zh,"请选择 sans 或 serif 字体","Choose sans or serif");return false;
+                }
+                style=value;
+            }
+            draft.Details(d,name,d.shown.Get(i),style);
+        }
         else if(id=="color" || id=="label"){
             const r=d.rows.Get(d.selected);
             if(id=="color"){draft.SetStyle(d,value,r.label);}
@@ -478,7 +581,7 @@ pub fn Open(root:string,a:inspector.View)->Session{
     const d=draft.Open(a.source);
     if(!file.ok){d.error=file.error;}
     else if(file.text!=a.source){d.error="The file changed. Reload the Inspector before editing.";}
-    const s=new Session{pickRow:-1,pickX:0,pickY:0,previewTexture:gui.blank(),previewRect:false,repaint:false,root:root,path:a.path,name:a.name,doc:d,form:ui.View(),layout:geo.View(),
+    const s=new Session{fonts:models.Fonts(),pickRow:-1,pickX:0,pickY:0,previewTexture:gui.blank(),previewRect:false,repaint:false,root:root,path:a.path,name:a.name,doc:d,form:ui.View(),layout:geo.View(),
         buffer:inspector.Buffer(),cached:"",step:1,hash:0,
         width:0,height:0,drag:"",px:0,py:0,published:false,renders:0,watchCount:0,conflict:false,debug:false,
         orderConfirmed:false,target:device.Target(),live:List.New(),lastTick: -1,lastMs:0,remainder:0,
@@ -553,17 +656,28 @@ fn Board(s:Session,v:gui.Ui,zh:bool){
         i+=5;
     }
     const id=s.doc.selected;
-    if(id>=0 && !s.form.pan){
+    if(id>=0 && id<g.count && !g.items.Get(id).hidden && !s.form.pan){
+        const group=s.doc.SelectionCount()>1;
+        if(group){
+            for row in g.order{
+                if(row!=id && s.doc.Chosen(row) && !g.items.Get(row).hidden){Outline(v,g,geo.Full(g,row),2,0x78e4cc);}
+            }
+        }
         const r=geo.Full(g,id);
         var ink:int64=0x60adff;
         if(g.dragging){
             ink=0x7ff4d4;
-            ClippedBox(v,g,r.x,a.y,1,a.h,0x4a918d);
-            ClippedBox(v,g,a.x,r.y,a.w,1,0x4a918d);
+            if(!s.form.guides){
+                ClippedBox(v,g,r.x,a.y,1,a.h,0x4a918d);
+                ClippedBox(v,g,a.x,r.y,a.w,1,0x4a918d);
+            }
         }
+        if(group){ink=0x80bcff;}
         Outline(v,g,r,2,ink);
+        if(g.guideX.active){ClippedBox(v,g,g.guideX.pixel,a.y,1,a.h,0xffca7c);}
+        if(g.guideY.active){ClippedBox(v,g,a.x,g.guideY.pixel,a.w,1,0xffca7c);}
         var k:int32=0;
-        while(k<8){
+        while(k<8 && !group){
             const p=geo.Handle(g,id,k);k+=1;
             if(p.w>0 && p.h>0){
                 ClippedBox(v,g,p.x-1,p.y-1,p.w+2,p.h+2,0x0a325b);
@@ -602,8 +716,6 @@ fn Emission(d:draft.Draft,id:string,value:string)->bool{
     }
     return draft.SetStyle(d,r.color,fields.Join(","));
 }
-fn Apply(s:Session)->bool{return s.Apply();}
-fn Input(s:Session,v:gui.Ui){s.Input(v);}
 fn Save(s:Session,zh:bool){s.Save(zh);}
 // Restore focus by UID only. The old row can now refer to another control.
 fn Reload(s:Session,v:gui.Ui){s.Reload(v);}
@@ -621,12 +733,11 @@ fn Begin(s:Session,v:gui.Ui){s.Begin(v);}
 fn Nudge(s:Session,v:gui.Ui,key:int64){
     const d=s.doc;
     if(d.selected<0){return;}
-    const r=d.rows.Get(d.selected);
     var step:int64=1;if(mouse.Pressed(v,16)){step=10;}
-    var x=r.x;var y=r.y;
+    var x:int64=0;var y:int64=0;
     if(key==37){x-=step;}else if(key==39){x+=step;}
     else if(key==38){y-=step;}else{y+=step;}
-    draft.SetRect(d,x,y,r.w,r.h);
+    draft.Translate(d,x,y);
 }
 pub fn Event(s:Session,v:gui.Ui,zh:bool)->bool{return s.Event(v,zh);}
 pub fn Diagnostics(s:Session)->json{
@@ -637,6 +748,7 @@ pub fn Diagnostics(s:Session)->json{
     Json.Put(j,"confirm",Json.FromString(s.form.confirm));
     Json.Put(j,"error",Json.FromString(d.error));
     Json.Put(j,"selected",Json.FromI64(d.selected));
+    Json.Put(j,"selectedCount",Json.FromI64(d.SelectionCount()));
     Json.Put(j,"layers",Json.FromI64(d.rows.Len()));
     Json.Put(j,"undo",Json.FromI64(draft.UndoCount(d)));
     Json.Put(j,"redo",Json.FromI64(draft.RedoCount(d)));
@@ -648,9 +760,15 @@ pub fn Diagnostics(s:Session)->json{
     Json.Put(j,"sampleStep",Json.FromI64(s.step));
     Json.Put(j,"render",device.Diagnostics(s.target));
     if(d.nextUid>0){
+        Json.Put(j,"missingGlyphs",Json.FromI64(s.fonts.missing));
+        Json.Put(j,"textOverflow",Json.FromI64(s.fonts.overflow));
         var uid:int64=0;var parent:int64=0;var particles:int64=0;
         if(d.selected>=0){
             const item=d.rows.Get(d.selected);uid=item.uid;
+            Json.Put(j,"layerName",Json.FromString(d.names.Get(d.selected)));
+            Json.Put(j,"visible",Json.FromBool(d.shown.Get(d.selected)));
+            Json.Put(j,"rich",Json.FromString(d.extras.Get(d.selected)));
+            Json.Put(j,"typeStyle",Json.FromString(d.styles.Get(d.selected)));
             if(item.parent>=0){parent=d.rows.Get(item.parent).uid;}
         }
         if(s.live.Len()>0 && s.target.error==""){particles=s.live.Get(0).panel.sys.last_particles;}

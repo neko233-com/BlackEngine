@@ -1,0 +1,311 @@
+// PSD text metadata, separate from the immutable source pixel planes.
+// Run lengths count Unicode scalars in the normalized, LF-separated label.
+import utf8;
+@Version("1")
+pub class Run {length:int64;font:string;family:string;size:float64;color:int64;}
+pub class Style {
+    runs:List<Run>;align:string;lineHeight:int64;warning:string;fillOpacity:int64;
+    stroke:int64;strokeColor:int64;strokeOpacity:int64;
+    dx:int64;dy:int64;blur:int64;shadowColor:int64;shadowOpacity:int64;conceal:bool;
+    pub fn Warn(why:string){
+        if(self.warning.Contains(why) || self.warning.Len()>=512){return;}
+        if(self.warning!=""){self.warning+=". ";}self.warning+=why;
+    }
+}
+pub fn New()->Style{
+    return new Style{runs:List.New(),align:"left",lineHeight:0,warning:"",fillOpacity:255,stroke:0,strokeColor:0,strokeOpacity:0,
+        dx:0,dy:0,blur:0,shadowColor:0,shadowOpacity:0,conceal:true};
+}
+fn Hex(rgb:int64)->string{
+    if(rgb<0 || rgb>16777215){return "";}
+    const digits="0123456789ABCDEF";var out="";
+    for shift in [1048576,65536,4096,256,16,1]{out+=digits.Substr((rgb/shift%16) as int32,1);}
+    return out;
+}
+fn Scaled(value:float64,scale:int64,minimum:int64,maximum:int64)->int64{
+    const v=Math.Round(value*(scale as float64)/1000000.0);
+    return Math.Min(maximum as float64,Math.Max(minimum as float64,v)) as int64;
+}
+pub fn Color(style:Style)->string{
+    if(style.runs.Len()==0){return "";}
+    return Hex(style.runs.Get(0).color);
+}
+pub fn Base(style:Style,scale:int64)->string{
+    if(style.runs.Len()==0 || style.runs.Get(0).size<=0.0){return "";}
+    const r=style.runs.Get(0);
+    return r.family+","+ToString(Scaled(r.size,scale,8,160))+","+style.align+",fit";
+}
+pub fn Extras(style:Style,scale:int64)->string{
+    const stroke=Scaled(style.stroke as float64,scale,0,16);
+    const blur=Scaled(style.blur as float64,scale,0,16);
+    const dx=Scaled(style.dx as float64,scale,-128,128);
+    const dy=Scaled(style.dy as float64,scale,-128,128);
+    const line=Scaled(style.lineHeight as float64,scale,0,512);
+    if(stroke==0 && style.shadowOpacity==0 && line==0 && style.runs.Len()<=1){return "-";}
+    const params=[ToString(line),ToString(stroke),Hex(style.strokeColor),ToString(dx),ToString(dy),ToString(blur),
+        Hex(style.shadowColor),ToString(style.shadowOpacity)];
+    const out:List<string> = List.New();out.Push(params.Join(","));
+    if(style.runs.Len()>1){
+        var end:int64=0;
+        for r in style.runs{
+            if(r.color<0 || r.size<=0.0){break;}
+            end+=r.length;
+            out.Push(ToString(end)+","+r.family+","+ToString(Scaled(r.size,scale,8,160))+","+Hex(r.color));
+        }
+    }
+    return out.Join(";");
+}
+
+// EngineData is a data-only PostScript subset. Build a bounded flat tree
+// with one forward link per value. Strings, names and container boundaries
+// are consumed even for ignored keys. No evaluation, token search or paths.
+class Token {
+    key:string;kind:string;value:string;number:float64;
+    next:int32;count:int32;
+}
+fn Family(font:string)->string{
+    const name=font.ToLower();
+    if(name.Contains("sans") || name.Contains("gothic")){return "sans";}
+    for s in ["serif","times","georgia","garamond","baskerville","cambria","mincho","mingliu","song","simsun","宋","明朝","楷"]{
+        if(name.Contains(s)){return "serif";}
+    }
+    return "sans";
+}
+fn Boundaries(value:string)->List<int64>{
+    const ends:List<int64> = List.New();ends.Push(0);
+    var n:int64=0;var cr=false;
+    for c in value.Split(""){
+        if(c.AsBytes().Len()==4){ends.Push(-1);}
+        if(c!="\n" || !cr){n+=1;}
+        ends.Push(n);cr=c=="\r";
+    }
+    // Photoshop frequently counts an extra paragraph terminator.
+    ends.Push(n);return ends;
+}
+class Engine {
+    data:bytes;at:int32;end:int32;nodes:List<Token>;style:Style;
+    fn Space(){
+        while(self.at<self.end){
+            const c=self.data[self.at];
+            if(c!=32 && c!=9 && c!=10 && c!=13 && c!=0){return;}
+            self.at+=1;
+        }
+    }
+    fn Name()->string{
+        self.at+=1;const start=self.at;
+        while(self.at<self.end){
+            const c=self.data[self.at];
+            if(c<=32 || c>126 || c==47 || c==40 || c==41 || c==60 || c==62 || c==91 || c==93){break;}
+            self.at+=1;if(self.at-start>128){return "";}
+        }
+        return Bytes.SnapshotUtf8Window(self.data,start,self.at);
+    }
+    fn String(index:int32)->bool{
+        const node=self.nodes.Get(index);node.kind="string";self.at+=1;
+        const start=self.at;
+        while(self.at<self.end){
+            const c=self.data[self.at];self.at+=1;
+            if(c==92){
+                if(self.at==self.end){return false;}
+                self.at+=1;
+            }else if(c==41){
+                if(node.key!="Name" || self.at-start>1025){return true;}
+                const buffer=Bytes.New(self.at-start-1);var n:int32=0;var i=start;
+                while(i<self.at-1){
+                    if(self.data[i]==92){i+=1;}
+                    buffer[n]=self.data[i];n+=1;i+=1;
+                }
+                if(n>=2 && buffer[0]==254 && buffer[1]==255){
+                    const name=utf8.from_utf16_be(buffer,2,n-2,2048);
+                    if(name.ok){node.value=name.data.AsString();}
+                }else{
+                    for pos in 0..n{if(buffer[pos]<32 || buffer[pos]>126){return true;}}
+                    node.value=Bytes.SnapshotUtf8Window(buffer,0,n);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    fn Atom(index:int32)->bool{
+        const start=self.at;const node=self.nodes.Get(index);
+        while(self.at<self.end){
+            const c=self.data[self.at];if(c<=32 || c==47 || c==62 || c==93){break;}
+            if(c>126 || self.at-start>=32){return false;}
+            self.at+=1;
+        }
+        const token=Bytes.SnapshotUtf8Window(self.data,start,self.at);
+        if(token=="true" || token=="false" || token=="null"){node.kind=token;return true;}
+        var v=0.0;var sign=1.0;var divisor=1.0;var dot=false;var digits=false;
+        for i in start..self.at{
+            const c=self.data[i];
+            if(c==45 && i==start){sign= -1.0;}
+            else if(c==46 && !dot){dot=true;}
+            else if(c>=48 && c<=57){
+                digits=true;v=v*10.0+((c-48) as float64);if(dot){divisor*=10.0;}
+            }else{return false;}
+        }
+        if(!digits || v/divisor>2147483648.0){return false;}
+        node.kind="number";node.number=sign*v/divisor;return true;
+    }
+    fn Parse(key:string,depth:int32)->bool{
+        self.Space();const index=self.nodes.Len();
+        if(depth>24 || index>=32768 || self.at>=self.end){return false;}
+        self.nodes.Push(new Token{key:key,kind:"",number:0.0,value:"",next:index+1,count:0});
+        const node=self.nodes.Get(index);const c=self.data[self.at];
+        if(c==40){return self.String(index);}
+        if(c==47){node.kind="name";node.value=self.Name();return node.value!="";}
+        const dict=c==60;
+        if(!dict && c!=91){return self.Atom(index);}
+        self.at+=1;node.kind="list";
+        if(dict){
+            if(self.at>=self.end || self.data[self.at]!=60){return false;}
+            node.kind="dict";self.at+=1;
+        }
+        const seen:Map<string,bool> = Map.New();
+        while(true){
+            self.Space();if(self.at>=self.end){return false;}
+            const b=self.data[self.at];
+            if(dict && b==62){
+                self.at+=1;if(self.at>=self.end || self.data[self.at]!=62){return false;}
+                self.at+=1;break;
+            }
+            if(!dict && b==93){self.at+=1;break;}
+            var name="";
+            if(dict){
+                if(b!=47 || node.count>=256){return false;}
+                name=self.Name();if(name=="" || seen.Has(name)){return false;}seen.Set(name,true);
+            }
+            if(node.count>=1024 || !self.Parse(name,depth+1)){return false;}
+            node.count+=1;
+        }
+        node.next=self.nodes.Len();return true;
+    }
+    fn Find(parent:int32,key:string)->int32{
+        if(parent<0 || self.nodes.Get(parent).kind!="dict"){return -1;}
+        var i=parent+1;const end=self.nodes.Get(parent).next;
+        while(i<end){
+            const n=self.nodes.Get(i);if(n.key==key){return i;}i=n.next;
+        }
+        return -1;
+    }
+    fn Count(parent:int32)->int32{
+        if(parent<0 || self.nodes.Get(parent).kind!="list"){return 0;}
+        return self.nodes.Get(parent).count;
+    }
+    fn Nth(parent:int32,position:int32)->int32{
+        if(position<0 || position>=self.Count(parent)){return -1;}
+        var i=parent+1;for j in 0..position{i=self.nodes.Get(i).next;}return i;
+    }
+    fn Number(index:int32,fallback:float64)->float64{
+        if(index<0 || self.nodes.Get(index).kind!="number"){return fallback;}
+        return self.nodes.Get(index).number;
+    }
+    fn Integer(index:int32,fallback:int32)->int32{
+        const n=self.Number(index,fallback as float64);
+        if(n<0.0 || n>65536.0 || n!=Math.Floor(n)){return fallback;}
+        return n as int32;
+    }
+    fn Flag(index:int32,fallback:bool)->bool{
+        if(index<0){return fallback;}
+        return self.nodes.Get(index).kind=="true";
+    }
+    fn Fill(index:int32)->int64{
+        const values=self.Find(index,"Values");
+        if(self.Integer(self.Find(index,"Type"),1)!=1 || self.Count(values)!=4){return -1;}
+        var rgb:int64=0;
+        for channel in 0..4{
+            const v=self.Number(self.Nth(values,channel),-1.0);
+            if(v<0.0 || v>1.0){return -1;}
+            if(channel==0){
+                if(v!=1.0){self.style.Warn("Run opacity approximated");}
+            }else{rgb=rgb*256+(Math.Round(v*255.0) as int64);}
+        }
+        return rgb;
+    }
+    fn Paragraphs(engine:int32){
+        const paragraphs=self.Find(self.Find(engine,"ParagraphRun"),"RunArray");
+        var item=paragraphs+1;
+        for i in 0..self.Count(paragraphs){
+            const sheet=self.Find(item,"ParagraphSheet");item=self.nodes.Get(item).next;
+            const props=self.Find(sheet,"Properties");const j=self.Integer(self.Find(props,"Justification"),0);
+            var align="left";if(j==1){align="right";}else if(j==2){align="center";}
+            if(j>2){self.style.Warn("Justified paragraphs aligned left");}
+            if(i==0){self.style.align=align;}
+            else if(self.style.align!=align){self.style.Warn("Mixed paragraph alignment uses the first paragraph");break;}
+        }
+    }
+    fn Property(sheet:int32,base:int32,normal:int32,key:string)->int32{
+        const own=self.Find(sheet,key);if(own>=0){return own;}
+        const inherited=self.Find(base,key);if(inherited>=0){return inherited;}
+        return self.Find(normal,key);
+    }
+    fn Sheet(index:int32)->int32{
+        return self.Find(self.Find(index,"StyleSheet"),"StyleSheetData");
+    }
+    fn Read(value:string,yy:float64)->bool{
+        const engine=self.Find(0,"EngineDict");const styles=self.Find(engine,"StyleRun");
+        const array=self.Find(styles,"RunArray");const lengths=self.Find(styles,"RunLengthArray");
+        const n=self.Count(array);
+        if(n<1 || n>256 || self.Count(lengths)!=n){return false;}
+        const ends=Boundaries(value);var units:int32=0;var cursor:int64=0;
+        const counts:List<int64> = List.New();
+        var item=lengths+1;
+        for i in 0..n{
+            const length=self.Integer(item,0);units+=length;item=self.nodes.Get(item).next;
+            if(length==0 || units>=ends.Len() || ends.Get(units)<cursor){return false;}
+            counts.Push(ends.Get(units)-cursor);cursor=ends.Get(units);
+        }
+        if(units<ends.Len()-2){return false;}
+        var resources=self.Find(0,"ResourceDict");
+        if(resources<0){resources=self.Find(0,"DocumentResources");}
+        const fonts=self.Find(resources,"FontSet");const defaults=self.Sheet(self.Find(styles,"DefaultRunData"));
+        const normalId=self.Integer(self.Find(resources,"TheNormalStyleSheet"),0);
+        const normal=self.Find(self.Nth(self.Find(resources,"StyleSheetSet"),normalId),"StyleSheetData");
+        self.Paragraphs(engine);
+        item=array+1;
+        for i in 0..n{
+            const sheet=self.Sheet(item);item=self.nodes.Get(item).next;
+            if(counts.Get(i)==0){continue;}
+            const id=self.Integer(self.Property(sheet,defaults,normal,"Font"),0);
+            const name=self.Find(self.Nth(fonts,id),"Name");var font="";
+            if(name>=0){font=self.nodes.Get(name).value;}
+            if(font==""){self.style.Warn("Missing font mapped to sans");}
+            const size=self.Number(self.Property(sheet,defaults,normal,"FontSize"),0.0);
+            const vertical=self.Number(self.Property(sheet,defaults,normal,"VerticalScale"),1.0);
+            var px=size*vertical*yy;
+            if(size<=0.0 || vertical<=0.0 || px<=0.0 || px>65536.0){px=0.0;self.style.Warn("Unsupported font size");}
+            const rgb=self.Fill(self.Property(sheet,defaults,normal,"FillColor"));
+            if(rgb<0){self.style.Warn("Missing or unsupported fill colour");}
+            if(!self.Flag(self.Property(sheet,defaults,normal,"AutoLeading"),true)){
+                const leading=self.Number(self.Property(sheet,defaults,normal,"Leading"),0.0)*yy;
+                if(leading>0.0 && leading<=65536.0){
+                    const h=Math.Round(leading) as int64;
+                    if(self.style.lineHeight==0){self.style.lineHeight=h;}
+                    else if(self.style.lineHeight!=h){self.style.Warn("Mixed line heights use the first explicit leading");}
+                }
+            }
+            if(self.Flag(self.Find(sheet,"FauxBold"),false) || self.Flag(self.Find(sheet,"FauxItalic"),false) ||
+               self.Flag(self.Find(sheet,"StrokeFlag"),false) || self.Number(self.Find(sheet,"Tracking"),0.0)!=0.0 ||
+               self.Number(self.Find(sheet,"BaselineShift"),0.0)!=0.0 || self.Number(self.Find(sheet,"HorizontalScale"),1.0)!=1.0){
+                self.style.Warn("Advanced character effects approximated");
+            }
+            self.style.runs.Push(new Run{length:counts.Get(i),font:font,family:Family(font),size:px,color:rgb});
+        }
+        return true;
+    }
+}
+
+pub fn Parse(data:bytes,start:int32,length:int32,value:string,yy:float64)->Style{
+    const out=New();
+    const parser=new Engine{data:data,at:start,end:0,nodes:List.New(),style:out};
+    if(start<0 || length<1 || length>1048576 || start>data.Len()-length ||
+        value.Len()>1024 || Math.Float64ToBits(yy)>=0x7ff0000000000000 || yy<=0.0 || yy>2147483648.0){
+        out.Warn("EngineData limit exceeded");return out;
+    }
+    parser.end=start+length;const parsed=parser.Parse("",0);parser.Space();
+    if(!parsed || parser.at!=parser.end || !parser.Read(value,yy)){
+        parser.style.Warn("Invalid or unsupported EngineData");
+    }
+    return out;
+}

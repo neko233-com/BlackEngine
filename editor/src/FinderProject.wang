@@ -1,0 +1,97 @@
+// Finder sends Open Documents as an Apple event, not a command-line argument.
+// The hub validates a path as a panel pick. Once a workspace owns the window,
+// a different project is handed off to an independent editor process.
+import os;
+@Version("1")
+
+const CORE:int64=0x61657674;       // kCoreEventClass
+const OPEN:int64=0x6f646f63;       // kAEOpenDocuments
+const OBJECT:int64=0x2d2d2d2d;     // keyDirectObject
+const COPY_IN:int64=65536;         // NSPointerFunctionsCopyIn
+
+pub fn ProjectFile(path:string)->bool{
+    if(!path.StartsWith("/") || path.Contains("//") || path.Contains("/../") ||
+       path.Contains("/./") || path.Contains("\\") || path.Contains(":") || path.AsBytes().Len()>4096){return false;}
+    for c in path.AsBytes(){if(c<32 || c==127){return false;}}
+    return path.EndsWith("/project.toml") || path.EndsWith("/blackengine.project.json");
+}
+fn Obj(name:string)->ptr{return Ptr.Resolve("/usr/lib/libobjc.A.dylib",name);}
+fn Name(function:string,name:string)->ptr{
+    const raw=Ptr.ToCstr(name);
+    const result=Ptr.CallPtr(Obj(function),raw);
+    Ptr.Free(raw);
+    return result;
+}
+fn Class(name:string)->ptr{return Name("objc_getClass",name);}
+fn Sel(name:string)->ptr{return Name("sel_registerName",name);}
+fn LocalFile(msg:ptr,event:ptr)->string{
+    const list=Ptr.CallPtr(msg,event,Sel("paramDescriptorForKeyword:"),OBJECT);
+    if(Ptr.CallI64(msg,list,Sel("numberOfItems"))!=1){return "";}
+    const item=Ptr.CallPtr(msg,list,Sel("descriptorAtIndex:"),1);
+    const url=Ptr.CallPtr(msg,item,Sel("fileURLValue"));
+    if(Ptr.IsNull(url) || Ptr.CallI64(msg,url,Sel("isFileURL"))==0){return "";}
+    const host=Ptr.CallPtr(msg,Ptr.CallPtr(msg,url,Sel("host")),Sel("UTF8String"));
+    if(!Ptr.IsNull(host) && Ptr.ReadCstr(host)!="" && Ptr.ReadCstr(host)!="localhost"){return "";}
+    const name=Ptr.CallPtr(msg,url,Sel("fileSystemRepresentation"));
+    if(Ptr.IsNull(name) || Ptr.CallI64(Ptr.Resolve("/usr/lib/libSystem.B.dylib","strnlen"),name,4097)>4096){return "";}
+    const path=Ptr.ReadCstr(name);
+    if(ProjectFile(path)){return path;}
+    return "";
+}
+
+pub class Inbox{
+    manager:ptr;table:ptr;msg:ptr;count:ptr;
+    queue:List<string>;next:int32;
+
+    pub fn Take()->string{
+        if(self.next<self.queue.Len()){
+            const selected=self.queue.Get(self.next);self.next+=1;return selected;
+        }
+        if(Ptr.IsNull(self.table) || Ptr.CallI64(self.msg,self.table,self.count)==0){return "";}
+        const pool=Ptr.CallPtr(Obj("objc_autoreleasePoolPush"));
+        // AppKit can mutate the reply (the table key) after dispatch. Drain
+        // values directly instead of looking up a possibly changed key.
+        const items=Ptr.CallPtr(self.msg,self.table,Sel("objectEnumerator"));
+        const next=Sel("nextObject");
+        self.queue.Clear();self.next=0;
+        for i in 0..16{
+            const event=Ptr.CallPtr(self.msg,items,next);if(Ptr.IsNull(event)){break;}
+            const file=LocalFile(self.msg,event);
+            if(file!="" && !self.queue.Contains(file)){self.queue.Push(file);}
+        }
+        Ptr.CallVoid(self.msg,self.table,Sel("removeAllObjects"));
+        Ptr.CallVoid(Obj("objc_autoreleasePoolPop"),pool);
+        if(self.queue.Len()==0){return "";}
+        self.next=1;return self.queue.Get(0);
+    }
+    pub fn Close(){
+        if(Ptr.IsNull(self.table)){return;}
+        Ptr.CallVoid(self.msg,self.manager,Sel("removeEventHandlerForEventClass:andEventID:"),CORE,OPEN);
+        Ptr.CallVoid(self.msg,self.table,Sel("release"));
+        self.queue.Clear();self.next=0;
+        self.table=Ptr.Null();
+    }
+}
+
+// Install after NSApplication.finishLaunching and before the first event poll.
+// NSAppleEventManager sends two non-nil descriptors (event, reply). The table
+// has the same void/object/object selector signature. Both descriptors are
+// copied before returning to AppKit, with no Wang callback or mutable reply.
+pub fn Listen()->Inbox{return ListenWhen(true);}
+pub fn ListenWhen(enabled:bool)->Inbox{
+    const inbox=new Inbox{manager:Ptr.Null(),table:Ptr.Null(),msg:Ptr.Null(),count:Ptr.Null(),queue:List.New(),next:0};
+    if(!enabled || os.platform()!="macos"){return inbox;}
+    const pool=Ptr.CallPtr(Obj("objc_autoreleasePoolPush"));
+    inbox.msg=Obj("objc_msgSend");inbox.count=Sel("count");
+    inbox.manager=Ptr.CallPtr(inbox.msg,Class("NSAppleEventManager"),Sel("sharedAppleEventManager"));
+    if(!Ptr.IsNull(inbox.manager)){
+        const alloc=Ptr.CallPtr(inbox.msg,Class("NSMapTable"),Sel("alloc"));
+        inbox.table=Ptr.CallPtr(inbox.msg,alloc,Sel("initWithKeyOptions:valueOptions:capacity:"),COPY_IN,COPY_IN,1);
+        if(!Ptr.IsNull(inbox.table)){
+            Ptr.CallVoid(inbox.msg,inbox.manager,Sel("setEventHandler:andSelector:forEventClass:andEventID:"),
+                inbox.table,Sel("setObject:forKey:"),CORE,OPEN);
+        }
+    }
+    Ptr.CallVoid(Obj("objc_autoreleasePoolPop"),pool);
+    return inbox;
+}

@@ -337,6 +337,9 @@ try {
             & "$PSScriptRoot/stage-hud.ps1" -Entry $webEntry -Gameplay "$stage/src/project/$($meta.gameplay.Substring(4))" -Scene $PlayerScene -Platform web -Development:$Development -Versioned:$api2
         }
         if ($nativePlayerAbi) {
+            $ownedSession=$Platform -in 'macos','android','ios'
+            $bridge=if($ownedSession){'NativePlayerSession'}else{'gameplay.Session'}
+            $session=if($ownedSession){'session.game'}else{'session'}
             $stagedCallbacks=[IO.File]::ReadAllText((Join-Path $lib ('src/project/'+$meta.gameplay.Substring(4))))
             $declaresCheckpoint=$stagedCallbacks -cmatch '(?m)^[ \t]*pub\s+fn\s+StateCheckpointVersion\b'
             if ($declaresCheckpoint) {
@@ -346,8 +349,6 @@ try {
                     $stagedCallbacks -cnotmatch '(?m)^[ \t]*pub\s+fn\s+RestoreState\s*\(\s*session\s*:\s*Session\s*,\s*snapshot\s*:\s*string\s*\)\s*->\s*bool\b') {
                     throw 'State checkpoint version 1 requires Frame API 2 and both CaptureState and RestoreState callbacks'
                 }
-                $bridge=if($Platform -ceq 'macos'){'NativePlayerSession'}else{'gameplay.Session'}
-                $session=if($Platform -ceq 'macos'){'session.game'}else{'session'}
                 $checkpoint=@"
 
 pub fn project_state_checkpoint_api()->int64 { return 1; }
@@ -378,14 +379,13 @@ pub fn project_restore_state(session:$bridge,snapshot:string)->int64 {
             }
             $clock=[IO.File]::ReadAllText("$engine/src/PlayerClock.wang")
             if(!$clock.StartsWith('@Version("1")')){throw 'Unexpected PlayerClock version'}
-            $sessionType=if ($Platform -eq 'macos') { 'NativePlayerSession' } else { 'gameplay.Session' }
             $light='0'
             if($meta.template -ceq 'demo3d' -and $meta.PSObject.Properties['render'] -and
                 $meta.render.PSObject.Properties['dynamicGi'] -and $meta.render.dynamicGi -eq $true){
-                $light=if ($Platform -eq 'macos') { 'session.game.worldRender.indirectRgb' } else { 'session.worldRender.indirectRgb' }
+                $light="$session.worldRender.indirectRgb"
             }
             $body=if ($Platform -in 'android','ios') { $clock.Substring('@Version("1")'.Length) } else { '' }
-            [IO.File]::AppendAllText($rootEntry,"`n$body`npub fn project_light(session:$sessionType)->int64 { return $light; }`n")
+            [IO.File]::AppendAllText($rootEntry,"`n$body`npub fn project_light(session:$bridge)->int64 { return $light; }`n")
             if($Platform -in 'android','ios' -and [IO.File]::Exists("$Source/vendor/BlackEngine-Live2D/be-live2d.json")){
                 . "$PSScriptRoot/live2d/mobile.ps1"
                 if(Get-BeLive2DSelection $Source $stagedCallbacks){

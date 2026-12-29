@@ -12,33 +12,33 @@ singleton (native AOT does not keep `const` globals holding objects across calls
 
 ## The 10-line declaration
 
-From `easiest_demo()` in `src/editor/EditorUi.wang`:
+From `EasiestDemo()` in `src/editor/EditorUi.wang`:
 
 ```wang
-const ui = ui_new(320, 180);
-var wins = windows_new();
-const frame = image.image_new(320, 180);
-const w = window_new_panel(1, "My EditorWindow", "Inspector");
-windows_register(wins, w);
-windows_show(wins, 1);
-windows_focus(wins, 1);
-ui_bind_panel(ui, wins, 1, "Inspector");
-ui_set_window_rect(ui, wins, 1, new bmath.Rect { x: 20.0, y: 40.0, w: 180.0, h: 120.0 });
-ui_set_hash(ui, true);
+const ui = UiNew(320, 180);
+var wins = WindowsNew();
+const frame = image.ImageNew(320, 180);
+const w = WindowNewPanel(1, "My EditorWindow", "Inspector");
+WindowsRegister(wins, w);
+WindowsShow(wins, 1);
+WindowsFocus(wins, 1);
+UiBindPanel(ui, wins, 1, "Inspector");
+UiSetWindowRect(ui, wins, 1, new bmath.Rect { x: 20.0, y: 40.0, w: 180.0, h: 120.0 });
+UiSetHash(ui, true);
 ```
 
 Then one frame is:
 
 ```wang
-ui_input_pointer(ui, pointer);              // optional; hits last frame's rect cache
-ui_input_key(ui, "tab");                    // optional; focus / activate / type
-const s = begin_frame(ui, wins, frame, dt);   // resize + z-sort + batch_begin
-ui_button(ui, wins, 1, ui_id(1, 2), "Play", window_slot(wins, 1, 70.0, 18.0));
-ui_int_slider(ui, wins, 1, ui_id(1, 4), 0, 10, window_slot(wins, 1, 100.0, 16.0), count_state);
-const e = end_frame(ui, frame);               // one batch_flush -> frame
+UiInputPointer(ui, pointer);              // optional; hits last frame's rect cache
+UiInputKey(ui, "tab");                    // optional; focus / activate / type
+const s = BeginFrame(ui, wins, frame, dt);   // resize + z-sort + batch_begin
+UiButton(ui, wins, 1, UiId(1, 2), "Play", WindowSlot(wins, 1, 70.0, 18.0));
+UiIntSlider(ui, wins, 1, UiId(1, 4), 0, 10, WindowSlot(wins, 1, 100.0, 16.0), count_state);
+const e = EndFrame(ui, frame);               // one batch_flush -> frame
 ```
 
-`window_slot` / `window_slot_row` advance a per-window cursor reset every frame,
+`WindowSlot` / `WindowSlotRow` advance a per-window cursor reset every frame,
 so declaring a panel is just a sequence of control calls. Controls can also take
 an explicit `bmath.Rect` when pixel placement is wanted.
 
@@ -48,34 +48,38 @@ an explicit `bmath.Rect` when pixel placement is wanted.
 EditorUI, EditorWindow, WindowSet, UiFrameStats
 BoolState, IntState, FloatState, TextState, SelectState, DemoState, DemoStats
 
-ui_new(w,h) -> EditorUI
-windows_new() -> WindowSet
-window_new(id,title) / window_new_panel(id,title,panel) -> EditorWindow
-windows_register/show/hide/focus/close(wins, id) -> bool
-windows_find/count/at, windows_at
-ui_bind_panel(ui,wins,id,panel) / ui_set_window_rect(ui,wins,id,rect) -> bool
-window_slot(wins,wid,w,h) / window_slot_row(wins,wid,w,h) -> Rect
-ui_id(wid,local) -> int64
+UiNew(w,h) -> EditorUI
+WindowsNew() -> WindowSet
+WindowNew(id,title) / WindowNewPanel(id,title,panel) -> EditorWindow
+WindowsRegister(wins, w) / WindowsShow(wins, id) / WindowsHide(wins, id) -> bool
+WindowsFocus(wins, id) / WindowsClose(wins, id) -> bool
+WindowsFind(wins, id) / WindowsCount(wins) -> int64
+WindowsAt(wins, i) -> EditorWindow
+UiBindPanel(ui,wins,id,panel) / UiSetWindowRect(ui,wins,id,rect) -> bool
+WindowSlot(wins,wid,w,h) / WindowSlotRow(wins,wid,w,h) -> Rect
+UiId(wid,local) -> int64
 
-ui_input_pointer(ui, event.Pointer)       // dispatch over cached rects
-ui_input_event(ui, event.UiEvent)         // accept an external event verbatim
-ui_input_key(ui, key)                     // tab/enter/space/backspace/arrows/ASCII
-ui_set_hash(ui,bool) / ui_event_kind(ui,id) / ui_focused(ui) -> int64
+UiInputPointer(ui, event.Pointer)       // dispatch over cached rects
+UiInputEvent(ui, event.UiEvent)         // accept an external event verbatim
+UiInputKey(ui, key)                     // tab/enter/space/backspace/arrows/ASCII
+UiSetHash(ui, enabled)
+UiEventKind(ui, id) -> string
+UiFocused(ui) -> int64
 
-begin_frame(ui,wins,frame,dt) -> UiFrameStats
-end_frame(ui,frame) -> UiFrameStats
+BeginFrame(ui,wins,frame,dt) -> UiFrameStats
+EndFrame(ui,frame) -> UiFrameStats
 
-ui_label / ui_separator / ui_progress
-ui_button(...) -> bool                    // clicked
-ui_toggle / ui_foldout (..., BoolState) -> bool
-ui_int_slider (..., IntState) -> bool
-ui_float_slider(..., FloatState) -> bool
-ui_text_field(..., TextState) -> bool
-ui_list(..., SelectState) -> bool
+UiLabel / UiSeparator / UiProgress
+UiButton(...) -> bool                    // clicked
+UiToggle / UiFoldout (..., BoolState) -> bool
+UiIntSlider (..., IntState) -> bool
+UiFloatSlider(..., FloatState) -> bool
+UiTextField(..., TextState) -> bool
+UiList(..., SelectState) -> bool
 
-easiest_demo() / easiest_demo_sized(w,h) -> DemoState
-demo_declare(ds)
-run_demo(path) / run_demo_sized(path,w,h) -> DemoStats
+EasiestDemo() / EasiestDemoSized(w,h) -> DemoState
+DemoDeclare(ds)
+RunDemo(path) / RunDemoSized(path,w,h) -> DemoStats
 ```
 
 Control functions write their result into the explicit `*State` object **and**
@@ -86,21 +90,21 @@ return `true` when the value changed. Buttons return `clicked` directly.
 - **Explicit context**: `EditorUI` holds scratch — `batch.BatchBuilder` (reused),
   `rect_ids`/`rects` (previous-frame layout cache for hit testing), `declared`
   (this frame's control ids), `order` (z-sorted window indices), a `PanelLayout`,
-  focus/event/pointer scalars and counters. Lists are `clear()`ed and refilled,
+  focus/event/pointer scalars and counters. Lists are cleared with `Clear()` and refilled,
   never reallocated per steady frame.
-- **Resize**: `begin_frame` compares `frame.w/h` with the cached size. On change
+- **Resize**: `BeginFrame` compares `frame.w/h` with the cached size. On change
   it rebuilds `layout.PanelLayout`, clears the hit-test cache and rebinds
   panel-bound windows. `rebuilds` in stats counts these events.
-- **Hit testing**: `event.dispatch(pointer, rect_ids, rects)` is called from
-  `ui_input_pointer` against the **previous frame's** cached rects. Stable ids
+- **Hit testing**: `event.Dispatch(pointer, rect_ids, rects)` is called from
+  `UiInputPointer` against the **previous frame's** cached rects. Stable ids
   keep this valid; no event is generated for a control that was not declared on
   the preceding frame. Declare controls back-to-front in z order so the topmost
   window wins (dispatch walks the list in reverse).
-- **z order**: `windows_register` assigns increasing `z`; `windows_focus`
-  promotes to a fresh top `z`. `begin_frame` selection-sorts visible windows by
+- **z order**: `WindowsRegister` assigns increasing `z`; `WindowsFocus`
+  promotes to a fresh top `z`. `BeginFrame` selection-sorts visible windows by
   `z` ascending and feeds their background quads first. Deterministic; ties
   never occur because `z` is monotonic.
-- **Layout.wang read-only**: `ui_bind_panel` copies `layout.layout_panel(...)`
+- **Layout.wang read-only**: `UiBindPanel` copies `layout.LayoutPanel(...)`
   into the window rect. No `layout_*` mutator is called; panel rects are never
   written by EditorUI.
 - **Events**: `event.UiEvent` is consumed read-only. Supported kinds:
@@ -116,7 +120,7 @@ return `true` when the value changed. Buttons return `clicked` directly.
   capped by `max_len`; the text field writes the updated string into
   `TextState.text`.
 - **Sliders**: values clamp to `[lo,hi]`; a reversed range is swapped and
-  counted as rejected; pointer drags clamp `t` to `[0,1]` via `bmath.clampf`.
+  counted as rejected; pointer drags clamp `t` to `[0,1]` via `bmath.Clampf`.
 
 ## Verification (local only, no CI)
 
@@ -128,15 +132,15 @@ $w = Get-Wang
 & $w test tests\EditorUi.test.wang -j 1 --native
 ```
 
-`run_demo_sized` exists so the interpreter suite can prove determinism on a
-48x32 frame: `image.frame_hash` is linear in RGB bytes and the default 320x180
+`RunDemoSized` exists so the interpreter suite can prove determinism on a
+48x32 frame: `image.FrameHash` is linear in RGB bytes and the default 320x180
 demo costs minutes under the interpreter (~0.33 M ops/s). The default
-`run_demo()` / `easiest_demo()` keep the showcase size.
+`RunDemo()` / `EasiestDemo()` keep the showcase size.
 
 Test coverage: registration/dedup + unknown-op rejection, button hit/click
 (pointer + external UiEvent), slider clamp/nudge/reversed-range rejection,
 text ASCII subset + backspace + rejection, z-order promotion + hidden skip +
-topmost click, resize rebuild + cache clear, double-run `image.frame_hash`
+topmost click, resize rebuild + cache clear, double-run `image.FrameHash`
 equality, out-of-range input rejection. Each test prints a one-line evidence
 string.
 

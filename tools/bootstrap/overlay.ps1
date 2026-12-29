@@ -31,6 +31,12 @@ function Add-BeOverlayFile($State,[string]$File,[switch]$Gui) {
     $shadow=$hash
     if (!$Gui -and $item.Name -ceq 'wang.toml') {
         $body=$State.Utf8.GetString($bytes)
+        # Match Full's local Spine2D binding in the private source mirror.
+        # Resolve the SDK only if this entry actually imports it.
+        if ($rel -cin 'editor/wang.toml','wang.toml') {
+            $sdk=if ($rel -ceq 'editor/wang.toml') {'../packages/BlackEngine-Spine2D'} else {'packages/BlackEngine-Spine2D'}
+            $body=$body.Replace('spine2d = { git = "https://github.com/neko233-com/BlackEngine-Spine2D", branch = "main" }',('spine2d = { path = "'+$sdk+'" }'))
+        }
         if ($File -ceq $State.Manifest -or $body -cmatch '(?m)\bgit\s*=') {
             # A relative import can cross another GUI package (e.g. the
             # skinned mesh module). Only the exact same locked identity may
@@ -45,9 +51,9 @@ function Add-BeOverlayFile($State,[string]$File,[switch]$Gui) {
             $body=ConvertTo-BeGuiPath -Manifest $body -Path '../gui'
             $body=$body.Replace('gui = { path = "../gui" }',('gui = { path = "'+$path+'" }'))
             if ($body -cmatch '(?m)\bgit\s*=') { throw "Unexpected Git binding in offline GUI closure: $File" }
-            $bytes=$State.Utf8.GetBytes($body)
-            $shadow=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
         }
+        $bytes=$State.Utf8.GetBytes($body)
+        $shadow=[Convert]::ToHexStringLower([Security.Cryptography.SHA256]::HashData($bytes))
     }
     [IO.File]::WriteAllBytes($dest,$bytes)
     $record=[pscustomobject]@{File=$File;Path=$dest;Original=$hash;Shadow=$shadow}

@@ -1,0 +1,257 @@
+// The editor consumes provider capabilities, never parses a VCS command's
+// console format. Indices in visible[] refer to the last status snapshot.
+@Version("1")
+
+pub fn Field(obj:json,key:string)->string{
+    if(Json.Type(obj)!="object"){return "";}
+    const value=Json.Get(obj,key);
+    if(Json.Type(value)!="string"){return "";}
+    return Json.AsString(value);
+}
+pub fn Flag(obj:json,key:string)->bool{
+    if(Json.Type(obj)!="object"){return false;}
+    const value=Json.Get(obj,key);
+    return Json.Type(value)=="bool" && Json.AsBool(value);
+}
+fn Count(obj:json,key:string)->int64{
+    const value=Json.Get(obj,key);
+    if(Json.Type(value)=="int"){return Math.Imax(0,Json.AsI64(value));}
+    return 0;
+}
+pub fn At(rows:json,i:int32)->json{return Json.Get(rows,"["+ToString(i)+"]");}
+pub fn Size(rows:json)->int32{if(Json.Type(rows)=="array"){return Json.Len(rows);}return 0;}
+pub fn Leaf(path:string)->string{
+    const parts=path.Split("/");return parts.Get(parts.Len()-1);
+}
+pub fn Short(id:string)->string{return id.Substr(0,Math.Imin(8,id.Len()) as int32);}
+
+pub class Change {
+    path:string;file:string;parent:string;match:string;state:string;
+    staged:bool;modified:bool;conflict:bool;
+    pub fn In(category:string)->bool{
+        if(category=="all"){return true;}
+        if(category=="conflicts"){return self.conflict;}
+        if(category=="staged"){return self.staged && !self.conflict;}
+        return category=="working" && self.modified && !self.conflict;
+    }
+    pub fn Scope(prefer:string)->string{
+        if(self.conflict){return "conflict";}
+        if(self.staged && (!self.modified || prefer=="staged")){return "staged";}
+        return "working";
+    }
+}
+
+pub class Snapshot {
+    ready:bool;initialized:bool;merging:bool;skipped:int64;provider:string;name:string;providers:List<string>;
+    branch:string;branches:List<string>;branchesTruncated:bool;head:string;upstream:string;token:string;ahead:int64;behind:int64;
+    actions:List<string>;files:List<Change>;working:int32;staged:int32;conflicts:int32;
+    visible:List<int32>;category:string;query:string;selected:int32;first:int32;
+
+    pub fn Supports(action:string)->bool{return self.ready && self.actions.Contains(action);}
+    pub fn CountFor(category:string)->int32{
+        if(category=="staged"){return self.staged;}
+        if(category=="working"){return self.working;}
+        if(category=="conflicts"){return self.conflicts;}
+        return self.files.Len();
+    }
+    pub fn Deselect(){self.selected= -1;}
+    pub fn Path()->string{
+        if(self.selected<0 || self.selected>=self.visible.Len()){return "";}
+        return self.files.Get(self.visible.Get(self.selected)).path;
+    }
+    pub fn Scope(prefer:string)->string{
+        if(self.selected<0 || self.selected>=self.visible.Len()){return "";}
+        return self.files.Get(self.visible.Get(self.selected)).Scope(prefer);
+    }
+    pub fn Can(action:string,scope:string)->bool{
+        if(action=="status"){return true;}
+        if(!self.Supports(action)){return false;}
+        if(action=="init"){return !self.initialized && self.providers.Len()>0;}
+        if(!self.initialized){return false;}
+        if(action=="commit"){return (self.staged>0 || self.merging) && self.conflicts==0 && self.skipped==0;}
+        if(action=="merge"){return self.conflicts==0 && !self.merging && self.skipped==0;}
+        if(action=="push"){return self.conflicts==0 && !self.merging;}
+        if(action=="history" || action=="fetch"){return true;}
+        if(self.selected<0 || self.selected>=self.visible.Len()){return false;}
+        const row=self.files.Get(self.visible.Get(self.selected));
+        if(action=="preview" || action=="resolve"){return row.conflict;}
+        if(row.conflict){return false;}
+        if(action=="diff"){return (scope=="working" && row.modified) || (scope=="staged" && row.staged);}
+        if(action=="stage"){return scope=="working" && row.modified;}
+        return action=="unstage" && scope=="staged" && row.staged;
+    }
+    pub fn Reveal(rows:int32){
+        const n=Math.Imax(1,rows) as int32;
+        if(self.selected<self.first){self.first=self.selected;}
+        if(self.selected>=self.first+n){self.first=self.selected-n+1;}
+        self.Scroll(0,n);
+    }
+    pub fn Scroll(lines:int64,rows:int32){
+        self.first=Math.Imax(0,Math.Imin(self.first+lines,self.visible.Len()-Math.Imax(1,rows))) as int32;
+    }
+    pub fn Select(index:int32,rows:int32)->bool{
+        if(index<0 || index>=self.visible.Len()){return false;}
+        self.selected=index;self.Reveal(rows);return true;
+    }
+    fn Rebuild(path:string,rows:int32){
+        self.visible.Clear();self.selected= -1;
+        const query=self.query.Trim().ToLower();
+        for i in 0..self.files.Len(){
+            const item=self.files.Get(i as int32);
+            if(!item.In(self.category) || (query!="" && !item.match.Contains(query))){continue;}
+            if(item.path==path){self.selected=self.visible.Len();}
+            self.visible.Push(i as int32);
+        }
+        if(self.selected<0){self.first=0;}
+        self.Reveal(rows);
+    }
+    pub fn Filter(category:string,query:string,rows:int32){
+        if(category!="all" && category!="working" && category!="staged" && category!="conflicts"){return;}
+        const path=self.Path();self.category=category;self.query=query;
+        self.Rebuild(path,rows);
+    }
+    // Preserve selection by the provider's exact path since a refresh can
+    // reorder rows or remove a file. Never silently target a different file.
+    pub fn Load(report:json,rows:int32){
+        const path=self.Path();
+        self.ready=Flag(report,"ok");
+        self.initialized=self.ready && Flag(report,"initialized");
+        self.merging=Flag(report,"merging");self.skipped=Count(report,"skipped");
+        self.provider=Field(report,"provider");self.name=Field(report,"providerName");
+        if(self.name==""){self.name=self.provider;}
+        self.branch=Field(report,"branch");self.head=Field(report,"head");
+        self.branches.Clear();self.branchesTruncated=Flag(report,"branchesTruncated");
+        const branches=Json.Get(report,"branches");
+        for i in 0..Size(branches){
+            const item=At(branches,i as int32);
+            if(Json.Type(item)=="string"){
+                const name=Json.AsString(item);
+                if(name!="" && name!=self.branch && self.branches.Len()<100){self.branches.Push(name);}
+            }
+        }
+        self.token=Field(report,"token");self.upstream=Field(report,"upstream");
+        self.ahead=Count(report,"ahead");self.behind=Count(report,"behind");
+        self.actions.Clear();self.providers.Clear();self.files.Clear();
+        self.staged=0;self.working=0;self.conflicts=0;
+        const caps=Json.Get(report,"capabilities");
+        for i in 0..Size(caps){
+            const cap=At(caps,i as int32);
+            if(Json.Type(cap)=="string"){self.actions.Push(Json.AsString(cap));}
+        }
+        const providers=Json.Get(report,"providers");
+        for i in 0..Size(providers){
+            const p=At(providers,i as int32);
+            if(Json.Type(p)=="string" && Json.AsString(p)!=""){self.providers.Push(Json.AsString(p));}
+        }
+        const changes=Json.Get(report,"paths");
+        if(self.initialized){
+            for i in 0..Size(changes){
+                const row=At(changes,i as int32);const file=Field(row,"path");
+                if(file==""){continue;}
+                const leaf=Leaf(file);var parent="";
+                if(file.Len()>leaf.Len()){parent=file.Substr(0,file.Len()-leaf.Len()-1);}
+                const conflict=Flag(row,"conflict");
+                const staged=!conflict && Flag(row,"staged");const modified=!conflict && Flag(row,"modified");
+                if(conflict){self.conflicts+=1;}
+                if(staged){self.staged+=1;}
+                if(modified){self.working+=1;}
+                self.files.Push(new Change{path:file,file:leaf,parent:parent,match:file.ToLower(),state:Field(row,"state"),
+                    staged:staged,modified:modified,conflict:conflict});
+            }
+        }
+        self.Rebuild(path,rows);
+    }
+}
+pub fn New()->Snapshot{
+    return new Snapshot{ready:false,initialized:false,merging:false,skipped:0,provider:"",name:"",providers:List.New(),
+        branch:"",branches:List.New(),branchesTruncated:false,head:"",upstream:"",token:"",ahead:0,behind:0,actions:List.New(),files:List.New(),
+        working:0,staged:0,conflicts:0,visible:List.New(),category:"all",query:"",selected: -1,first:0};
+}
+
+// Parse only the line numbers in standard unified hunks. Other lines remain
+// legible metadata, including truncated and binary provider diagnostics.
+fn Number(value:string,sign:string)->int64{
+    if(!value.StartsWith(sign)){return -1;}
+    const range=value.Split(",").Get(0);
+    if(range.Len()<2 || range.Len()>10){return -1;}
+    var n:int64=0;
+    for i in 1..range.Len(){
+        const digit="0123456789".IndexOf(range.Substr(i as int32,1));
+        if(digit<0){return -1;}
+        n=n*10+digit;
+    }
+    return n;
+}
+pub class Line { kind:string;left:int64;right:int64;text:string; }
+pub class Patch {
+    lines:List<Line>;hunks:List<int32>;added:int32;removed:int32;longest:int32;
+    first:int32;column:int32;atHunk:int32;binary:bool;truncated:bool;ready:bool;
+    pub fn Clear(){
+        self.lines.Clear();self.hunks.Clear();self.added=0;self.removed=0;self.longest=0;
+        self.first=0;self.column=0;self.atHunk= -1;self.binary=false;self.truncated=false;self.ready=false;
+    }
+    pub fn Load(data:json){
+        self.Clear();self.ready=Flag(data,"ok");
+        self.binary=Flag(data,"binary");self.truncated=Flag(data,"truncated");
+        if(self.binary || !self.ready){return;}
+        const diff=Field(data,"diff").Replace("\r\n","\n");
+        var left:int64= -1;var right:int64= -1;
+        for line in diff.Split("\n"){
+            if(self.lines.Len()>=16000){self.truncated=true;break;}
+            if(line==""){continue;}
+            var kind="meta";var value=line;var a:int64= -1;var b:int64= -1;
+            if(line.StartsWith("@@ ")){
+                const parts=line.Split(" ");
+                if(parts.Len()>=4 && parts.Get(3)=="@@"){
+                    left=Number(parts.Get(1),"-");right=Number(parts.Get(2),"+");
+                }else{left= -1;right= -1;}
+                if(left>=0 && right>=0){
+                    self.hunks.Push(self.lines.Len());kind="hunk";
+                }
+            }else if(line.StartsWith("diff --")){
+                left= -1;right= -1;
+            }else if(left>=0 && right>=0){
+                if(line.StartsWith("+")){kind="add";b=right;right+=1;self.added+=1;}
+                else if(line.StartsWith("-")){kind="del";a=left;left+=1;self.removed+=1;}
+                else if(line.StartsWith(" ")){kind="same";a=left;b=right;left+=1;right+=1;}
+                if(kind!="meta"){value=line.Substr(1,line.Len()-1);}
+            }
+            // Paths, scope and object IDs already have their own header.
+            if(kind=="meta" && (line.StartsWith("diff --") || line.StartsWith("index ") || line.StartsWith("--- ") || line.StartsWith("+++ "))){continue;}
+            value=value.Replace("\t","    ");
+            self.longest=Math.Imax(self.longest,value.Len()) as int32;
+            self.lines.Push(new Line{kind:kind,left:a,right:b,text:value});
+        }
+    }
+    pub fn Scroll(delta:int64,rows:int32){
+        if(delta!=0){self.atHunk= -1;}
+        self.first=Math.Imax(0,Math.Imin(self.first+delta,self.lines.Len()-Math.Imax(1,rows))) as int32;
+    }
+    pub fn Pan(delta:int64,columns:int32){
+        self.column=Math.Imax(0,Math.Imin(self.column+delta,self.longest-Math.Imax(1,columns))) as int32;
+    }
+    pub fn Jump(next:bool,rows:int32){
+        if(self.hunks.Len()==0){return;}
+        // Consecutive hunks can share the same clamped viewport at the end
+        // of a file. Keep the hunk cursor independent of the scroll offset.
+        const n=self.hunks.Len();
+        if(self.atHunk>=0){
+            if(next){self.atHunk=(self.atHunk+1)%n;}
+            else{self.atHunk=(self.atHunk+n-1)%n;}
+        }else if(next){
+            self.atHunk=0;
+            for i in 0..n{if(self.hunks.Get(i as int32)>self.first){self.atHunk=i as int32;break;}}
+        }else{
+            self.atHunk=n-1;
+            for i in 0..n{
+                if(self.hunks.Get(i as int32)>=self.first){break;}
+                self.atHunk=i as int32;
+            }
+        }
+        self.first=self.hunks.Get(self.atHunk);self.Scroll(0,rows);
+    }
+}
+pub fn Empty()->Patch{
+    return new Patch{lines:List.New(),hunks:List.New(),added:0,removed:0,longest:0,
+        first:0,column:0,atHunk: -1,binary:false,truncated:false,ready:false};
+}

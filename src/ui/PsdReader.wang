@@ -1,0 +1,903 @@
+// Native PSD v1 layer reader. No files, plugins, scripts or external assets.
+// All offsets are big-endian and bounded by their immediate enclosing block.
+// Layers keep document coordinates (including negative origins) and straight
+// RGBA8. Layer opacity and raster masks are baked into alpha. Group masks
+// and clipping stacks share coverage across overlapping siblings.
+import binary;
+import utf8;
+import "PsdText.wang" as typography;
+import "PsdEffects.wang" as rasterFx;
+@Version("1")
+
+pub fn NewStyle()->typography.Style{return typography.New();}
+pub fn Style(layer:Layer,scale:int64)->string{return typography.Base(layer.style,scale);}
+pub fn Color(layer:Layer)->string{return typography.Color(layer.style);}
+pub fn Extras(layer:Layer,scale:int64)->string{return typography.Extras(layer.style,scale);}
+
+// A mask has its own scanline width and height, independent of the layer.
+class Raster {
+    w:int64;h:int64;stride:int32;rgba:bytes;
+    fn Plane(data:bytes,at:int32,end:int32,channel:int32)->string{
+        const size=(self.w*self.h) as int32;
+        if(at==end && size==0){return "";}
+        if(end-at<2){return "truncated channel";}
+        const code=binary.read_be(data,at,2);const start=at+2;
+        if(code==0){
+            if(end-start!=size){return "invalid raw channel length";}
+            for i in 0..size{self.rgba[i*self.stride+channel]=data[start+i];}
+            return "";
+        }
+        if(code!=1){return "unsupported channel compression (expected RAW or PackBits)";}
+        const rows=self.h as int32;const width=self.w as int32;
+        if(rows*2>end-start){return "truncated PackBits row lengths";}
+        var p=start+2*rows;
+        for row in 0..rows{
+            const n=binary.read_be(data,start+row*2,2) as int32;
+            if(n>end-p){return "truncated PackBits row";}
+            const stop=p+n;var x:int32=0;
+            while(p<stop){
+                const token=data[p] as int32;p+=1;
+                if(token==128){continue;}
+                if(token<128){
+                    const count=token+1;
+                    if(count>stop-p || count>width-x){return "invalid PackBits literal";}
+                    for j in 0..count{self.rgba[(row*width+x+j)*self.stride+channel]=data[p+j];}
+                    p+=count;x+=count;
+                }else{
+                    const count=257-token;
+                    if(p>=stop || count>width-x){return "invalid PackBits repeat";}
+                    const value=data[p];p+=1;
+                    for j in 0..count{self.rgba[(row*width+x+j)*self.stride+channel]=value;}
+                    x+=count;
+                }
+            }
+            if(x!=width){return "PackBits row shorter than layer";}
+        }
+        if(p!=end){return "trailing PackBits bytes";}
+        return "";
+    }
+}
+
+pub class Layer {
+    id:int64;parent:int32;name:string;group:bool;text:string;
+    persistent:bool;masked:bool;style:typography.Style;
+    x:int64;y:int64;w:int64;h:int64;visible:bool;opacity:int64;rgba:bytes;
+
+    fn Alpha(hasAlpha:bool){
+        if(hasAlpha && self.opacity==255){return;}
+        for i in 0..(self.rgba.Len()/4){
+            const at=i*4+3;
+            if(hasAlpha){self.rgba[at]=((self.rgba[at]*self.opacity+127)/255) as int32;}
+            else{self.rgba[at]=self.opacity as int32;}
+        }
+    }
+    fn ApplyMask(mask:Mask){
+        for y in 0..self.h{
+            var at=((y*self.w)*4+3) as int32;
+            for x in 0..self.w{
+                const a=self.rgba[at];
+                if(a!=0){
+                    const v=(a*mask.Sample(self.x+x,self.y+y)+127)/255;
+                    if(v!=a){self.rgba[at]=v;self.masked=true;}
+                }
+                at+=4;
+            }
+        }
+    }
+    // Convert a mask on a composite to independent source-over planes.
+    // If a top source has alpha a and the remaining mask is m, the
+    // emitted alpha is a*m. Its backdrop receives m*(1-a)/(1-a*m).
+    // Multiplying every sibling by m would incorrectly accumulate opacity.
+    fn Transfer(cover:Coverage,visible:bool){
+        for y in 0..self.h{
+            var at=(y*self.w*4+3) as int32;
+            for x in 0..self.w{
+                const a=self.rgba[at];
+                if(a!=0){
+                    const index=cover.Index(self.x+x,self.y+y);
+                    var m:int32=0;if(index>=0){m=cover.data[index];}
+                    if(m!=255){
+                        const v=(a*m+127)/255;
+                        if(v!=a){self.rgba[at]=v;self.masked=true;}
+                        if(m>0 && visible){cover.Consume(index,m,a);}
+                    }
+                }
+                at+=4;
+            }
+        }
+    }
+    fn Include(child:Layer){
+        if(child.w==0 || child.h==0){return;}
+        if(self.w==0 || self.h==0){
+            self.x=child.x;self.y=child.y;self.w=child.w;self.h=child.h;return;
+        }
+        const right=Math.Imax(self.x+self.w,child.x+child.w);
+        const bottom=Math.Imax(self.y+self.h,child.y+child.h);
+        self.x=Math.Imin(self.x,child.x);self.y=Math.Imin(self.y,child.y);
+        self.w=right-self.x;self.h=bottom-self.y;
+    }
+}
+
+pub class Document {error:string;width:int64;height:int64;layers:List<Layer>;}
+fn Empty(reason:string)->Document{
+    return new Document{error:reason,width:0,height:0,layers:List.New()};
+}
+// A fractional box has a uniform interior plus two weighted endpoints.
+// Rolling sums keep each pass linear even for very large feather radii.
+class MaskBlur {
+    w:int32;h:int32;radius:int32;weight:int64;outside:int32;
+    source:bytes;scratch:bytes;
+    fn Pass(horizontal:bool){
+        var input=self.source;var output=self.scratch;
+        var lines=self.h;var length=self.w;var stride:int32=1;var step=self.w;
+        if(!horizontal){
+            input=self.scratch;output=self.source;
+            lines=self.w;length=self.h;stride=self.w;step=1;
+        }
+        const r=self.radius;const n=Math.Imin(r,length) as int32;
+        const count=((2*r-1) as int64)*65536+2*self.weight;
+        for line in 0..lines{
+            var pos=line*step;var sum=(2*r-1-n)*self.outside;
+            for j in 0..n{sum+=input[pos+j*stride];}
+            for i in 0..length{
+                var left=self.outside;var right=self.outside;var drop=self.outside;
+                if(i>=r){left=input[pos-r*stride];}
+                if(i+r<length){right=input[pos+r*stride];}
+                if(i+1>=r){drop=input[pos-(r-1)*stride];}
+                const value=(sum as int64)*65536+(left+right)*self.weight;
+                output[pos]=((value+count/2)/count) as int32;
+                sum+=right-drop;pos+=stride;
+            }
+        }
+    }
+}
+class Mask {
+    x:int64;y:int64;pixels:Raster;flags:int32;outside:int32;density:int32;feather:float64;
+    fn Rendered()->bool{return self.flags/8%2==1;}
+    fn Active()->bool{return self.flags/2%2==0 && self.density!=0;}
+    fn Soften(layer:Layer,budget:int64)->int64{
+        const p=self.pixels;
+        if(self.feather==0.0 || p.w==0 || p.h==0 || layer.w==0 || layer.h==0){return 0;}
+        // Three separable boxes approximate a Gaussian with sigma equal to
+        // the PSD radius. Match the variance even for a fractional radius.
+        const variance=self.feather*self.feather;
+        const r=Math.Imax(1,Math.Ceil((Math.Sqrt(4.0*variance+1.0)-1.0)/2.0) as int64);
+        const f=r as float64;
+        const weight=Math.Round(65536.0*(2.0*f-1.0)*(variance-f*(f-1.0))/(6.0*f*f-2.0*variance)) as int64;
+        const halo=r*3;
+        // Intersect the two *expanded* bounds in document space. Pixels
+        // outside the stored mask use its default value, even beyond the
+        // document edge. A mask just outside a layer can still soften it.
+        const x=Math.Imax(layer.x,self.x)-halo;const y=Math.Imax(layer.y,self.y)-halo;
+        const right=Math.Imin(layer.x+layer.w,self.x+p.w)+halo;
+        const bottom=Math.Imin(layer.y+layer.h,self.y+p.h)+halo;
+        const w=right-x;const h=bottom-y;
+        if(w<=halo || h<=halo){return 0;}
+        const size=w*h;
+        if(size>16777216 || size*7>budget){return -1;}
+        const blur=new MaskBlur{w:w as int32,h:h as int32,radius:r as int32,weight:weight,
+            outside:self.outside,source:Bytes.New(size as int32),scratch:Bytes.New(size as int32)};
+        for row in 0..h{
+            const v=row+y-self.y;
+            for col in 0..w{
+                const u=col+x-self.x;var value=self.outside;
+                if(u>=0 && u<p.w && v>=0 && v<p.h){value=p.rgba[(v*p.w+u) as int32];}
+                blur.source[(row*w+col) as int32]=value;
+            }
+        }
+        for pass in 0..3{blur.Pass(true);blur.Pass(false);}
+        self.x=x;self.y=y;p.w=w;p.h=h;p.rgba=blur.source;
+        return size*7;
+    }
+    fn Sample(x:int64,y:int64)->int32{
+        const u=x-self.x;const v=y-self.y;const p=self.pixels;
+        var value=self.outside;
+        if(u>=0 && u<p.w && v>=0 && v<p.h){value=p.rgba[(v*p.w+u) as int32];}
+        if(self.flags/4%2==1){value=255-value;}
+        return 255-((255-value)*self.density+127)/255;
+    }
+}
+fn BlankMask()->Mask{
+    return new Mask{x:0,y:0,pixels:new Raster{w:0,h:0,stride:1,rgba:Bytes.New(0)},
+        flags:2,outside:255,density:255,feather:0.0};
+}
+class Coverage {
+    x:int64;y:int64;w:int64;h:int64;data:bytes;
+    fn Index(x:int64,y:int64)->int32{
+        const dx=x-self.x;const dy=y-self.y;
+        if(dx<0 || dy<0 || dx>=self.w || dy>=self.h){return -1;}
+        return (dy*self.w+dx) as int32;
+    }
+    fn Fill(mask:Mask){
+        for y in 0..self.h{
+            for x in 0..self.w{self.data[(y*self.w+x) as int32]=mask.Sample(self.x+x,self.y+y);}
+        }
+    }
+    fn Add(layer:Layer){
+        for y in 0..layer.h{
+            var at=self.Index(layer.x,layer.y+y);
+            var src=(y*layer.w*4+3) as int32;
+            for x in 0..layer.w{
+                const a=layer.rgba[src];
+                self.data[at]=a+((255-a)*self.data[at]+127)/255;
+                at+=1;src+=4;
+            }
+        }
+    }
+    fn Consume(index:int32,m:int32,a:int32){
+        const d=65025-a*m;
+        self.data[index]=(m*(255-a)*255+d/2)/d;
+    }
+    fn Residual(original:bytes){
+        for i in 0..self.data.Len(){
+            const old=original[i];
+            if(self.data[i]==old){self.data[i]=255;}
+            else{self.data[i]=(255*self.data[i]+old/2)/old;}
+        }
+    }
+}
+fn Cover(layer:Layer)->Coverage{
+    return new Coverage{x:layer.x,y:layer.y,w:layer.w,h:layer.h,data:Bytes.New((layer.w*layer.h) as int32)};
+}
+class Record {
+    layer:Layer;section:int64;channels:List<int32>;sizes:List<int32>;
+    mask:Mask;real:Mask;clipped:bool;
+}
+
+class Effect {
+    kind:string;enabled:bool;present:bool;approx:bool;solid:bool;global:bool;conceal:bool;
+    color:int64;alpha:float64;size:float64;distance:float64;angle:float64;blur:float64;
+}
+
+class Reader {
+    data:bytes;at:int32;end:int32;error:string;total:int64;channelBytes:int64;
+    records:List<Record>;doc:Document;ids:Map<int64,bool>;
+    order:List<int32>;masks:int64;work:int64;
+    values:int64;engineBytes:int64;light:int64;showEffects:bool;
+    fn Fail(message:string)->bool{
+        if(self.error==""){self.error="PSD at byte "+ToString(self.at)+" - "+message;}
+        return false;
+    }
+    fn Need(n:int64)->bool{
+        if(self.error!=""){return false;}
+        if(n<0 || n>self.end-self.at){return self.Fail("truncated section");}
+        return true;
+    }
+    fn Skip(n:int64)->bool{
+        if(!self.Need(n)){return false;}
+        self.at+=n as int32;return true;
+    }
+    fn U(n:int32)->int64{
+        if(!self.Need(n)){return 0;}
+        const value=binary.read_be(self.data,self.at,n);self.at+=n;return value;
+    }
+    fn Signed(n:int32)->int64{
+        if(!self.Need(n)){return 0;}
+        const value=binary.read_signed_be(self.data,self.at,n);self.at+=n;return value;
+    }
+    // Check the binary64 exponent before performing any ordered comparison.
+    // Wang traps when a NaN is ordered. Negative finite values are valid.
+    fn Float(field:string)->float64{
+        const bits=self.Signed(8) as uint64;
+        if(bits<0x7ff0000000000000 || (bits>=0x8000000000000000 && bits<0xfff0000000000000)){
+            return Math.Float64FromBits(bits);
+        }
+        self.Fail("invalid "+field);return 0.0;
+    }
+    fn Tag()->string{
+        if(!self.Need(4)){return "";}
+        const start=self.at;
+        for i in 0..4{
+            const b=self.data[start+i];if(b<32 || b>126){self.Fail("invalid type code");return "";}
+        }
+        self.at+=4;return Bytes.SnapshotUtf8Window(self.data,start,self.at);
+    }
+    fn Limit()->bool{
+        const n=self.U(4);if(!self.Need(n)){return false;}
+        self.end=self.at+(n as int32);return true;
+    }
+    fn Padding()->bool{
+        if(self.end-self.at>3){return self.Fail("unexpected trailing section data");}
+        while(self.at<self.end && self.error==""){if(self.U(1)!=0){return self.Fail("invalid padding");}}
+        return self.error=="";
+    }
+    fn Unicode(field:string)->string{
+        const units=self.U(4);
+        if(units>1024 || !self.Need(2*units)){self.Fail("invalid Unicode "+field+" length");return "";}
+        var length=(units*2) as int32;
+        // Some exporters include the trailing NUL in the UTF-16 unit count.
+        if(length>=2 && binary.read_be(self.data,self.at+length-2,2)==0){length-=2;}
+        const value=utf8.from_utf16_be(self.data,self.at,length,4096);
+        if(!value.ok){self.Fail("invalid UTF-16 "+field);return "";}
+        self.at+=(units*2) as int32;
+        return value.data.AsString();
+    }
+    // Adobe Photoshop File Formats Specification, Type tool object setting
+    // and Descriptor structure. A zero-length class/key ID means four bytes.
+    fn Key()->string{
+        const n=self.U(4);
+        if(n==0 || n==4){return self.Tag();}
+        if(n>256 || !self.Need(n)){self.Fail("invalid TySh key length");return "";}
+        const start=self.at;
+        for i in 0..n{
+            const c=self.data[self.at];self.at+=1;
+            if(c<32 || c>126){self.Fail("non-ASCII TySh key");return "";}
+        }
+        return Bytes.SnapshotUtf8Window(self.data,start,self.at);
+    }
+    fn Items()->int32{
+        const n=self.U(4);
+        if(n>1024 || self.values+n>65536){self.Fail("TySh descriptor budget exceeded");return 0;}
+        self.values+=n;return n as int32;
+    }
+    fn Value(kind:string,depth:int32)->bool{
+        if(depth>8){return self.Fail("TySh nesting limit");}
+        if(kind=="Objc" || kind=="GlbO"){return self.Descriptor("",depth,-1,1.0);}
+        if(kind=="VlLs"){
+            const n=self.Items();
+            for i in 0..n{const tag=self.Tag();if(!self.Value(tag,depth+1)){return false;}}
+            return self.error=="";
+        }
+        if(kind=="enum"){self.Key();self.Key();return self.error=="";}
+        if(kind=="TEXT"){self.Unicode("descriptor string");return self.error=="";}
+        if(kind=="type" || kind=="GlbC"){self.Unicode("class");self.Key();return self.error=="";}
+        if(kind=="long"){return self.Skip(4);}
+        if(kind=="comp" || kind=="doub"){return self.Skip(8);}
+        if(kind=="UntF"){return self.Skip(12);}
+        if(kind=="bool"){
+            if(self.U(1)>1){return self.Fail("invalid TySh boolean");}
+            return self.error=="";
+        }
+        // Only top-level TxLr.EngineData is a style dictionary. Other raw
+        // data may contain misleading text tokens or file references.
+        if(kind=="tdta" || kind=="alis"){return self.Skip(self.U(4));}
+        return self.Fail("unsupported TySh descriptor type "+kind);
+    }
+    fn Descriptor(expected:string,depth:int32,index:int32,yy:float64)->bool{
+        self.Unicode("descriptor name");const id=self.Key();
+        if(expected!="" && expected!=id){return self.Fail("unsupported TySh class "+id);}
+        const n=self.Items();var found=false;var start:int32= -1;var length:int32=0;
+        for j in 0..n{
+            const field=self.Key();const kind=self.Tag();if(self.error!=""){return false;}
+            if(expected=="TxLr" && field=="Txt "){
+                if(found || kind!="TEXT"){return self.Fail("invalid or duplicate TySh Txt field");}
+                const value=self.Unicode("TySh text");
+                if(value==""){return self.Fail("empty TySh text");}
+                self.records.Get(index).layer.text=value;found=true;
+            }else if(expected=="TxLr" && field=="EngineData"){
+                if(kind!="tdta" || start>=0){return self.Fail("invalid or duplicate TySh EngineData");}
+                const size=self.U(4);start=self.at;
+                if(!self.Skip(size)){return false;}
+                self.engineBytes+=size;
+                if(self.engineBytes>33554432){return self.Fail("TySh EngineData budget exceeded");}
+                length=size as int32;
+            }else if((expected=="TxLr" && field=="Ornt") || (expected=="warp" && field=="warpStyle")){
+                if(kind!="enum"){return self.Fail("invalid TySh enumeration");}
+                const key=self.Key();const value=self.Key();
+                if(key!=field || (field=="Ornt" && value!="Hrzn") || (field=="warpStyle" && value!="warpNone")){
+                    return self.Fail("unsupported TySh orientation or warp");
+                }
+            }else if(!self.Value(kind,depth+1)){return false;}
+        }
+        if(expected=="TxLr" && !found){return self.Fail("missing TySh Txt field");}
+        if(expected=="TxLr"){
+            const layer=self.records.Get(index).layer;
+            if(start>=0){
+                const parsed=typography.Parse(self.data,start,length,layer.text,yy);
+                layer.style.runs=parsed.runs;layer.style.align=parsed.align;layer.style.lineHeight=parsed.lineHeight;
+                if(parsed.warning!=""){layer.style.Warn(parsed.warning);}
+            }
+            layer.text=layer.text.Replace("\r\n","\n").Replace("\r","\n");
+        }
+        return self.error=="";
+    }
+    fn TypeLayer(index:int32)->bool{
+        if(self.end-self.at>16777216){return self.Fail("oversized TySh block");}
+        if(self.U(2)!=1){return self.Fail("unsupported TySh version");}
+        var yy=1.0;
+        for i in 0..6{
+            const v=self.Float("TySh transform");
+            if(i==3){yy=v;}
+            if(!(Math.Abs(v)<=2147483648.0) || ((i==1 || i==2) && Math.Abs(v)>0.00000001) ||
+               ((i==0 || i==3) && v<=0.0)){return self.Fail("unsupported TySh transform");}
+        }
+        if(self.U(2)!=50 || self.U(4)!=16){return self.Fail("unsupported TySh text version");}
+        if(!self.Descriptor("TxLr",0,index,yy)){return false;}
+        if(self.U(2)!=1 || self.U(4)!=16){return self.Fail("unsupported TySh warp version");}
+        if(!self.Descriptor("warp",0,-1,1.0)){return false;}
+        // Photoshop files use four 32-bit bounds. Also accept Adobe's
+        // documented four 64-bit bounds. Layout uses the layer rectangle.
+        const n=self.end-self.at;
+        if(n>=16 && n<=19){self.Skip(16);}
+        else if(n>=32 && n<=35){self.Skip(32);}
+        else{return self.Fail("invalid TySh bounds");}
+        return self.Padding();
+    }
+    fn FxNumber(kind:string,unit:string)->float64{
+        var v=0.0;
+        if(kind=="UntF"){
+            if(self.Tag()!=unit){self.Fail("invalid lfx2 units");return 0.0;}
+        }
+        if(kind=="long"){v=self.Signed(4) as float64;}
+        else if(kind=="UntF" || kind=="doub"){v=self.Float("lfx2 range");}
+        else{self.Fail("invalid lfx2 number");return 0.0;}
+        if(!(Math.Abs(v)<=65536.0)){self.Fail("invalid lfx2 range");return 0.0;}
+        return v;
+    }
+    fn FxColor()->int64{
+        self.Unicode("effect color");const space=self.Key();const n=self.Items();
+        var r:int64= -1;var g:int64= -1;var b:int64= -1;
+        for i in 0..n{
+            const key=self.Key();const kind=self.Tag();
+            if(space=="RGBC" && (key=="Rd  " || key=="Grn " || key=="Bl  ")){
+                const v=Math.Round(self.FxNumber(kind,"#Pxl")) as int64;
+                if(v<0 || v>255){self.Fail("invalid lfx2 color");return -1;}
+                if(key=="Rd  "){r=v;}else if(key=="Grn "){g=v;}else{b=v;}
+            }else if(!self.Value(kind,4)){return -1;}
+        }
+        if(r<0 || g<0 || b<0){return -1;}
+        return r*65536+g*256+b;
+    }
+    fn FxObject(key:string)->Effect{
+        self.Unicode("effect");const id=self.Key();const n=self.Items();
+        const fx=new Effect{kind:"",enabled:true,present:true,approx:false,solid:true,global:false,conceal:true,
+            color: -1,alpha:100.0,size:0.0,distance:0.0,angle:120.0,blur:0.0};
+        if((key=="FrFX" || key=="frameFXMulti") && id=="FrFX"){fx.kind="stroke";}
+        if((key=="DrSh" || key=="dropShadowMulti") && id=="DrSh"){fx.kind="shadow";}
+        for j in 0..n{
+            const field=self.Key();const kind=self.Tag();
+            if(kind=="bool" && (field=="enab" || field=="present" || field=="uglg" || field=="layerConceals")){
+                const v=self.U(1);if(v>1){self.Fail("invalid lfx2 boolean");break;}
+                if(field=="enab"){fx.enabled=v==1;}
+                else if(field=="present"){fx.present=v==1;}
+                else if(field=="layerConceals"){fx.conceal=v==1;}
+                else{fx.global=v==1;}
+            }else if(fx.kind==""){if(!self.Value(kind,3)){break;}}
+            else if(field=="Clr " && kind=="Objc"){fx.color=self.FxColor();}
+            else if(field=="Opct"){fx.alpha=self.FxNumber(kind,"#Prc");}
+            else if(field=="Sz  "){fx.size=self.FxNumber(kind,"#Pxl");}
+            else if(field=="lagl"){fx.angle=self.FxNumber(kind,"#Ang");}
+            else if(field=="Dstn"){fx.distance=self.FxNumber(kind,"#Pxl");}
+            else if(field=="blur"){fx.blur=self.FxNumber(kind,"#Pxl");}
+            else if(field=="Ckmt" || field=="Nose"){
+                if(kind=="UntF"){self.Tag();if(self.FxNumber("doub","")!=0.0){fx.approx=true;}}
+                else if(!self.Value(kind,3)){break;}
+            }else if(kind=="enum" && (field=="PntT" || field=="Styl" || field=="Md  ")){
+                self.Key();const mode=self.Key();
+                if(field=="PntT" && mode!="SClr"){fx.solid=false;}
+                if((field=="Styl" && mode!="OutF") || (field=="Md  " && mode!="Nrml" && mode!="normal")){fx.approx=true;}
+            }else if(!self.Value(kind,3)){break;}
+            if(self.error!=""){break;}
+        }
+        return fx;
+    }
+    fn ApplyEffect(index:int32,fx:Effect){
+        if(!fx.enabled || !fx.present || fx.alpha==0.0){return;}
+        const style=self.records.Get(index).layer.style;
+        if(fx.kind=="" || fx.color<0 || !fx.solid || fx.alpha<0.0 || fx.alpha>100.0 ||
+           fx.size<0.0 || fx.blur<0.0 || fx.distance<0.0){
+            style.Warn("Unsupported layer effect omitted");return;
+        }
+        const alpha=Math.Round(fx.alpha*255.0/100.0) as int64;
+        if(fx.approx){style.Warn("Effect position, spread, noise or blend approximated");}
+        if(fx.kind=="stroke"){
+            if(style.stroke>0){style.Warn("Only the first active stroke is used");return;}
+            style.stroke=Math.Round(fx.size) as int64;style.strokeColor=fx.color;style.strokeOpacity=alpha;
+        }else{
+            if(style.shadowOpacity>0){style.Warn("Only the first active shadow is used");return;}
+            var angle=fx.angle;if(fx.global){angle=self.light as float64;}
+            const radians=angle*3.141592653589793/180.0;
+            style.dx=Math.Round(-Math.Cos(radians)*fx.distance) as int64;
+            style.dy=Math.Round(Math.Sin(radians)*fx.distance) as int64;
+            style.blur=Math.Round(fx.blur) as int64;style.shadowColor=fx.color;style.shadowOpacity=alpha;
+            style.conceal=fx.conceal;
+        }
+    }
+    fn Effects(index:int32)->bool{
+        if(self.end-self.at<20 || self.end-self.at>4194304 || self.U(4)!=0 || self.U(4)!=16){
+            return self.Fail("invalid lfx2 header");
+        }
+        self.Unicode("effect descriptor");self.Key();const n=self.Items();
+        const entries:List<Effect> = List.New();var enabled=true;var scaled=false;
+        for i in 0..n{
+            const field=self.Key();const kind=self.Tag();
+            if(field=="masterFXSwitch"){
+                if(kind!="bool"){return self.Fail("invalid lfx2 switch");}
+                const v=self.U(1);if(v>1){return self.Fail("invalid lfx2 switch");}enabled=v==1;
+            }else if(field=="Scl "){scaled=self.FxNumber(kind,"#Prc")!=100.0;}
+            else if(kind=="Objc"){entries.Push(self.FxObject(field));}
+            else if(kind=="VlLs"){
+                const count=self.Items();
+                for j in 0..count{
+                    const tag=self.Tag();
+                    if(tag=="Objc"){entries.Push(self.FxObject(field));}
+                    else if(!self.Value(tag,2)){return false;}
+                    if(self.error!=""){return false;}
+                }
+            }else if(!self.Value(kind,1)){return false;}
+            if(self.error!=""){return false;}
+        }
+        if(!self.Padding()){return false;}
+        if(enabled && self.showEffects){
+            if(scaled){self.records.Get(index).layer.style.Warn("Layer effect scaling approximated");}
+            for fx in entries{self.ApplyEffect(index,fx);}
+        }
+        return true;
+    }
+    fn MaskRect(index:int32,real:bool)->bool{
+        const rec=self.records.Get(index);
+        var m=rec.mask;if(real){m=rec.real;}
+        if(real){m.flags=self.U(1) as int32;m.outside=self.U(1) as int32;}
+        m.y=self.Signed(4);m.x=self.Signed(4);const p=m.pixels;
+        p.h=self.Signed(4)-m.y;p.w=self.Signed(4)-m.x;
+        if(!real){m.outside=self.U(1) as int32;m.flags=self.U(1) as int32;}
+        if(p.w<0 || p.h<0 || p.w>30000 || p.h>30000 ||
+           (m.outside!=0 && m.outside!=255) || m.flags>=32){return self.Fail("invalid mask bounds, flags or default");}
+        if(m.flags%2==1){m.x+=rec.layer.x;m.y+=rec.layer.y;}
+        self.masks+=p.w*p.h;
+        if(self.masks>33554432){return self.Fail("mask pixel budget exceeded");}
+        return self.error=="";
+    }
+    fn MaskData(index:int32)->bool{
+        const rec=self.records.Get(index);const m=rec.mask;
+        const n=self.U(4);const real=rec.channels.Contains(-3);
+        if(n==0){
+            if(real || rec.channels.Contains(-2)){return self.Fail("mask channel without mask data");}
+            return self.error=="";
+        }
+        if(!rec.channels.Contains(-2)){return self.Fail("missing mask channel");}
+        if(n<20 || n>56 || !self.Need(n)){return self.Fail("invalid mask data length");}
+        const stop=self.end;self.end=self.at+(n as int32);
+        if(!self.MaskRect(index,false)){return false;}
+        // Photoshop writes the real mask header before optional parameters.
+        // Long parameter blocks alone don't imply a second rectangle.
+        if(real){
+            if(!m.Rendered()){return self.Fail("missing composite mask for real mask channel");}
+            if(!self.MaskRect(index,true)){return false;}
+        }
+        if(m.flags/16%2==1){
+            const fields=self.U(1);
+            if(fields>15){return self.Fail("invalid mask parameters");}
+            if(fields%2==1){
+                const density=self.U(1) as int32;
+                if(!m.Rendered()){m.density=density;}
+            }
+            if(fields/2%2==1){
+                const feather=self.Float("mask feather");
+                if(!(feather>=0.0 && feather<=30000.0)){return self.Fail("invalid mask feather");}
+                if(feather>0.0 && m.Active() && !m.Rendered()){
+                    m.feather=feather;rec.layer.style.Warn("Raster mask feather approximated with a Gaussian blur");
+                }
+            }
+            if(fields>=4 && !m.Rendered()){return self.Fail("unsupported uncached vector mask parameters");}
+            if(fields/4%2==1){self.U(1);}
+            if(fields/8%2==1){
+                const feather=self.Float("vector mask feather");
+                if(!(feather>=0.0 && feather<=30000.0)){return self.Fail("invalid vector mask feather");}
+            }
+        }
+        if(!self.Padding()){return false;}
+        self.end=stop;return true;
+    }
+    fn Extras(index:int32)->bool{
+        const rec=self.records.Get(index);const layer=rec.layer;
+        if(!self.MaskData(index)){return false;}
+        const ranges=self.U(4);
+        if(ranges%8!=0 || ranges>456 || !self.Need(ranges)){return self.Fail("invalid blending ranges");}
+        for j in 0..(ranges/4){if(self.U(4)!=65535){return self.Fail("unsupported Blend If ranges");}}
+        const length=self.U(1) as int32;const name=self.at;
+        if(!self.Skip(length) || !self.Skip((4-(length+1)%4)%4)){return false;}
+        var unicode=false;var identifier=false;var divider=false;var tags:int32=0;
+        var effects=false;var legacy=false;var fill=false;
+        const stop=self.end;
+        while(self.end-self.at>=12 && self.error==""){
+            tags+=1;if(tags>1024){return self.Fail("too many additional layer records");}
+            const signature=self.Tag();
+            if(signature!="8BIM" && signature!="8B64"){return self.Fail("invalid additional layer signature");}
+            const key=self.Tag();if(!self.Limit()){return false;}
+            const n=self.end-self.at;
+            if(key=="lyid"){
+                if(identifier || n!=4){return self.Fail("invalid layer ID");}
+                layer.id=self.U(4);layer.persistent=layer.id>0;identifier=true;
+            }else if(key=="luni"){
+                if(unicode){return self.Fail("duplicate Unicode layer name");}
+                layer.name=self.Unicode("layer name");unicode=true;
+                if(!self.Padding()){return false;}
+            }else if(key=="TySh"){
+                if(layer.text!=""){return self.Fail("duplicate TySh block");}
+                if(!self.TypeLayer(index)){return false;}
+            }else if(key=="lfx2" || key=="lmfx"){
+                if(effects){return self.Fail("duplicate lfx2 block");}
+                if(!self.Effects(index)){return false;}effects=true;
+            }else if(key=="lrFX"){
+                // Often a redundant legacy copy of a modern descriptor.
+                legacy=true;
+            }else if(key=="lsct" || key=="lsdk"){
+                if(divider || (n!=4 && n!=12 && n!=16)){return self.Fail("invalid section divider");}
+                divider=true;rec.section=self.U(4);
+                if(rec.section>3){return self.Fail("invalid group type");}
+                if(n>=12){
+                    if(self.Tag()!="8BIM"){return self.Fail("invalid group signature");}
+                    const mode=self.Tag();
+                    if(mode!="pass" && mode!="norm"){return self.Fail("unsupported group blend "+mode);}
+                }
+                if(n==16 && self.U(4)!=0){return self.Fail("unsupported animation group");}
+            }else if((key=="vmsk" || key=="vsms" || key=="vogk" || key=="vowv") && rec.mask.Rendered()){
+                // The -2 channel contains the saved combined rasterization.
+                // The vector data is inert and must not be multiplied again.
+            }else if(key=="iOpa"){
+                if(fill || n<1 || n>4){return self.Fail("invalid fill opacity");}
+                layer.style.fillOpacity=self.U(1);fill=true;
+                if(!self.Padding()){return false;}
+            }else if(!["lyvr","lspf","lclr","shmd","fxrp","lnsr","clbl","infx","knko","tsly","brst","lmgm","vmgm","luid"].Contains(key)){
+                return self.Fail("unsupported layer content "+key+"; rasterize before import");
+            }
+            self.at=self.end;self.end=stop;if(!self.Skip(n%2)){return false;}
+        }
+        if(!self.Padding()){return false;}
+        if(legacy && !effects){layer.style.Warn("Legacy lrFX effects omitted");}
+        if(!unicode){
+            const valid=utf8.validator();
+            if(!valid.feed_window(self.data,name,length) || !valid.finish()){return self.Fail("expected a UTF-8 or luni layer name");}
+            layer.name=Bytes.SnapshotUtf8Window(self.data,name,name+length);
+        }
+        for c in layer.name.AsBytes(){if(c<32 || c==127){return self.Fail("control character in layer name");}}
+        return true;
+    }
+    fn Header(index:int32)->bool{
+        const layer=new Layer{id:0,parent: -1,name:"",text:"",group:false,masked:false,persistent:false,style:NewStyle(),
+            x:0,y:0,w:0,h:0,visible:true,opacity:255,rgba:Bytes.New(0)};
+        const rec=new Record{layer:layer,section:0,channels:List.New(),sizes:List.New(),
+            mask:BlankMask(),real:BlankMask(),clipped:false};
+        self.records.Push(rec);self.doc.layers.Push(layer);
+        layer.y=self.Signed(4);layer.x=self.Signed(4);
+        layer.h=self.Signed(4)-layer.y;layer.w=self.Signed(4)-layer.x;
+        if(layer.w<0 || layer.h<0 || layer.w>30000 || layer.h>30000){return self.Fail("invalid layer bounds");}
+        const channels=self.U(2);if(channels>6){return self.Fail("unsupported layer channels");}
+        for j in 0..channels{
+            var id=self.Signed(2) as int32;
+            if(id== -1){id=3;}else if(id< -3 || id>2){return self.Fail("unsupported channel");}
+            if(rec.channels.Contains(id)){return self.Fail("duplicate channel");}
+            const length=self.U(4);if(!self.Need(length)){return false;}
+            self.channelBytes+=length;rec.channels.Push(id);rec.sizes.Push(length as int32);
+        }
+        if(self.Tag()!="8BIM"){return self.Fail("invalid blend signature");}
+        const mode=self.Tag();layer.opacity=self.U(1);
+        const clip=self.U(1);if(clip>1){return self.Fail("invalid clipping flag");}
+        rec.clipped=clip==1;
+        const flags=self.U(1);layer.visible=flags/2%2==0;
+        if(self.U(1)!=0){return self.Fail("invalid layer filler");}
+        const stop=self.end;
+        if(!self.Limit() || !self.Extras(index)){return false;}
+        self.end=stop;
+        if(rec.section==0){
+            if(mode!="norm"){return self.Fail("unsupported layer blend "+mode);}
+            if(flags/8%4==3 && layer.text==""){return self.Fail("unsupported non-raster layer");}
+            if(layer.w==0 || layer.h==0 || !rec.channels.Contains(0) || !rec.channels.Contains(1) || !rec.channels.Contains(2)){
+                return self.Fail("expected a nonempty RGB pixel layer");
+            }
+            self.total+=layer.w*layer.h;
+            if(self.total>33554432){return self.Fail("layer pixel budget exceeded");}
+        }else{
+            if(layer.text!=""){return self.Fail("unexpected TySh on group");}
+            if(mode!="norm" && mode!="pass"){return self.Fail("unsupported group blend "+mode);}
+            layer.group=true;
+            if(rec.section==3 && (rec.clipped || rec.channels.Contains(-2))){return self.Fail("mask on group divider");}
+            if(layer.w*layer.h!=0){
+                for id in rec.channels{if(id>=0){return self.Fail("unsupported rasterized group");}}
+            }
+        }
+        if(rec.section!=3 && layer.id!=0){
+            if(self.ids.Has(layer.id)){return self.Fail("duplicate layer ID");}
+            self.ids.Set(layer.id,true);
+        }
+        return true;
+    }
+    fn Pixels()->bool{
+        if(!self.Need(self.channelBytes)){return false;}
+        for rec in self.records{
+            const layer=rec.layer;
+            const color=new Raster{w:layer.w,h:layer.h,stride:4,rgba:Bytes.New(0)};
+            if(!layer.group){color.rgba=Bytes.New((layer.w*layer.h*4) as int32);}
+            for i in 0..rec.channels.Len(){
+                const end=self.at+rec.sizes.Get(i);
+                const id=rec.channels.Get(i);var error="";
+                if(id<0){
+                    var plane=rec.mask.pixels;if(id== -3){plane=rec.real.pixels;}
+                    plane.rgba=Bytes.New((plane.w*plane.h) as int32);
+                    error=plane.Plane(self.data,self.at,end,0);
+                }else{error=color.Plane(self.data,self.at,end,id);}
+                if(error!=""){return self.Fail(error);}
+                self.at=end;
+            }
+            if(!layer.group){layer.rgba=color.rgba;layer.Alpha(rec.channels.Contains(3));}
+        }
+        return self.Padding();
+    }
+    fn Hierarchy()->bool{
+        // PSD stores the lowest sibling first. A bounding divider starts
+        // the children; the named folder closes them. Reserve its output
+        // position now so parents always precede children, even when nested.
+        const out=self.doc.layers;const stack:List<int32> = List.New();
+        var next:int64=1;var used:int32=0;
+        for i in 0..self.records.Len(){
+            const rec=self.records.Get(i);const layer=rec.layer;
+            if(rec.section==1 || rec.section==2){
+                if(stack.Len()==0){return self.Fail("unmatched group header");}
+                const slot=stack.Pop();const bounds=out.Get(slot);layer.parent=bounds.parent;
+                layer.Include(bounds);out.Swap(i,slot);self.order.Set(slot,i);
+            }else{
+                self.order.Push(i);
+                if(stack.Len()>0){layer.parent=stack.Get(stack.Len()-1);}
+                if(rec.section==3){
+                    if(stack.Len()>=64){return self.Fail("group nesting limit");}
+                    stack.Push(used);if(i!=used){out.Swap(i,used);}used+=1;continue;
+                }
+                if(i!=used){out.Swap(i,used);}used+=1;
+            }
+            if(layer.id==0){
+                while(self.ids.Has(next)){next+=1;}
+                layer.id=next;next+=1;
+            }
+            if(layer.name==""){layer.name="Layer "+ToString(layer.id);}
+            if(layer.parent>=0){out.Get(layer.parent).Include(layer);}
+        }
+        if(stack.Len()!=0){return self.Fail("unterminated group");}
+        while(out.Len()>used){out.Pop();}
+        return true;
+    }
+    fn ReserveCoverage(layer:Layer)->bool{
+        // Sparse groups may span both ends of the signed coordinate range.
+        // Check by division before multiplying or narrowing to an array size.
+        if(layer.w>33554432/Math.Imax(1,layer.h)){return self.Fail("mask coverage too large");}
+        self.work+=layer.w*layer.h;
+        if(self.work>134217728){return self.Fail("mask composition budget exceeded");}
+        return true;
+    }
+    fn Visible(index:int32,first:int32)->bool{
+        var k=index;
+        while(k>=first){
+            const layer=self.doc.layers.Get(k);
+            if(!layer.visible){return false;}
+            k=layer.parent;
+        }
+        return true;
+    }
+    fn Spread(coverage:Coverage,first:int32,stop:int32)->bool{
+        var i=stop;
+        while(i>first){
+            i-=1;const l=self.doc.layers.Get(i);
+            if(l.group){continue;}
+            self.work+=l.w*l.h;
+            if(self.work>134217728){return self.Fail("mask composition budget exceeded");}
+            l.Transfer(coverage,self.Visible(i,first));
+        }
+        return true;
+    }
+    fn Clip(base:int32,start:int32,stop:int32)->bool{
+        if(start==stop){return true;}
+        const layer=self.doc.layers.Get(base);
+        if(!self.ReserveCoverage(layer)){return false;}
+        const coverage=Cover(layer);
+        // Every clipped sibling uses the same base silhouette. If the
+        // base is itself a group, first composite its visible descendants.
+        for i in base..start{
+            const src=self.doc.layers.Get(i);
+            if(!src.group && self.Visible(i,base)){coverage.Add(src);}
+        }
+        const original=coverage.data.Slice(0,coverage.data.Len());
+        if(!self.Spread(coverage,start,stop)){return false;}
+        coverage.Residual(original);
+        return self.Spread(coverage,base,start);
+    }
+    fn Compose(first:int32,stop:int32)->bool{
+        var i=first;var base:int32= -1;var start=first;
+        while(i<stop){
+            const rec=self.records.Get(self.order.Get(i));
+            const layer=self.doc.layers.Get(i);
+            if(rec.clipped && base<0){return self.Fail("clipping layer without a base in its group");}
+            if(rec.mask.feather>0.0){
+                const work=rec.mask.Soften(layer,134217728-self.work);
+                if(work<0){return self.Fail("mask feather exceeds pixel or work budget");}
+                self.work+=work;
+            }
+            var next=i+1;
+            if(layer.group){
+                while(next<stop && self.doc.layers.Get(next).parent>=i){next+=1;}
+                if(!self.Compose(i+1,next)){return false;}
+                if(rec.mask.Active() && next>i+1){
+                    if(!self.ReserveCoverage(layer)){return false;}
+                    const coverage=Cover(layer);coverage.Fill(rec.mask);
+                    if(!self.Spread(coverage,i+1,next)){return false;}
+                }
+            }else if(rec.mask.Active()){layer.ApplyMask(rec.mask);}
+            if(!rec.clipped){
+                if(base>=0 && !self.Clip(base,start,i)){return false;}
+                base=i;start=next;
+            }
+            i=next;
+        }
+        if(base>=0){return self.Clip(base,start,stop);}
+        return true;
+    }
+    fn BakeEffects()->bool{
+        // Work from leaves to roots after all group and clipping masks. A
+        // changed child extends its original group and every ancestor.
+        var i=self.doc.layers.Len();
+        while(i>0){
+            i-=1;const l=self.doc.layers.Get(i);const s=l.style;
+            const fx=s.stroke>0 || s.shadowOpacity>0;
+            if(fx || s.fillOpacity!=255){
+                if(l.group){s.Warn("Group effects or fill opacity omitted");}
+                else if(l.text!="" && !l.masked){
+                    if(s.fillOpacity!=255 || (s.stroke>0 && s.strokeOpacity!=255)){s.Warn("Label fill or stroke converted to opaque");}
+                    if(s.stroke>16 || s.blur>16 || Math.Iabs(s.dx)>128 || Math.Iabs(s.dy)>128){
+                        s.Warn("Label effects limited to supported ranges");
+                    }
+                }else{
+                    const original=l.w*l.h;
+                    const img=rasterFx.BakeLayer(l.rgba,l.w,l.h,s,l.opacity,33554432-self.total+original,134217728-self.work);
+                    if(img.error!=""){return self.Fail(img.error);}
+                    l.x+=img.x;l.y+=img.y;l.w=img.w;l.h=img.h;l.rgba=img.rgba;
+                    self.total+=l.w*l.h-original;self.work+=img.work;
+                    if(fx && l.masked){s.Warn("Raster effects applied to the masked silhouette");}
+                }
+            }
+            if(l.parent>=0){self.doc.layers.Get(l.parent).Include(l);}
+        }
+        return true;
+    }
+    // Adobe image resources 1037 (global light) and 1042 (effects visible).
+    // Both the Pascal name and resource bytes are padded to an even length.
+    fn LightResources()->bool{
+        const stop=self.end;if(!self.Limit()){return false;}
+        var count:int32=0;
+        while(self.at<self.end){
+            count+=1;if(count>16384){return self.Fail("image resource count exceeded");}
+            const signature=self.Tag();const id=self.U(2);
+            const length=self.U(1);if(!self.Skip(length+(length+1)%2)){return false;}
+            const n=self.U(4);if(!self.Need(n)){return false;}
+            if(signature=="8BIM" && id==1037){
+                if(n!=4){return self.Fail("invalid global lighting angle");}
+                const angle=self.Signed(4);self.light=(angle%360+360)%360;
+            }else if(signature=="8BIM" && id==1042){
+                if(n!=1){return self.Fail("invalid effects visibility flag");}
+                self.showEffects=self.U(1)!=0;
+            }else if(!self.Skip(n)){return false;}
+            if(!self.Skip(n%2)){return false;}
+        }
+        self.end=stop;return true;
+    }
+    fn Parse()->bool{
+        if(self.Tag()!="8BPS" || self.U(2)!=1){return self.Fail("expected a version 1 PSD file");}
+        for i in 0..6{if(self.U(1)!=0){return self.Fail("invalid reserved header bytes");}}
+        const channels=self.U(2);self.doc.height=self.U(4);self.doc.width=self.U(4);
+        if(channels<3 || channels>56 || self.doc.width<1 || self.doc.width>30000 || self.doc.height<1 || self.doc.height>30000){
+            return self.Fail("invalid document dimensions or channels");
+        }
+        if(self.U(2)!=8 || self.U(2)!=3){return self.Fail("only 8-bit RGB PSD is supported");}
+        if(!self.Skip(self.U(4)) || !self.LightResources()){return false;}
+        if(!self.Limit()){return false;}
+        const outer=self.end;
+        if(self.at==outer){return self.Fail("PSD has no layer records");}
+        if(!self.Limit()){return false;}
+        const count=Math.Iabs(self.Signed(2));
+        if(count<1 || count>4096){return self.Fail("expected 1..4096 layer records");}
+        for i in 0..count{if(!self.Header(i as int32)){return false;}}
+        if(!self.Pixels()){return false;}
+        self.end=outer;
+        // A merged preview is optional. Only the layer planes are decoded.
+        if(self.at<outer && !self.Skip(self.U(4))){return false;}
+        if(!self.Hierarchy()){return false;}
+        if(!self.Compose(0,self.doc.layers.Len())){return false;}
+        return self.BakeEffects();
+    }
+}
+pub fn Read(input:bytes)->Document{
+    if(input.Len()>268435456){return Empty("PSD file exceeds 256 MiB");}
+    const doc=Empty("");
+    const reader=new Reader{data:input,at:0,end:input.Len(),error:"",total:0,channelBytes:0,values:0,records:List.New(),doc:doc,ids:Map.New(),
+        order:List.New(),masks:0,work:0,engineBytes:0,light:30,showEffects:true};
+    if(!reader.Parse()){return Empty(reader.error);}
+    return doc;
+}

@@ -222,7 +222,7 @@ if ($DemoInputs) {
             $bad=[IO.File]::ReadAllText("$sample/wang.lock") -creplace '[0-9a-f]{40}',('a'*40)
             [IO.File]::WriteAllText("$sample/wang.lock",$bad)
             $rejected=$false
-            try {Invoke-BeBuildBin @options|Out-Null} catch { $rejected=$_.Exception.Message -like '*wang-gui tag or checkout*' }
+            try {Invoke-BeBuildBin @options|Out-Null} catch { $rejected=$_.Exception.Message -like '*wang-gui checkout differs from wang.lock*' }
             Assert-True $rejected 'mismatched GUI checkout reached the compiler'
             [ordered]@{ok=$true; coldMs=$a.ElapsedMs; hitMs=$b.ElapsedMs; hitCompileMs=$b.CompileMs
                 editedMs=$c.ElapsedMs; rejectedLock=$rejected}|ConvertTo-Json -Compress

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.4.14-preview.1
+
+- Open the project hub at launch. Create a 2D or 3D project or choose a folder, `project.toml` or an existing JSON manifest. The recent list drops deleted projects and retains unavailable volumes.
+- Manage changes through the editor’s version control panel and provider API. Git supports local status, history, diffs, staging and merge conflict review.
+- Add multi-selection, alignment, distribution, snapping guides, and group undo to the canvas designer. Route keyboard focus and scrolling in Game view.
+- Add fixed-tick animated tiles, parallax, transparent picking and continuous projectile collisions. Add scene-aware camera obstacles, actor framing and orbit transitions.
+- Use global Wang with `const`, `var` and PascalCase annotations. Pin [wang-gui v0.7.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.7.0) across the editor, examples and optional packages. The updater checks stable tags and their exact commits before replacing the lock.
+- Add an Apple Silicon DMG, offline installation scripts and Windows x64 project open actions. Native Windows packaging remains a separate build.
+
 ## 0.4.13
 
 - Upgrade the editor, build tools and all runtime modules to [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9). macOS requires Apple Silicon. Windows x64 continues to ship as ZIP and MSI.

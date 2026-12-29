@@ -30,6 +30,7 @@ import "AnnotatedInspector.wang" as attrs;
 import "PanelStorage.wang" as panelFiles;
 import "PanelDesigner.wang" as designer;
 import "CanvasDesigner.wang" as canvas_design;
+import "CanvasImport.wang" as canvas_import;
 import "StudioPanel.wang" as studios;
 import "Chrome.wang" as chrome;
 import "InspectorNumbers.wang" as numbers;
@@ -129,6 +130,7 @@ const ACTIVE:int64=0x224a75;
 const SUCCESS:int64=0x7cc1ff;
 
 pub class State {
+    psdImport:canvas_import.Session;
     controls:game_controls.Controls;
     creator:creator.Panel;debugVisible:bool;gizmos:scene_gizmos.Preview;selectionGizmo:scene.SelectionGizmo;
     searchAll:global_search.Catalog;
@@ -212,6 +214,7 @@ pub class State {
     pub fn PlayStatus(message:string){self.status=message;}
     pub fn PlayPhase(stage:string){self.playStage=stage;}
     pub fn ResetPlayback(){
+        self.controls.Cancel(self.gameUi);
         self.controls.Reset();
         self.history.CancelRun();
         if(self.maximizePlay){self.wide=false;self.maximizePlay=false;}
@@ -266,7 +269,7 @@ pub class State {
             if(Pressed(v,65)){keys+=1;}if(Pressed(v,68)){keys+=2;}
             if(Pressed(v,87)){keys+=4;}if(Pressed(v,83)){keys+=8;}
             if(Pressed(v,81)){keys+=16;}if(Pressed(v,69)){keys+=32;}
-            if(Pressed(v,32)){keys+=64;}if(Pressed(v,82)){keys+=128;}
+            if(!self.GameUiFocused() && Pressed(v,32)){keys+=64;}if(Pressed(v,82)){keys+=128;}
         }
         if(play.Poll(now,self.paused,self.TakeTransport()==2,self.rate.value,keys)){
             if(self.playStage=="build"){
@@ -355,7 +358,7 @@ pub class State {
                 var j=picker.first;
                 while(j<picker.index.Len() && j<picker.first+MenuRows(self,v)){
                     if(picker.index.Get(j as int32)==item){
-                        if(picker.selected!=j){self.picker.selected=j;self.Invalidate();}
+                        if(picker.selected!=j){picker.selected=j;self.Invalidate();}
                         return;
                     }
                     j+=1;
@@ -501,7 +504,7 @@ pub class State {
             self.status=lang.Pick(self.zh,"清单已存在或不可访问，未写入","Policy exists or is inaccessible. No file written.");return;
         }
         if(!host.IsWindows()){
-            const command=strip.InitCommand(p.engine,p.root);
+            const command=strip.InitCommand(host.ToolRoot(p.engine),p.root);
             if(command!="" && gui.copy(command)){
                 self.settings.copied=2;
                 self.status=lang.Pick(self.zh,"已复制命令，请在终端执行后重新打开设置","Command copied. Run it in a terminal, then reopen settings.");
@@ -1821,6 +1824,7 @@ pub class State {
     }
     fn FocusPane(name:string){
         if(name==""){return;}
+        if(self.pane=="Game" && name!="Game"){self.CancelGameUi();}
         self.pane=name;
         self.treeFocus=name=="Hierarchy";self.typing=false;self.properties.active=false;
         if(name!="Project"){browser.Blur(self.browser_view);}
@@ -2366,15 +2370,17 @@ pub class State {
             if(v.key==513 && v.target.StartsWith("scope:")){
                 search.Scope(v.target.Substr(6,v.target.Len()-6));return;
             }
-            if(v.ctrl && (v.key==65 || v.key==75)){search.replace=true;return;}
-            if(v.key==258 || (!v.ctrl && v.text!="" && v.key>=32 && v.key<112)){
-                var q=search.query;if(search.replace){q="";}
-                search.replace=false;
-                if(q.Len()+v.text.Len()<128){search.Filter(q+v.text);}
+            if(v.key==9){search.Cycle(Pressed(v,16));return;}
+            if(v.ctrl && v.key==86){
+                const pasted=gui.paste().Trim();
+                if(pasted.Len()<128){search.Edit(258,false,pasted.Replace("\r\n"," ").Replace("\n"," ").Replace("\r"," ").Replace("\t"," "));}
                 return;
             }
-            if(v.key==8 && search.replace){search.replace=false;search.Filter("");return;}
-            if(v.key!=0){search.replace=false;}
+            if(v.ctrl && search.replace && (v.key==67 || v.key==88)){
+                if(gui.copy(search.query) && v.key==88){search.Edit(46,false,"");}
+                return;
+            }
+            if(search.Edit(v.key,v.ctrl,v.text)){return;}
         }
         if(self.kind=="DockPlacement" && self.layout.groupTool!="" &&
             ((v.key==513 && v.target=="DockGroup") || (v.ctrl && v.key==71))){
@@ -2779,6 +2785,51 @@ pub class State {
         if(self.controls.changed==""){return;}
         self.runtimePlay.Control(self.controls.changed,self.controls.value);
         self.controls.changed="";
+    }
+    fn LiveUi()->bool{return self.runtimePlay.ready && self.runtimePlay.frame.live.Current().rows.Len()>0;}
+    fn GameUiFocused()->bool{
+        if(self.LiveUi()){return self.runtimePlay.frame.live.canvas.view.focus_id>=0;}
+        return self.gameUi.view.focus_id>=0;
+    }
+    fn CancelGameUi(){
+        self.controls.Cancel(self.gameUi);
+        if(self.LiveUi()){self.controls.Cancel(self.runtimePlay.frame.live.canvas);}
+    }
+    fn GameKey(key:int64,shift:bool)->bool{
+        if(self.LiveUi()){return self.controls.Key(self.runtimePlay.frame.live.canvas,key,shift);}
+        return self.controls.Key(self.gameUi,key,shift);
+    }
+    fn CanUseGameUi()->bool{
+        return !self.trust && !self.confirm && !self.duo_confirm && !self.fx.active && self.settings.page=="" &&
+            self.kind=="" && self.tools.pending=="" && !self.sprite.active && !Sprites(self) && self.edit=="" &&
+            !self.duo_stop && !self.duo_request && (!self.duo_running || self.runtimePlay.ready);
+    }
+    fn GamePress(v:gui.Ui){
+        var layer=self.gameUi;if(self.LiveUi()){layer=self.runtimePlay.frame.live.canvas;}
+        if(!self.controls.Pointer(layer,513,v.host.x,v.host.y)){return;}
+        if(self.controls.held!=""){
+            mouse.Capture(v);
+            if(OwnCapture(v)){self.controls.capturing=true;gui.drag_samples(v,true);}
+            else{self.controls.Cancel(layer);}
+        }
+        self.SendControl();self.Invalidate();
+    }
+    fn GameDrag(v:gui.Ui){
+        var layer=self.gameUi;if(self.LiveUi()){layer=self.runtimePlay.frame.live.canvas;}
+        // Mouse-up carries coordinates but no GUI target. Match it against
+        // the published bounds of the original stable scene object.
+        const cancel=v.close || !self.CanUseGameUi() || self.controls.held=="" ||
+            !OwnCapture(v) || !mouse.Foreground(v) || v.key==27 || v.key==513 || v.key==516 || v.key==519 ||
+            (v.key==0 && !Pressed(v,1));
+        if(!cancel && v.key!=514 && v.key!=512){return;}
+        if(cancel){self.controls.Cancel(layer);}
+        else{self.controls.Pointer(layer,v.key,v.host.x,v.host.y);self.SendControl();}
+        if(cancel || v.key==514){
+            self.controls.capturing=false;
+            if(OwnCapture(v)){mouse.Release(v);}
+            gui.drag_samples(v,false);
+        }
+        self.Invalidate();
     }
     fn PickEnabled()->bool{
         const space=self.settings.space;
@@ -3402,6 +3453,7 @@ pub class State {
             }
             self.Invalidate();return;
         }
+        if(name=="ProjectHub"){self.tools.RequestHub();return;}
         if(name=="window:Code"){
             var path=browser.SelectedPath(self.browser_view);
             if(!scripts.Supports(path)){path="";}
@@ -3704,7 +3756,7 @@ pub class State {
         if(name=="ProjectGit"){
             const at=windows.Index(self.windows,"Git");
             if(at<0 && !self.windows.git.Open(self.p.engine,self.p.root)){
-                self.status=lang.Pick(self.zh,"Git 更新器正在处理操作","Project Git is busy");return;
+                self.status=lang.Pick(self.zh,"版本控制正在处理操作","Version control is busy");return;
             }
             if(!windows.Open(self.windows,"Git",self.extensions,self.workStyle,self.p.engine,self.zh)){
                 self.status=self.windows.error;
@@ -4167,6 +4219,10 @@ pub class State {
             return;
         }
         if(name=="Inspector"){FocusPane(self,name);return;}
+        if(name=="FrameAll" && !self.game && !Sprites(self) && !self.sprite.active){
+            self.zoom=self.view.FrameAll(self.shapes,self.p.scene.geometry,self.angle,self.zoom);
+            self.status=scene_tools.Hint(name,self.zh);self.Invalidate();return;
+        }
         if(name=="Pan" || name=="Move" || name=="Rotate" || name=="Scale" || name=="Focus"){
             if(Sprites(self)){return;}
             SwitchTab(self,false);
@@ -4193,13 +4249,18 @@ pub class State {
             }
             DragStart(self);
             if(self.view.mode=="Fly"){self.status=lang.Pick(self.zh,"右键观察   WASD 移动   Q/E 升降   Shift 加速","Look    /    RMB + WASD   ·   Q/E Height   ·   Shift Accelerate");}
+            if(self.view.mode=="Dolly"){self.status=lang.Pick(self.zh,"按下点缩放   ·   Shift 加速   ·   Esc 取消","Zoom at press point   ·   Shift for speed   ·   Esc to cancel");}
             return;
         }
         if(name=="Orient:Menu"){
             self.menuLabels=scene_tools.Views(self.zh);self.kind="Orientation";
-            self.menuX=v.host.x;self.menuY=v.host.y+17;self.picker.active=-1;FilterOptions(self,v,"");return;
+            self.menuX=v.host.x;self.menuY=v.host.y+17;
+            self.picker.active=scene_tools.ViewIndex(self.view,self.angle);FilterOptions(self,v,"");return;
         }
         if((name.StartsWith("Orient:") || name=="Left" || name=="Right") && !self.game && !Sprites(self) && !self.sprite.active){
+            if(self.view.rotationLocked && name!="Orient:Lock" && (name!="Orient:Cube" || Pressed(v,16))){
+                self.status=lang.Pick(self.zh,"视角旋转已锁定，请点击方向轴旁的锁图标","View rotation is locked. Click the lock beside the compass.");return;
+            }
             self.angle=scene_tools.Orient(self.view,self.angle,name,Pressed(v,16));
             self.status=scene_tools.Hint(name,self.zh);self.Invalidate();return;
         }
@@ -4332,6 +4393,56 @@ pub class State {
             if(v.target=="tex:large" && self.duo_running){self.status=lang.Pick(self.zh,"请先停止嵌入播放","Stop embedded Play mode first");return;}
         }
         texture.Event(self.texture,self.browser_view,v,self.duo_running==false);
+    }
+    fn ImportPsd(update:bool){
+        const b=self.browser_view;const path=b.promptFrom;const folder=b.promptField.value.Trim();
+        if(b.prompt!="psd" || !browser.PsdPath(path) || path!=browser.SelectedPath(b) ||
+           self.p.root=="" || self.p.root.Replace("\\","/")!=b.root.Replace("\\","/")){return;}
+        if(self.kind!="" || self.edit!="" || self.typing || self.trust || self.confirm || self.duo_confirm ||
+           self.tools.pending!="" || self.settings.page!="" || self.fx.active || self.sprite.active ||
+           self.duo_running || self.duo_request || host.Running(self.task) || self.psdImport.Running()){
+            self.status=lang.Pick(self.zh,"请先停止播放或等待当前任务完成","Stop Play or wait for the active task first");return;
+        }
+        if(!canvas_import.SafeFolder(folder)){
+            self.status=lang.Pick(self.zh,"目录名限 1 至 64 个英文字母、数字、横线或下划线","Use 1 to 64 letters, digits, - or _");return;
+        }
+        const space=self.settings.space;
+        if(!space.loaded || space.root!=self.p.root){space.Load(self.p.root,self.p.gameplay);}
+        var intent="psd:";if(update){intent="psd-update:";}
+        if(!space.Authorize(intent+path+"/"+folder)){
+            self.status=lang.Pick(self.zh,"仅对可信工程再次点击以写入 ","Click again to trust the project and write ")+"assets/"+folder;return;
+        }
+        if(self.psdImport.Begin(self.p.root,path,folder,update)){
+            browser.CancelPrompt(b);
+            self.status=lang.Pick(self.zh,"导入 PSD 中…","Importing PSD…");
+        }
+    }
+    fn FinishPsd(){
+        const job=self.psdImport;const reply=job.Finish();self.Invalidate();
+        if(job.root!=self.p.root){return;}
+        if(!Json.AsBool(Json.Get(reply,"ok"))){
+            self.status=lang.Pick(self.zh,"PSD 导入失败  ","PSD import failed  ")+Json.AsString(Json.Get(reply,"error"));
+            logs.Push(self.history,self.status);return;
+        }
+        const path=Json.AsString(Json.Get(reply,"asset"));const b=self.browser_view;
+        self.status=lang.Pick(self.zh,"已导入  ","Imported  ")+path;
+        if(Json.Has(reply,"unchanged")){self.status=lang.Pick(self.zh,"设计稿未更改  ","Unchanged PSD  ")+path;}
+        if(Json.Has(reply,"updated") && Json.AsBool(Json.Get(reply,"updated"))){
+            self.status+=lang.Pick(self.zh,"  ·  保留覆盖 ","  ·  Kept overrides ")+ToString(Json.AsI64(Json.Get(reply,"keptOverrides")))+
+                lang.Pick(self.zh,"  ·  已脱离设计稿 ","  ·  Orphans ")+ToString(Json.AsI64(Json.Get(reply,"orphaned")));
+        }
+        if(Json.Has(reply,"warning") && Json.AsString(Json.Get(reply,"warning"))!=""){
+            logs.Push(self.history,Json.AsString(Json.Get(reply,"warning")));
+            self.status+=lang.Pick(self.zh,"  ·  检查字形和效果，详见日志","  ·  Review fonts and effects in the log");
+        }
+        logs.Push(self.history,self.status);
+        // A user may have moved on while the worker decoded a large image.
+        if(self.kind!="" || self.sprite.active || self.edit!="" || b.prompt!="" ||
+           browser.SelectedPath(b)!=job.source || !ToolVisible(self,"Project")){return;}
+        browser.RefreshAfterRefactor(b);
+        b.RevealFile(path);
+        CloseAsset(self);canvases.Select(self.canvasView,b,path);self.layout.inspectorScroll=0;
+        FocusPane(self,"Inspector");
     }
     fn BrowseSelection(v:gui.Ui){
         const b=self.browser_view;
@@ -4858,6 +4969,7 @@ pub class State {
         return true;
     }
     pub fn Event(v:gui.Ui){
+        if(self.controls.capturing){self.GameDrag(v);return;}
         if(self.controls.picker.open){
             if(v.key!=0 || v.close){
                 self.controls.Input(v);self.SendControl();self.Invalidate();
@@ -5244,6 +5356,13 @@ pub class State {
             self.Invalidate();return;
         }
         if(!self.cameraPanel && !DamageVisible(self) && PropertyKeys(self,v)){return;}
+        if(v.key>0 && v.key<=40 && self.game && self.pane=="Game" && self.CanUseGameUi() &&
+           (!self.runtimePlay.ready || self.screens.first.soloKeyboard) &&
+           !v.ctrl && !self.typing && !self.properties.active && !self.addonFocus && !self.rowRename &&
+           !self.texture.expanded && !self.browser_view.editing && !self.history.editing &&
+           !Pressed(v,18) && self.GameKey(v.key,Pressed(v,16))){
+            self.SendControl();self.Invalidate();return;
+        }
         if(v.key==27 && self.cut.ids.Len()>0 && self.edit=="" && !self.typing && !self.browser_view.focused && !self.history.focused &&
         !self.trust && !self.duo_confirm && self.tools.pending=="" && !AssetOpen(self) && !self.sprite.active){
             self.cut=sel.Empty();self.status=lang.Pick(self.zh,"已取消剪切","Cut canceled");return;
@@ -5276,6 +5395,7 @@ pub class State {
         const inTree=OverTree(self,v);
         if(v.key==513 || v.key==516 || v.key==519){
             const pane=PaneUnder(self,v,v.host.x,v.host.y);
+            if(self.pane=="Game" && pane!="Game"){self.CancelGameUi();}
             if(pane!=""){self.pane=pane;self.perfPanel.focused=pane=="Performance";}
             if(inTree && self.panelMax=="Hierarchy"){self.game=false;}
             self.treeFocus=inTree;self.typing=false;
@@ -5288,15 +5408,17 @@ pub class State {
         }
         if(v.target=="GameSurface" && (v.key==513 || v.key==516)){
             if(self.ObjectShortcut(v,Pressed(v,17),Pressed(v,16),Pressed(v,18))){return;}
-            if(v.key==513 && !Pressed(v,17) && !Pressed(v,16) && !Pressed(v,18) &&
-               !self.trust && !self.confirm && !self.duo_confirm && !self.fx.active && self.settings.page=="" &&
-               !self.sprite.active && !Sprites(self) && (!self.duo_running || self.runtimePlay.ready)){
-                var layer=self.gameUi;
-                const live=self.runtimePlay.frame.live;
-                if(self.runtimePlay.ready && live.Current().rows.Len()>0){layer=live.canvas;}
-                if(self.controls.Click(layer,v.host.x,v.host.y)){self.SendControl();self.Invalidate();return;}
+            if(v.key==513 && !v.ctrl && !Pressed(v,17) && !Pressed(v,16) && !Pressed(v,18) && self.CanUseGameUi()){
+                self.GamePress(v);
+                if(self.controls.capturing){return;}
             }
         }else if(quick.Key(v.key)!="" && self.ObjectShortcut(v,v.ctrl,Pressed(v,16),Pressed(v,18))){return;}
+        if(v.target=="GameSurface" && v.wheel!=0 && !v.ctrl && !Pressed(v,18) && self.CanUseGameUi()){
+            var dx=0.0;var dy=-36.0*(v.wheel as float64);
+            if(Pressed(v,16)){dx=dy;dy=0.0;}
+            var layer=self.gameUi;if(self.LiveUi()){layer=self.runtimePlay.frame.live.canvas;}
+            if(layer.view.ScrollAt(v.host.x,v.host.y,dx,dy)){self.Invalidate();return;}
+        }
         if(v.target=="GameSurface" && !self.duo_running && !self.duo_request && self.edit=="" && (v.key==519 || v.wheel!=0)){
             if(gamebar.Gesture(self.screens,v)){self.Invalidate();}return;
         }
@@ -5327,6 +5449,9 @@ pub class State {
             if(requested!=""){Action(self,v,requested);}
             self.Invalidate();return;
         }
+        if(ToolVisible(self,"Project") && v.key==513 && (v.target=="br:psd-import" || v.target=="br:psd-update")){
+            self.ImportPsd(v.target=="br:psd-update");self.Invalidate();return;
+        }
         if(ToolVisible(self,"Project") && self.edit=="" && v.key==513 && v.target=="br:copyguid"){
             const copied=browser.CopyGuid(self.browser_view);
             if(copied!=""){self.status=lang.Pick(self.zh,"已复制 GUID ","Copied GUID ")+copied;}
@@ -5338,6 +5463,12 @@ pub class State {
             return;
         }
         if(ToolVisible(self,"Project") && self.edit=="" && browser.Event(self.browser_view,v)){
+            const space=self.settings.space;
+            var intent="psd:";if(space.confirm.StartsWith("psd-update:")){intent="psd-update:";}
+            if(space.confirm.StartsWith(intent) && (self.browser_view.prompt!="psd" ||
+               space.confirm!=intent+self.browser_view.promptFrom+"/"+self.browser_view.promptField.value.Trim())){
+                space.confirm="";space.message="";
+            }
             browser.StartQueryDrag(self.browser_view,v);
             if(self.browser_view.refactorAction!=""){
                 const act=self.browser_view.refactorAction;
@@ -5459,6 +5590,8 @@ pub class State {
             if(inTree){
                 self.first=Math.Imax(0,Math.Imin(self.tree.index.Len()+self.runtimePlay.frame.live.visible.Len()-Visible(self,v),self.first-v.wheel*3));
             }else if(self.panelMax=="" && (!self.game || SplitView(self)) && v.host.y>=96 && (Sprites(self) || self.sprite.active || v.host.y>=128) && ((self.wide && v.host.y<v.height-28) || (SplitView(self) && SurfaceAt(self,v,v.host.x,v.host.y)=="Scene" && v.host.y>=self.layout.plan.scene.y+40 && (Sprites(self) || v.host.y>=self.layout.plan.scene.y+72)) || (!SplitView(self) && v.host.x>=HierarchyWidth(self,v)+4 && v.host.x<v.width-InspectorWidth(self,v)-4 && v.host.y<v.height-DockHeight(self,v)))){
+                // Do not zoom through the compass or the transform tool rail.
+                if(!Sprites(self) && !self.sprite.active && v.target!="" && v.target!="viewport" && !v.target.StartsWith("node")){return;}
                 const oldZoom=self.zoom;
                 var factor=1.12;
                 if(Pressed(v,16)){factor=1.33;}
@@ -5466,15 +5599,17 @@ pub class State {
                 while(n>0){if(v.wheel>0){self.zoom*=factor;}else{self.zoom/=factor;}n-=1;}
                 self.zoom=Math.Max(0.04,Math.Min(32.0,self.zoom));
                 if(!Sprites(self) && !self.sprite.active && self.zoom!=oldZoom){
-                    const nav=self.view;
-                    const dx=v.host.x-(nav.left+nav.right)/2;
-                    var dy=v.host.y-(nav.top+nav.bottom)/2;
-                    if(!nav.perspective && self.slots==0 && self.p.scene.geometry.meshes.Len()==0 && nav.focus==""){dy=v.host.y-nav.top-(nav.bottom-nav.top)*59/100;}
-                    nav.x=dx+(((nav.x-dx) as float64)*self.zoom/oldZoom) as int64;
-                    nav.y=dy+(((nav.y-dy) as float64)*self.zoom/oldZoom) as int64;
+                    self.view.ZoomAt(v.host.x,v.host.y,self.zoom/oldZoom);
                 }
             }
             return;
+        }
+        if((v.key==36 || (v.key>=48 && v.key<=57) || (v.key>=96 && v.key<=105)) &&
+            self.panelMax=="" && (self.pane=="Scene" || self.wide) && !self.game && !Sprites(self) && !self.sprite.active &&
+            !self.typing && !self.treeFocus && !self.browser_view.focused && !self.history.focused && !self.addonFocus &&
+            !AssetOpen(self) && !self.properties.active && !self.trust && !self.duo_confirm && self.tools.pending==""){
+            const command=scene_tools.ViewKey(v.key,v.ctrl,Pressed(v,16),Pressed(v,18));
+            if(command!=""){Action(self,v,command);return;}
         }
         if(!self.game && !Sprites(self) && !self.sprite.active && !self.typing && !self.browser_view.focused && !self.history.focused &&
         !AssetOpen(self) && !self.properties.active && !self.trust && !self.duo_confirm && self.tools.pending=="" && !Pressed(v,18) && !Pressed(v,16)){
@@ -5543,7 +5678,6 @@ pub class State {
             if(v.key==69){Action(self,v,"Rotate");}
             if(v.key==82){Action(self,v,"Scale");}
             if(v.key==70){Action(self,v,"Focus");}
-            if(v.key==101){Action(self,v,"Projection");}
         }
         if(self.panelMax=="" && !self.game && !self.sprite.active && !Sprites(self) && v.key>=37 && v.key<=40){
             if(self.view.perspective){scene.Walk(self.view,self.angle,v.key,Pressed(v,16));self.Invalidate();return;}
@@ -5658,10 +5792,18 @@ pub class State {
             self.attributePanel.Cancel();self.Invalidate();return false;
         }
         if(!v.close){return false;}
+        if(windows.Index(self.windows,"Git")>=0 && !self.windows.git.RequestClose()){
+            windows.Focus(self.windows,"Git");
+            self.status=lang.Pick(self.zh,"请先完成版本控制操作或处理未保存的合并编辑","Finish the version control operation or resolve unsaved merge edits.");
+            self.Invalidate();return false;
+        }
         if(!self.windows.code.RequestClose()){
             windows.Focus(self.windows,"Code");
             self.status=lang.Pick(self.zh,"请先处理 code 中未保存的脚本","Resolve unsaved scripts in code before closing.");
             self.Invalidate();return false;
+        }
+        if(self.psdImport.Running()){
+            self.status=lang.Pick(self.zh,"等待 PSD 导入完成","Waiting for PSD import");self.Invalidate();return false;
         }
         if(self.task.DeferClose()){
             self.status=lang.Pick(self.zh,"正在重构资产，完成后再关闭","Waiting for the asset refactor before closing.");
@@ -5700,6 +5842,7 @@ pub class State {
         self.Invalidate();
     }
     pub fn Shutdown(){
+        if(self.psdImport.Running()){self.psdImport.Finish();}
         self.searchAll.Close();
         self.gizmos.Close();
         if(self.runtimePlay.Active()){self.runtimePlay.Stop();self.runtimePlay.Close();}
@@ -5725,6 +5868,7 @@ pub class State {
     }
     pub fn Tick(v:gui.Ui,check:bool){self.TickDisplay(v,check,true);}
     pub fn TickDisplay(v:gui.Ui,check:bool,displayFrame:bool){
+        if(self.psdImport.Ready()){self.FinishPsd();}
         if(self.kind=="Find" && self.searchAll.Advance()){self.Invalidate();}
         const preview=self.gizmos;
         if(preview.enabled || preview.Active()){
@@ -5887,7 +6031,7 @@ pub fn Model(p:project.Project)->State{
     const toolState=toolbar.Tools();
     const preferences=prefs.View();
     const projectRef=Rc.New(p);
-    const s=new State{searchAll:global_search.New(),gizmos:scene_gizmos.New(),selectionGizmo:scene.SelectionGizmo(),controls:game_controls.New(),creator:creator.New(),debugVisible:true,runtimePlay:runtime_play.New(),gameUi:scene_ui.New(),attributePanel:attrs.New(),projectTools:ext.New(),motionLayer:glass.Motion(),preview:previews.New(),rate:rates.New(),guide:walkthrough.New(),backdrop:glass.New(),scaleLocked:false,recording:recording.New(),projectOwner:projectRef.Clone(),repaint:true,reloadPicture:false,cdn:cdn.Create(p.engine,p.root),trail:sel.Trail(),pane:"Scene",scrub:numbers.Idle(),inspectorRules:rules.Load(p.root),rigView:rig.View(),fbxView:fbxpanel.View(),cineView:cine.View(),damage:glyphs.Panel(),shotView:shot.Empty(),cameraPanel:false,guides:false,slotsMode:false,shotWidth:0,shotHeight:0,screenView:scene.Navigation(),menuLabels:List.New(),playFocus:0,maximizePlay:false,screens:aspects.Session(),aspectMenu:aspects.Choices(),componentMenu:components.Menu(),colorPicker:rgb.Picker(0,false),material:mat.Panel(p.root),family:ancestry.Empty(),rowCache:hierarchy_rows.Cache(),sceneDraft:recovery.Slot(),gameDraft:recovery.Slot(),inputDraft:recovery.Slot(),rowDrag:rows_drag.Idle(),componentOrder:ordering.Create(),floatConsole:floating.Panel(),windows:windows.Create(),copied:copied,cut:sel.Empty(),link:debugger.Idle(),snapMenu:snaps.Menu(),workStyle:themes.Slot("unity",toolState.theme),adminStyle:themes.Slot("admin",preferences.overview.theme),theme:toolState.theme,paint:css.Style(),extensions:extension.View(),addon:extension.View(),addonReady:false,addonVisible:false,addonFocus:false,inspectorTop:0,inspectorBottom:0,design:List.New(),canvasDesign:List.New(),themeRevision:"",hoverControl:"",layout:panels.Open(p.root),dragTab:"",dropTab:"",tabX:0,tabY:0,tabMoved:false,layers:piercing.Empty(),box:region.Empty(),transform:group.Empty(),choice:sel.Single("1"),changes:sel.History(),mixed:mixed,initialDraft:"",untouched:false,mask:mask,ids:ids,fx:particles.View(),properties:props.Search(),texture:texture.View(),audio:sound.View(),mesh:meshes.View(),canvasView:canvases.View(),timeline:snapshot.Empty(),staging:Rc.New(snapshot.Empty()),monitorText:"",monitorError:false,monitorData:Json.Object(),settings:preferences,splitLeft:0,splitRight:0,splitEdge:"",previousSplit:0,emptySelection:false,wide:false,panelMax:"",lastTab:"",tabTime:0,tree:gui.search(),treeFocus:false,typing:false,folded:false,treeDetails:true,controlHint:"",foldTransform:false,foldMaterial:false,caret:0,lastNode:"",lastClick:0,menuX:0,menuY:0,menuHeading:"",commandGroup:"",browser_view:browser.View(),browsing:false,libraryCatalog:library_index.Create(),refactorTask:false,resizing:false,dock:0,history:logs.Buffer(),perf:perf.Stream(),perfPanel:performance.Panel(),tools:toolState,studio:List.New(),diagrams:List.New(),sprite:imp.View(),zh:zh,duo_confirm:false,duo_request:false,duo_running:false,duo_stop:false,playStage:"",playStarted:0,playSeconds:0,readyMask:0,duo_mask:0,duo_toggle:0,solo:false,paused:false,transport:-1,view:scene.Navigation(),dusk:false,tile:3,cell:0,left:0,slots:0,primitives:scene.Primitives(),shapes:shapes,cached_scene:"",cached_game:"",title:"",speed:"",palette:"",width:"",height:"",p:projectRef.Get(),game:false,playerPanel:false,id:"1",angle:0.53,zoom:1.0,nodes:nodes,names:names,first:0,devices:devices,widths:widths,heights:heights,files:files,current:"",picker:gui.search(),kind:"",device:-1,rowRename:false,edit:"",draft:"",select_all:false,status:lang.Pick(zh,"就绪","Ready"),task:host.Task(),action:"",frame:"Preview",log:"",agent:false,confirm:false,trust:false,trustPlay:false,trustedRoot:""};
+    const s=new State{psdImport:canvas_import.New(),searchAll:global_search.New(),gizmos:scene_gizmos.New(),selectionGizmo:scene.SelectionGizmo(),controls:game_controls.New(),creator:creator.New(),debugVisible:true,runtimePlay:runtime_play.New(),gameUi:scene_ui.New(),attributePanel:attrs.New(),projectTools:ext.New(),motionLayer:glass.Motion(),preview:previews.New(),rate:rates.New(),guide:walkthrough.New(),backdrop:glass.New(),scaleLocked:false,recording:recording.New(),projectOwner:projectRef.Clone(),repaint:true,reloadPicture:false,cdn:cdn.Create(p.engine,p.root),trail:sel.Trail(),pane:"Scene",scrub:numbers.Idle(),inspectorRules:rules.Load(p.root),rigView:rig.View(),fbxView:fbxpanel.View(),cineView:cine.View(),damage:glyphs.Panel(),shotView:shot.Empty(),cameraPanel:false,guides:false,slotsMode:false,shotWidth:0,shotHeight:0,screenView:scene.Navigation(),menuLabels:List.New(),playFocus:0,maximizePlay:false,screens:aspects.Session(),aspectMenu:aspects.Choices(),componentMenu:components.Menu(),colorPicker:rgb.Picker(0,false),material:mat.Panel(p.root),family:ancestry.Empty(),rowCache:hierarchy_rows.Cache(),sceneDraft:recovery.Slot(),gameDraft:recovery.Slot(),inputDraft:recovery.Slot(),rowDrag:rows_drag.Idle(),componentOrder:ordering.Create(),floatConsole:floating.Panel(),windows:windows.Create(),copied:copied,cut:sel.Empty(),link:debugger.Idle(),snapMenu:snaps.Menu(),workStyle:themes.Slot("unity",toolState.theme),adminStyle:themes.Slot("admin",preferences.overview.theme),theme:toolState.theme,paint:css.Style(),extensions:extension.View(),addon:extension.View(),addonReady:false,addonVisible:false,addonFocus:false,inspectorTop:0,inspectorBottom:0,design:List.New(),canvasDesign:List.New(),themeRevision:"",hoverControl:"",layout:panels.Open(p.root),dragTab:"",dropTab:"",tabX:0,tabY:0,tabMoved:false,layers:piercing.Empty(),box:region.Empty(),transform:group.Empty(),choice:sel.Single("1"),changes:sel.History(),mixed:mixed,initialDraft:"",untouched:false,mask:mask,ids:ids,fx:particles.View(),properties:props.Search(),texture:texture.View(),audio:sound.View(),mesh:meshes.View(),canvasView:canvases.View(),timeline:snapshot.Empty(),staging:Rc.New(snapshot.Empty()),monitorText:"",monitorError:false,monitorData:Json.Object(),settings:preferences,splitLeft:0,splitRight:0,splitEdge:"",previousSplit:0,emptySelection:false,wide:false,panelMax:"",lastTab:"",tabTime:0,tree:gui.search(),treeFocus:false,typing:false,folded:false,treeDetails:true,controlHint:"",foldTransform:false,foldMaterial:false,caret:0,lastNode:"",lastClick:0,menuX:0,menuY:0,menuHeading:"",commandGroup:"",browser_view:browser.View(),browsing:false,libraryCatalog:library_index.Create(),refactorTask:false,resizing:false,dock:0,history:logs.Buffer(),perf:perf.Stream(),perfPanel:performance.Panel(),tools:toolState,studio:List.New(),diagrams:List.New(),sprite:imp.View(),zh:zh,duo_confirm:false,duo_request:false,duo_running:false,duo_stop:false,playStage:"",playStarted:0,playSeconds:0,readyMask:0,duo_mask:0,duo_toggle:0,solo:false,paused:false,transport:-1,view:scene.Navigation(),dusk:false,tile:3,cell:0,left:0,slots:0,primitives:scene.Primitives(),shapes:shapes,cached_scene:"",cached_game:"",title:"",speed:"",palette:"",width:"",height:"",p:projectRef.Get(),game:false,playerPanel:false,id:"1",angle:0.53,zoom:1.0,nodes:nodes,names:names,first:0,devices:devices,widths:widths,heights:heights,files:files,current:"",picker:gui.search(),kind:"",device:-1,rowRename:false,edit:"",draft:"",select_all:false,status:lang.Pick(zh,"就绪","Ready"),task:host.Task(),action:"",frame:"Preview",log:"",agent:false,confirm:false,trust:false,trustPlay:false,trustedRoot:""};
     s.windows.streams.Push(s.perf);
     s.windows.cdn=s.cdn;
     s.windows.pipeline=builds.Pipelines(p.engine,p.root);
@@ -6904,6 +7048,8 @@ fn PaintPopup(s:State,v:gui.Ui,labels:List<string>,x:int64,y:int64,w:int64,rows:
             if(b.action=="Run"){detail="▶  "+detail;}
             gui.label(v,x+w-135,top+3,125,detail,0xc2cbd3,base);
             gui.hit(v,"pick"+ToString(ix),x+5,top,w-10,30);
+        }else if(s.kind=="Orientation"){
+            scene_tools.ViewRow(v,ix,ix==picker.active,s.zh,x+5,y+40+i*32,w-10,base);
         }else if(s.kind=="Layer"){
             const top=y+40+i*32;
             gui.button(v,"pick"+ToString(ix),x+5,top,w-10,labels.Get(ix as int32),TEXT,base);
@@ -7698,7 +7844,7 @@ fn FloatDrag(s:State,v:gui.Ui){
 }
 fn FloatEvent(s:State,v:gui.Ui)->bool{return s.FloatEvent(v);}
 pub fn Event(s:State,v:gui.Ui){s.Event(v);}
-pub fn Busy(s:State)->bool{return s.windows.code.Dirty() || (s.diagrams.Len()>0 && s.diagrams.Get(0).dirty) || (s.studio.Len()>0 && s.studio.Get(0).dirty) || (s.canvasDesign.Len()>0 && canvas_design.Dirty(s.canvasDesign.Get(0))) || (s.design.Len()>0 && designer.Dirty(s.design.Get(0))) || prefab.Dirty(s.damage.doc) || prefs.Dirty(s.settings) || particles.Dirty(s.fx) || imp.Dirty(s.sprite) || s.edit!="" || project.Dirty(s.p.game) || project.Dirty(s.p.scene);}
+pub fn Busy(s:State)->bool{return s.psdImport.Running() || s.windows.code.Dirty() || (s.diagrams.Len()>0 && s.diagrams.Get(0).dirty) || (s.studio.Len()>0 && s.studio.Get(0).dirty) || (s.canvasDesign.Len()>0 && canvas_design.Dirty(s.canvasDesign.Get(0))) || (s.design.Len()>0 && designer.Dirty(s.design.Get(0))) || prefab.Dirty(s.damage.doc) || prefs.Dirty(s.settings) || particles.Dirty(s.fx) || imp.Dirty(s.sprite) || s.edit!="" || project.Dirty(s.p.game) || project.Dirty(s.p.scene);}
 fn Checkpoint(s:State,d:project.Document,v:gui.Ui){s.Checkpoint(d,v);}
 fn InputKey(d:project.Document)->string{return "draft/input/"+d.path;}
 fn InputAvailable(s:State)->bool{

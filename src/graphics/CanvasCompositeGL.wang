@@ -1,11 +1,19 @@
 // Current-context compositor. CanvasPrepare owns layout, scissor and painter
 // order. Spine color targets stay on the GPU; readback is diagnostic only.
 import "Live2DGL.wang" as gl;
+import os;
 import "SpineGL.wang" as spine;
 import "../ui/CanvasSystem.wang" as ui;
 import "../ui/Batch.wang" as batch;
 import "../../packages/BlackEngine-Live2D/src/Native.wang" as native;
 @Version("1")
+
+fn ContextQuery()->ptr{
+    if(os.platform()=="macos"){return Ptr.Resolve("/System/Library/Frameworks/OpenGL.framework/OpenGL","CGLGetCurrentContext");}
+    if(os.platform()=="windows"){return Ptr.Resolve("opengl32.dll","wglGetCurrentContext");}
+    if(os.platform()=="linux"){return Ptr.Resolve("libGL.so.1","glXGetCurrentContext");}
+    return Ptr.Null();
+}
 
 fn Program(cell:ptr)->int64{
     const v=spine.Compile(35633,r#"#version 120
@@ -41,10 +49,43 @@ void main(){
     return program;
 }
 
+// Validate the CPU stream before it reaches native client arrays. Callers
+// may check a batch off the render thread without owning any GL context.
+pub fn PreparedError(sys:ui.CanvasSystem)->string{
+    const b=sys.batch;
+    if(sys.renderError!=""){return sys.renderError;}
+    if(b.dirty || b.retaining || b.rebuilds==0){return "Call BatchPrepare before DrawPrepared";}
+    if(b.quads.Len()>262144 || b.verts.Len()!=b.quads.Len()*4){return "Invalid prepared geometry";}
+    var at:int64=0;
+    for run in b.batches{
+        if(run.start!=at || run.count<=0 || run.count%4!=0 || run.count>b.verts.Len()-at){
+            return "Invalid prepared draw range";
+        }
+        const end=at+run.count;
+        while(at<end){
+            const q=b.quads.Get((at/4) as int32);
+            if(q.atlas_id!=run.atlas_id || q.additive!=run.additive){
+                return "Prepared draw state changed";
+            }
+            if((q.atlas_id< -1 || q.picture>=0) &&
+                (q.picture<0 || q.picture>=b.pictures.Len() || q.atlas_id!= -2-q.picture ||
+                q.source_id<0 || q.source_id>=sys.elements.Len())){
+                return "Unbound prepared picture";
+            }
+            if(q.atlas_id>=1000000 && q.atlas_id-1000000>=sys.elements.Len()){return "Unbound prepared SpineView";}
+            if(q.glyph>=b.atlas.count){return "Invalid prepared glyph";}
+            at+=4;
+        }
+    }
+    if(at!=b.verts.Len()){return "Incomplete prepared draw ranges";}
+    return "";
+}
+
 class Source {texture:int64;version:int64;renders:int64;w:int64;h:int64;}
 class Live {owner:Rc<gl.Renderer>;}
 pub class Compositor {
     canvas:Rc<ui.CanvasSystem>;target:gl.Renderer;
+    current:ptr;owner:ptr;
     program:int64;transform:int64;packed:int64;uniform:ptr;bindBuffer:ptr;
     vertices:ptr;indices:ptr;capacity:int32;versions:List<int64>;
     slots:Map<int64,int32>;live:List<Live>;
@@ -52,6 +93,12 @@ pub class Compositor {
     calls:int64;spines:int64;rewrites:int64;uploads:int64;growths:int64;error:string;
 
     fn Fail(message:string)->bool{self.error=message;return false;}
+    fn Ready()->bool{
+        self.error="";self.calls=0;self.spines=0;self.rewrites=0;
+        if(self.program==0){return self.Fail("Closed compositor");}
+        if(Ptr.CallPtr(self.current)!=self.owner){return self.Fail("Canvas GL context is not current");}
+        return true;
+    }
     pub fn BindSpine(id:int64,layer:gl.Renderer)->bool{
         const sys=self.canvas.Get();
         if(self.program==0 || id<0 || id>=sys.elements.Len() || sys.elements.Get(id as int32).kind!="SpineView" ||
@@ -161,10 +208,21 @@ pub class Compositor {
     // Pass offscreen=false for the current window. The caller advances
     // simulations and produces the Spine targets once per fixed sample.
     pub fn Draw(offscreen:bool)->bool{
+        if(!self.Ready()){return false;}
+        ui.CanvasPrepare(self.canvas.Get());
+        return self.Submit(offscreen);
+    }
+    // Explicit batches can include a tilemap, in-game effects, or hand-built
+    // overlays. Re-running CanvasPrepare here would discard those vertices.
+    // Reject stale and malformed runs before touching the framebuffer.
+    pub fn DrawPrepared(offscreen:bool)->bool{
+        if(!self.Ready()){return false;}
+        const problem=PreparedError(self.canvas.Get());
+        if(problem!=""){return self.Fail(problem);}
+        return self.Submit(offscreen);
+    }
+    fn Submit(offscreen:bool)->bool{
         const r=self.target;const sys=self.canvas.Get();const b=sys.batch;
-        self.error="";self.calls=0;self.spines=0;self.rewrites=0;
-        if(self.program==0){return self.Fail("Closed compositor");}
-        ui.CanvasPrepare(sys);
         if(sys.renderError!=""){return self.Fail(sys.renderError);}
         Ptr.CallVoid(r.active,33984);
         if(!self.Pack()){Ptr.CallVoid(r.bind,3553,0);return false;}
@@ -201,6 +259,7 @@ pub class Compositor {
     }
     pub fn Close(){
         if(self.program==0){return;}
+        if(Ptr.CallPtr(self.current)!=self.owner){self.Fail("Close on the owning canvas GL context");return;}
         const r=self.target;
         for page in self.pages{
             Ptr.StoreI32(r.cell,page.texture);Ptr.CallVoid(gl.Need("glDeleteTextures"),1,r.cell);
@@ -216,6 +275,10 @@ fn Point(p:ptr,x:float64,y:float64,u:float64,v:float64,rgba:int64){
 }
 pub fn New(sys:ui.CanvasSystem,w:int32,h:int32)->Compositor{
     Assert(w>0 && h>0 && w<=4096 && h<=4096);
+    const current=ContextQuery();
+    if(Ptr.IsNull(current)){Panic("Canvas GL requires a desktop GL host");}
+    const owner=Ptr.CallPtr(current);
+    if(Ptr.IsNull(owner)){Panic("Canvas GL requires a current context");}
     const r=gl.New();const program=Program(r.cell);Assert(program!=0);
     const uniform=gl.Need("glUniform1i");Ptr.CallVoid(r.use,program);
     Ptr.CallVoid(uniform,gl.Uniform(program,"page"),0);Ptr.CallVoid(r.use,0);
@@ -236,7 +299,7 @@ pub fn New(sys:ui.CanvasSystem,w:int32,h:int32)->Compositor{
     const param=gl.Need("glTexParameteri");
     Ptr.CallVoid(param,3553,10241,9728);Ptr.CallVoid(param,3553,10240,9728);
     r.width=w;r.height=h;r.color=r.Texture(w,h,Ptr.Null());r.frame=r.Target(r.color);
-    return new Compositor{canvas:Rc.New(sys),target:r,program:program,transform:gl.Uniform(program,"transform"),
+    return new Compositor{canvas:Rc.New(sys),target:r,current:current,owner:owner,program:program,transform:gl.Uniform(program,"transform"),
         packed:gl.Uniform(program,"pma"),uniform:uniform,bindBuffer:gl.Need("glBindBuffer"),vertices:Ptr.Null(),
         indices:Ptr.Null(),capacity:0,versions:List.New(),slots:Map.New(),live:List.New(),byElement:Map.New(),
         pages:List.New(),upload:Ptr.Null(),size:0,calls:0,spines:0,rewrites:0,uploads:0,growths:0,error:""};

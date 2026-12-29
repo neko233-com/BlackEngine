@@ -31,7 +31,7 @@ pwsh -NoProfile -File ./run.ps1 -Mode smoke
 pwsh -NoProfile -File ./measure-gi.ps1
 ```
 
-`verify` 在 VM 和 native 两种后端运行 FPS、SLG、模拟经营玩法测试，并编译窗口入口。`smoke` 将 19 张 1920×1080 截图保存到 `window/build/shots/`（BMP，macOS 另存 PNG），自动比较间接光、守卫的地面倒影和暖灯恢复前后的画面。`measure-gi.ps1` 分别测量直接光和完整渲染，包含后处理，不包含 HUD、窗口呈现或截图。模式 6 为直接光，模式 0 为完整渲染。每种模式采样两组，每组预热 8 帧后统计 48 帧。GPU 查询不可用时会明确报告。`wang-gui v0.4.0` 固定在 `window/wang.lock`。
+`verify` 在 VM 和 native 两种后端运行 FPS、SLG、模拟经营玩法测试，并编译窗口入口。`smoke` 将 19 张 1920×1080 截图保存到 `window/build/shots/`（BMP，macOS 另存 PNG），自动比较间接光、守卫的地面倒影和暖灯恢复前后的画面。`measure-gi.ps1` 分别测量直接光和完整渲染，包含后处理，不包含 HUD、窗口呈现或截图。模式 6 为直接光，模式 0 为完整渲染。每种模式采样两组，每组预热 8 帧后统计 48 帧。GPU 查询不可用时会明确报告。`window/wang.lock` 与编辑器锁定同一个 `wang-gui` 稳定版标签和提交。
 
 ## 美术素材
 

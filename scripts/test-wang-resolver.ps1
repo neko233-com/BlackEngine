@@ -108,7 +108,11 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
         Assert-CompilerRefusal {& "$tools/test-framework-project.ps1"} 'Missing global'
         if (!@(& $demo -Action List -Root $base).Count) {throw 'Demo listing must not require a compiler'}
         [IO.File]::WriteAllText($release,'global')
-        if (!$IsWindows) { [IO.File]::SetUnixFileMode($release,[IO.UnixFileMode]'UserRead,UserExecute') }
+        if (!$IsWindows) {
+            [IO.File]::SetUnixFileMode($release,[IO.UnixFileMode]'UserRead')
+            Assert-CompilerRefusal {Get-Wang} 'Missing global'
+            [IO.File]::SetUnixFileMode($release,[IO.UnixFileMode]'UserRead,UserExecute')
+        }
         Set-EditorResolverFixture $release
         Assert-CompilerPath $release
         $notExecutable=Join-Path $base 'not-a-compiler.txt'
@@ -130,7 +134,7 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
         if ((Resolve-PublishedEditorCompiler $release) -cne $release) {throw 'Distribution rejected matching release'}
         Assert-CompilerRefusal {Resolve-PublishedEditorCompiler $override} 'published Wang'
         $env:WANG_EXE="$base/missing"
-        Assert-CompilerRefusal {Get-Wang} 'Invalid WANG_EXE'
+        Assert-CompilerRefusal {Get-Wang} 'Missing global'
 
         Assert-CompilerRefusal {& $demo -Action Check -Root $base} 'Invalid WANG_EXE'
 

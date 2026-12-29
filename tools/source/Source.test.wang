@@ -1,9 +1,93 @@
+import "../../src/tools/GuiDependency.wang" as dep;
 import "Host.wang" as h;
+import "Gui.wang" as gui;
 import "Full.wang" as desktop;
 import "Windows.wang" as windows;
 import "Tests.wang" as tests;
+import "Runtimes.wang" as runtimes;
 @Version("1")
 
+@Test
+fn RuntimeLockBindsBothOfficialSdksAndAllMobileTargets(){
+    const pin=h.Release();
+    const text=h.Read("platforms/runtime.lock.json");
+    const lock=Json.Parse(text);
+    Assert(runtimes.ValidLock(lock,pin));
+    for id in ["windows-embed","web","android","ios"]{
+        Assert(!runtimes.ValidLock(Json.Parse(text.Replace("\""+id+"\"","\"missing\"")),pin));
+    }
+    for id in ["windows-embed","web"]{
+        const module=Json.Get(lock,"modules."+id);
+        const file=h.Str(module,"file");
+        const renamed="blackengine-"+id+"-wang-"+h.Str(pin,"version")+".zip";
+        Assert(!runtimes.ValidLock(Json.Parse(text.Replace(file,renamed)),pin));
+        Assert(!runtimes.ValidLock(Json.Parse(text.Replace(h.Str(module,"sha256"),h.Str(pin,"headerSha256"))),pin));
+        const ambiguous=Json.Parse(Json.Stringify(pin).Replace(file,file.Replace(".","_")));
+        Assert(!runtimes.ValidLock(lock,ambiguous));
+    }
+    for member in ["wang_wasm.wasm","wang_embed.dll.lib","arm64-v8a/libwang_embed.so","aarch64-apple-ios-sim/libwang_embed.a"]{
+        Assert(!runtimes.ValidLock(Json.Parse(text.Replace(member,"unknown")),pin));
+    }
+    Assert(!runtimes.ValidLock(Json.Parse(text.Replace("\"bytes\":","\"size\":")),pin));
+}
+
+@Test
+fn OneOfficialGuiRevision(){
+    const manifest=h.Read("editor/wang.toml");
+    const lock=h.Read("editor/wang.lock");
+    const revision=gui.Revision(manifest,lock);
+    Assert(h.Hex(revision,40));
+    Assert(dep.Stable(dep.Version()));
+    AssertEq(dep.Selector(dep.Version()),"tag");
+    AssertEq(dep.Declaration("main"),"");
+    AssertEq(dep.LockRow("main",revision),"");
+    const branch=manifest.Replace("tag = \""+dep.Version()+"\"","branch = \"main\"");
+    const mutable=lock.Replace("selector = \"tag\"","selector = \"branch\"").Replace(dep.Version(),"main");
+    AssertEq(gui.Revision(branch,mutable),"");
+    AssertEq(gui.Revision(manifest.Replace(dep.Declaration(dep.Version()),"gui = \{ path = \"local\" }"),lock),"");
+    AssertEq(gui.Revision(manifest.Replace("wang-gui","local-gui"),lock),"");
+    AssertEq(gui.Revision(manifest+manifest,lock),"");
+    AssertEq(gui.Revision(manifest,lock+lock),"");
+    AssertEq(gui.Revision(manifest,lock.Replace("selector = ","wrong = ")),"");
+    AssertEq(gui.Revision(manifest,lock.Replace(revision,"123")),"");
+    AssertEq(h.Str(gui.Pin("editor"),"tag"),dep.Version());
+    AssertEq(revision,dep.Commit());
+    for dir in ["examples/ChronoArena","packages/shader2d","packages/skinned-mesh"]{AssertEq(h.Str(gui.Pin(dir),"commit"),revision);}
+    Assert(h.Read("src/tools/GuiDependency.wang").Contains(revision));
+}
+@Test
+fn OnlyStableGuiReleases(){
+    Assert(gui.CanAdvance("v0.9.20","v0.10.0"));
+    Assert(gui.CanAdvance("v0.12.2","v1.0.0"));
+    Assert(gui.CanAdvance("v1.2.11","v1.2.11"));
+    Assert(!gui.CanAdvance("v1.2.11","v1.2.9"));
+    Assert(!gui.CanAdvance("v1.2.11","v0.99.99"));
+    Assert(!gui.CanAdvance("v1.0.0","v2.0.0-beta"));
+    Assert(!gui.CanAdvance("unknown","v1.0.0"));
+    Assert(!gui.CanAdvance("main","v1.0.0"));
+    const prefix=gui.Origin()+"/releases/tag/";
+    for tag in ["v0.6.0","v1.11.102"]{
+        AssertEq(gui.ReleaseTag(prefix+tag),tag);
+        AssertEq(gui.ReleaseTag("https://example.com/releases/tag/"+tag),"");
+    }
+    for bad in ["main","v0.4.0-beta.1","v02.2.1","v2.1","v1.2.3/extra","v1.2.3?test=1","1.2.3",""]{
+        AssertEq(gui.ReleaseTag(prefix+bad),"");
+    }
+    const tag="v0.6.0";const ref="refs/tags/"+tag;
+    const object="03f44829db3715f3362535fbd721b69f3c5f78d4";
+    const commit="3843dcc060948529e5e0bdcecee3335727887f89";
+    AssertEq(gui.Peel(tag,object+"\t"+ref+"\n"+commit+"\t"+ref+"^\{}"),commit);
+    AssertEq(gui.Peel(tag,commit+"\t"+ref),commit);
+    AssertEq(gui.Peel(tag,commit+"\t"+ref+"^\{}"),"");
+    AssertEq(gui.Peel(tag,object+"\t"+ref+"\n"+commit+"\t"+ref),"");
+    const pin=Json.Object();h.Text(pin,"git",gui.Origin());h.Text(pin,"selector","tag");h.Text(pin,"tag",tag);
+    AssertEq(gui.Slot(pin),"selector-v2-bf6bb69ed5f961528a5897e3daeac84fdf9a2e211626b08cd473e64eca2a246c");
+    const manifest="[dependencies]\n"+dep.Declaration(tag);
+    const lock="version = 2\n\n[[packages]]\n"+dep.LockRow(tag,commit);
+    AssertEq(gui.Revision(manifest,lock),commit);
+    AssertEq(gui.Revision(manifest.Replace(tag,"v2.3.4"),lock),"");
+    AssertEq(gui.Revision(manifest,lock.Replace("\"tag\"","\"branch\"")),"");
+}
 @Test
 fn SourcePaths(){
     AssertEq(h.Normalize("editor/src/../../src/core/Logger.wang"),"src/core/Logger.wang");
@@ -13,15 +97,25 @@ fn SourcePaths(){
     Assert(h.Relative("tools/native/inputs.txt"));
 }
 @Test
-fn GlobalCompilerPaths(){
+fn EditorCallBoundaries(){
+    Assert(!tests.Interactive("fn PerspectiveFovTracksTheSceneNotTheWindow() \{}"));
+    for sample in ["gui.window (", "window\n(", "gui.maximized_window(", "gui.window_backend(", "Ptr . Resolve", "extern \"platform\""]{
+        Assert(tests.Interactive(sample));
+    }
+}
+@Test
+fn CurrentCompilerPaths(){
     const exe="wang"+h.Ext();
-    Assert(!h.GlobalCandidate(exe));
-    Assert(!h.GlobalCandidate("./"+exe));
-    Assert(!h.GlobalCandidate(h.Root()+"/build/toolchain/"+exe));
     const dir=h.Parent(h.Root());
-    Assert(!h.GlobalCandidate(dir+"/wang/target/release/"+exe));
-    Assert(!h.GlobalCandidate(dir+"/wang/target/debug/"+exe));
     Assert(h.GlobalCandidate(dir+"/global bin/"+exe));
+    Assert(!h.GlobalCandidate(h.Root()+"/bin/"+exe));
+    Assert(!h.GlobalCandidate(dir+"/wang/target/debug/"+exe));
+    Assert(!h.GlobalCandidate(dir+"/wang/target/release/"+exe));
+    AssertEq(h.CompilerPath(dir+"/nonexistent/"+exe),dir+"/nonexistent/"+exe);
+    AssertEq(h.CompilerPath(dir+"/wang/target/debug/"+exe),"");
+    Assert(h.SourceVersion("wang 1.0.10"));
+    Assert(!h.SourceVersion("wang 1.0.9-debug"));
+    Assert(!h.SourceVersion("other 1.0.9"));
 }
 @Test
 fn LockedSourceAndDistributionCompiler(){
@@ -53,7 +147,26 @@ fn NoShellOrUserPayload(){
 fn WindowsPackagingIdentity(){
     AssertEq(windows.MsiVersion("0.4.10"),"0.4.2815");
     AssertEq(windows.MsiVersion("0.4.10-preview.0"),"0.4.2560");
+    AssertEq(windows.MsiVersion("0.4.14-preview.1"),"0.4.3585");
+    AssertEq(windows.MsiVersion("0.4.14-preview.254"),"0.4.3838");
+    AssertEq(windows.MsiVersion("0.4.14"),"0.4.3839");
     AssertEq(windows.MsiVersion("255.255.255"),"255.255.65535");
+}
+@Test
+fn ProjectMenuAndSideBySideFileHandlers(){
+    const entry="bootstrap/windows-x64/bin/Editor.exe";
+    const xml=windows.Author(["be.exe",entry,"assets/Example & Scene.wang"],entry);
+    Assert(xml.Contains("Scope=\"perUser\""));
+    Assert(xml.Contains("UpgradeCode=\"4FCC248B-7179-46A3-89A2-6C04995EEF2B\""));
+    Assert(xml.Contains("Schedule=\"afterInstallInitialize\""));
+    Assert(xml.Contains("Example &amp; Scene.wang"));
+    Assert(xml.Contains("Target=\"[#StudioLauncher]\" WorkingDirectory=\"INSTALLFOLDER\""));
+    Assert(!xml.Contains("Arguments="));
+    Assert(windows.ProjectVerbs(xml));
+    Assert(!windows.ProjectVerbs(xml.Replace("project.toml","*.toml")));
+    Assert(!windows.ProjectVerbs(xml.Replace("--project &quot;%1&quot;","--project %1")));
+    Assert(!windows.ProjectVerbs(xml.Replace("NeverDefault","DefaultAppliesTo")));
+    Assert(!windows.ProjectVerbs(xml.Replace("SystemFileAssociations\\","")));
 }
 @Test
 fn ReviewedPlans(){

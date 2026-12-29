@@ -1,0 +1,334 @@
+// Runtime view of the render scene. Cache local bounds and rotation axes.
+// Visibility, opacity, world transforms and target positions stay live.
+import "../core/Bmath.wang" as math;
+import "../core/Scene.wang" as scene;
+import "Occlusion.wang" as occlusion;
+
+@Version("1")
+
+fn Finite3(x: float64, y: float64, z: float64) -> bool {
+    return x-x == 0.0 && y-y == 0.0 && z-z == 0.0;
+}
+
+// A room or a merged level mesh can surround the player. In that case
+// entering its bounding box tells us nothing. Test the two-sided indexed
+// surfaces along the sight line instead, using the same scaled local axes.
+fn InteriorContact(mesh: scene.Mesh, scale: math.Vec3,
+                   ax: float64, ay: float64, az: float64,
+                   ex: float64, ey: float64, ez: float64, radius: float64) -> float64 {
+    const dx = ex-ax; const dy = ey-ay; const dz = ez-az;
+    const p = mesh.positions;
+    const count = p.Len()/3;
+    var first = -1.0;
+    var i: int32 = 0;
+    while (i < mesh.indices.Len()) {
+        const a = mesh.indices.Get(i);
+        const b = mesh.indices.Get(i+1);
+        const c = mesh.indices.Get(i+2);
+        i += 3;
+        if (a < 0 || b < 0 || c < 0 || a >= count || b >= count || c >= count) { return -1.0; }
+        const j = (3*a) as int32; const k = (3*b) as int32; const l = (3*c) as int32;
+        const x = p.Get(j)*scale.x; const y = p.Get(j+1)*scale.y; const z = p.Get(j+2)*scale.z;
+        const ux = p.Get(k)*scale.x-x; const uy = p.Get(k+1)*scale.y-y; const uz = p.Get(k+2)*scale.z-z;
+        const vx = p.Get(l)*scale.x-x; const vy = p.Get(l+1)*scale.y-y; const vz = p.Get(l+2)*scale.z-z;
+        const px = dy*vz-dz*vy; const py = dz*vx-dx*vz; const pz = dx*vy-dy*vx;
+        const det = ux*px+uy*py+uz*pz;
+        if (det == 0.0 || det-det != 0.0) { continue; }
+        const sx = ax-x; const sy = ay-y; const sz = az-z;
+        const u = (sx*px+sy*py+sz*pz)/det;
+        if (u-u != 0.0 || u < -1e-9 || u > 1.000000001) { continue; }
+        const qx = sy*uz-sz*uy; const qy = sz*ux-sx*uz; const qz = sx*uy-sy*ux;
+        const v = (dx*qx+dy*qy+dz*qz)/det;
+        if (v-v != 0.0 || v < -1e-9 || u+v > 1.000000001) { continue; }
+        const t = (vx*qx+vy*qy+vz*qz)/det;
+        if (t-t != 0.0 || t < 0.0) { continue; }
+        // Convert normal clearance to a fraction of this oblique sight ray.
+        const nx = uy*vz-uz*vy; const ny = uz*vx-ux*vz; const nz = ux*vy-uy*vx;
+        const padding = radius*Math.Sqrt(nx*nx+ny*ny+nz*nz)/Math.Abs(det);
+        if (padding-padding != 0.0) { continue; }
+        const contact = Math.Max(0.0,t-padding);
+        if (contact <= 1.0 && (first < 0.0 || contact < first)) { first = contact; }
+    }
+    return first;
+}
+
+class MeshBounds {
+    id: int64;
+    mesh: Weak<scene.Mesh>;
+    positions: int32;
+    indices: int32;
+    valid: bool;
+    x0: float64; y0: float64; z0: float64;
+    x1: float64; y1: float64; z1: float64;
+    rx: float64; ry: float64; rz: float64;
+    xx: float64; xy: float64; xz: float64;
+    yx: float64; yy: float64; yz: float64;
+    zx: float64; zy: float64; zz: float64;
+
+    // Unreferenced vertices should not obstruct the camera. Reject the whole
+    // mesh on a malformed triangle rather than keeping a partial collider.
+    fn Measure(e: scene.Entity) {
+        const mesh = e.mesh;
+        self.id = e.id;
+        self.mesh = e.assets.mesh.Downgrade();
+        self.positions = mesh.positions.Len();
+        self.indices = mesh.indices.Len();
+        self.valid = false;
+        if (self.indices < 3 || self.indices % 3 != 0 || self.positions % 3 != 0) { return; }
+        const count = self.positions / 3;
+        for i in 0..self.indices {
+            const index = mesh.indices.Get(i as int32);
+            if (index < 0 || index >= count) { return; }
+            const start = (index * 3) as int32;
+            const x = mesh.positions.Get(start);
+            const y = mesh.positions.Get(start + 1);
+            const z = mesh.positions.Get(start + 2);
+            if (!Finite3(x, y, z)) { return; }
+            if (i == 0) {
+                self.x0 = x; self.y0 = y; self.z0 = z;
+                self.x1 = x; self.y1 = y; self.z1 = z;
+            } else {
+                self.x0 = Math.Min(self.x0, x); self.x1 = Math.Max(self.x1, x);
+                self.y0 = Math.Min(self.y0, y); self.y1 = Math.Max(self.y1, y);
+                self.z0 = Math.Min(self.z0, z); self.z1 = Math.Max(self.z1, z);
+            }
+        }
+        self.valid = true;
+    }
+
+    // Mat4Trs uses Rz * Ry * Rx. Recomputing just these nine coefficients
+    // on rotation changes avoids building temporary 4x4 matrices per object.
+    fn Orient(r: math.Vec3) {
+        if (r.x == self.rx && r.y == self.ry && r.z == self.rz) { return; }
+        self.rx = r.x; self.ry = r.y; self.rz = r.z;
+        const cx = Math.Cos(r.x); const sx = Math.Sin(r.x);
+        const cy = Math.Cos(r.y); const sy = Math.Sin(r.y);
+        const cz = Math.Cos(r.z); const sz = Math.Sin(r.z);
+        self.xx = cz*cy; self.xy = cz*sy*sx - sz*cx; self.xz = cz*sy*cx + sz*sx;
+        self.yx = sz*cy; self.yy = sz*sy*sx + cz*cx; self.yz = sz*sy*cx - cz*sx;
+        self.zx = -sy;   self.zy = cy*sx;            self.zz = cy*cx;
+    }
+
+    // Inverse of Mat4Trs: undo translation, then transpose the rotation.
+    // Scale the box, not the ray, so mirrored axes and zero-thickness walls
+    // need no division and camera clearance remains in world units.
+    fn Contact(e: scene.Entity, aim: math.Vec3, eye: math.Vec3, radius: float64) -> float64 {
+        const t = e.transform;
+        const p = t.position;
+        const s = t.scale;
+        const dx = aim.x-p.x; const dy = aim.y-p.y; const dz = aim.z-p.z;
+        const fx = eye.x-p.x; const fy = eye.y-p.y; const fz = eye.z-p.z;
+        const ax = self.xx*dx + self.yx*dy + self.zx*dz;
+        const ay = self.xy*dx + self.yy*dy + self.zy*dz;
+        const az = self.xz*dx + self.yz*dy + self.zz*dz;
+        const ex = self.xx*fx + self.yx*fy + self.zx*fz;
+        const ey = self.xy*fx + self.yy*fy + self.zy*fz;
+        const ez = self.xz*fx + self.yz*fy + self.zz*fz;
+        const x0 = self.x0*s.x; const x1 = self.x1*s.x;
+        const y0 = self.y0*s.y; const y1 = self.y1*s.y;
+        const z0 = self.z0*s.z; const z1 = self.z1*s.z;
+        if (!Finite3(x0,y0,z0) || !Finite3(x1,y1,z1)) { return -1.0; }
+        // A coplanar floor under a horizontal sight line has no volume.
+        if ((x0 == x1 && ax == x0 && ex == x0) ||
+            (y0 == y1 && ay == y0 && ey == y0) ||
+            (z0 == z1 && az == z0 && ez == z0)) { return -1.0; }
+        const entry = occlusion.SightEntry(ax,ay,az,ex,ey,ez,x0,y0,z0,x1,y1,z1,radius);
+        if (entry != 0.0) { return entry; }
+        return InteriorContact(e.mesh,s,ax,ay,az,ex,ey,ez,radius);
+    }
+
+    // Maximum dot product of any transformed corner relative to the aim
+    // point. Projecting the normal onto each scaled axis handles mirrors.
+    fn Support(t: scene.Transform, aim: math.Vec3, x: float64, y: float64, z: float64) -> float64 {
+        const a = (self.xx*x + self.yx*y + self.zx*z) * t.scale.x;
+        const b = (self.xy*x + self.yy*y + self.zy*z) * t.scale.y;
+        const c = (self.xz*x + self.yz*y + self.zz*z) * t.scale.z;
+        const p = t.position;
+        return x*(p.x-aim.x) + y*(p.y-aim.y) + z*(p.z-aim.z)
+            + Math.Max(self.x0*a, self.x1*a)
+            + Math.Max(self.y0*b, self.y1*b)
+            + Math.Max(self.z0*c, self.z1*c);
+    }
+
+}
+
+// Accumulate the distance interval shared by every part of one actor.
+// Normals for the six frustum planes are computed once per shot.
+class FrameRange {
+    x: float64; y: float64; z: float64;
+    hx: float64; hy: float64; hz: float64;
+    vx: float64; vy: float64; vz: float64;
+    distance: float64; required: float64; limit: float64;
+
+    fn Begin(aim: math.Vec3, eye: math.Vec3, up: math.Vec3, fov: float64, aspect: float64, fill: float64) -> bool {
+        const dx = eye.x-aim.x; const dy = eye.y-aim.y; const dz = eye.z-aim.z;
+        const distance = Math.Sqrt(dx*dx + dy*dy + dz*dz);
+        var x = 0.0; var y = 0.0; var z = 1.0;
+        if (distance > 0.000001) {
+            x = dx/distance; y = dy/distance; z = dz/distance;
+        }
+        const u = up.y*z-up.z*y; const v = up.z*x-up.x*z; const w = up.x*y-up.y*x;
+        const norm = Math.Sqrt(u*u + v*v + w*w);
+        if (!(norm > 0.000001)) { return false; }
+        const half = Math.Tan(math.Rad(fov) * 0.5) * fill;
+        if (!(half > 0.0 && aspect*half > 0.0)) { return false; }
+        const h = 1.0 / (norm * half * aspect);
+        const k = 1.0 / (norm * half);
+        if (!Finite3(h,k,half)) { return false; }
+        self.x = x; self.y = y; self.z = z;
+        self.hx = h*u; self.hy = h*v; self.hz = h*w;
+        self.vx = (y*w-z*v) * k; self.vy = (z*u-x*w) * k; self.vz = (x*v-y*u) * k;
+        self.distance = distance;
+        self.required = 0.0;
+        self.limit = -1.0;
+        return true;
+    }
+
+    fn Include(box: MeshBounds, t: scene.Transform, aim: math.Vec3, near: float64, far: float64) -> bool {
+        const x = self.x; const y = self.y; const z = self.z;
+        var required = box.Support(t,aim,x,y,z) + near;
+        required = Math.Max(required, box.Support(t,aim,x+self.hx,y+self.hy,z+self.hz));
+        required = Math.Max(required, box.Support(t,aim,x-self.hx,y-self.hy,z-self.hz));
+        required = Math.Max(required, box.Support(t,aim,x+self.vx,y+self.vy,z+self.vz));
+        required = Math.Max(required, box.Support(t,aim,x-self.vx,y-self.vy,z-self.vz));
+        const limit = far - box.Support(t,aim,-x,-y,-z);
+        if (!Finite3(required,limit,self.distance) || limit <= 0.000001) { return false; }
+        self.required = Math.Max(self.required, required);
+        if (self.limit < 0.0 || limit < self.limit) { self.limit = limit; }
+        return self.required <= self.limit;
+    }
+}
+
+pub class CameraScene {
+    owner: Rc<scene.Scene>;
+    bound: bool;
+    collisions: bool;
+    bounds: List<MeshBounds>;
+    ignored: Map<int64,bool>;
+    frame: FrameRange;
+    blocker: int64;
+    measures: int64;
+
+    fn Bind(world: scene.Scene) {
+        self.owner = Rc.New(world);
+        self.bound = true;
+        self.bounds.Clear();
+        self.ignored.Clear();
+        self.blocker = -1;
+        self.measures = 0;
+    }
+
+    fn Unbind() {
+        self.Bind(scene.SceneNew());
+        self.bound = false;
+    }
+
+    // Use for triggers, foliage, camera rigs and other nonblocking entities.
+    pub fn Ignore(id: int64, ignore: bool) {
+        if (ignore) { self.ignored.Set(id, true); }
+        else { self.ignored.Remove(id); }
+    }
+
+    // Notify the camera after editing vertices or indices in place. The
+    // entity's old mesh pin expires automatically when SetMesh replaces it.
+    pub fn Invalidate(id: int64) {
+        for box in self.bounds {
+            if (box.id == id) { box.positions = -1; }
+        }
+    }
+
+    fn Find(id: int64, slot: int32) -> int32 {
+        if (!self.bound) { return -1; }
+        const world = self.owner.Get();
+        var at = slot;
+        if (at < 0 || at >= world.entities.Len() || world.entities.Get(at).id != id) {
+            at = -1;
+            for i in 0..world.entities.Len() {
+                if (world.entities.Get(i as int32).id == id) { at = i as int32; break; }
+            }
+        }
+        if (at < 0) { return -1; }
+        const p = world.entities.Get(at).transform.position;
+        if (!Finite3(p.x,p.y,p.z)) { return -1; }
+        return at;
+    }
+
+    fn Prepare(e: scene.Entity, slot: int32) -> bool {
+        const t = e.transform;
+        if (!Finite3(t.position.x,t.position.y,t.position.z) || !Finite3(t.rotation.x,t.rotation.y,t.rotation.z)
+            || !Finite3(t.scale.x,t.scale.y,t.scale.z)) { return false; }
+        while (self.bounds.Len() <= slot) {
+            self.bounds.Push(new MeshBounds {
+                id: 0, mesh: Weak.New(), positions: -1, indices: -1, valid: false,
+                x0: 0.0, y0: 0.0, z0: 0.0, x1: 0.0, y1: 0.0, z1: 0.0,
+                rx: 0.0, ry: 0.0, rz: 0.0,
+                xx: 1.0, xy: 0.0, xz: 0.0, yx: 0.0, yy: 1.0, yz: 0.0, zx: 0.0, zy: 0.0, zz: 1.0,
+            });
+        }
+        const box = self.bounds.Get(slot);
+        if (box.id != e.id || box.mesh.StrongCount() == 0 ||
+            box.positions != e.mesh.positions.Len() || box.indices != e.mesh.indices.Len()) {
+            box.Measure(e);
+            self.measures += 1;
+        }
+        if (!box.valid) { return false; }
+        box.Orient(t.rotation);
+        return true;
+    }
+
+    fn FitDistance(subject: int32, aim: math.Vec3, eye: math.Vec3, up: math.Vec3, fov: float64,
+                   near: float64, far: float64, aspect: float64, fill: float64) -> float64 {
+        if (!self.bound || subject < 0 || subject >= self.owner.Get().entities.Len() ||
+            !Finite3(fov,near,far) || !(fov > 0.0 && fov < 180.0 && near > 0.0 && far > near)) { return -1.0; }
+        const world = self.owner.Get();
+        const actor = world.entities.Get(subject);
+        if (!self.frame.Begin(aim,eye,up,fov,aspect,fill) || !self.Prepare(actor, subject) ||
+            !self.frame.Include(self.bounds.Get(subject),actor.transform,aim,near,far)) { return -1.0; }
+        // Positive actor IDs tie a character's meshes to one player pose.
+        // Zero means unassigned and must not group unrelated scenery.
+        if (actor.actor > 0) {
+            for i in 0..world.entities.Len() {
+                const slot = i as int32;
+                const part = world.entities.Get(slot);
+                if (slot == subject || part.actor != actor.actor || !part.visible || part.material.alpha <= 0) { continue; }
+                if (!self.Prepare(part,slot) ||
+                    !self.frame.Include(self.bounds.Get(slot),part.transform,aim,near,far)) { return -1.0; }
+            }
+        }
+        // Retain the authored distance if the entire actor already fits.
+        return Math.Min(self.frame.limit, Math.Max(self.frame.distance, self.frame.required));
+    }
+
+    fn Nearest(aim: math.Vec3, eye: math.Vec3, radius: float64, subject: int32) -> float64 {
+        self.blocker = -1;
+        if (!self.bound || !self.collisions) { return -1.0; }
+        const world = self.owner.Get();
+        var actor: int64 = 0;
+        if (subject >= 0 && subject < world.entities.Len()) { actor = world.entities.Get(subject).actor; }
+        var nearest = -1.0;
+        for i in 0..world.entities.Len() {
+            const slot = i as int32;
+            if (slot == subject) { continue; }
+            const e = world.entities.Get(slot);
+            if (!e.visible || e.material.alpha < 255 || (actor > 0 && e.actor == actor) || self.ignored.Has(e.id)) { continue; }
+            if (!self.Prepare(e, slot)) { continue; }
+            const contact = self.bounds.Get(slot).Contact(e, aim, eye, radius);
+            if (contact >= 0.0 && (nearest < 0.0 || contact < nearest || (contact == nearest && e.id < self.blocker))) {
+                nearest = contact;
+                self.blocker = e.id;
+            }
+        }
+        return nearest;
+    }
+}
+
+pub fn New() -> CameraScene {
+    return new CameraScene {
+        owner: Rc.New(scene.SceneNew()), bound: false, collisions: true, bounds: List.New(),
+        frame: new FrameRange {
+            x: 0.0, y: 0.0, z: 1.0, hx: 0.0, hy: 0.0, hz: 0.0, vx: 0.0, vy: 0.0, vz: 0.0,
+            distance: 0.0, required: 0.0, limit: -1.0,
+        },
+        ignored: Map.New(), blocker: -1, measures: 0,
+    };
+}

@@ -2,6 +2,14 @@
 
 BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具链。引擎自有模块与库在本仓库中维护；GUI、通用 Wang 包和第三方依赖按各自锁文件解析。
 
+## 打开工程
+
+启动编辑器后，从项目中心选择最近的工程，或新建 2D / 3D 工程。打开已有工程时，可以选择目录、`project.toml` 或 `blackengine.project.json`。失效的记录自动清理，暂时断开的外置卷会保留。打开工程不会运行项目脚本。
+
+在 **工具 → 版本控制** 查看工作区与暂存区差异，提交已暂存文件或处理冲突。Git 是首个原生版本控制提供方。详见[工程入口](docs/projects.md)和[版本控制](docs/unified-editor.md#项目版本控制)。
+
+当前源码预览版提供 Windows x64 MSI 和 Apple Silicon DMG 的构建入口，以及 [PowerShell 和 sh 安装脚本](docs/install.md)。预览包从本地安装，以下下载链接仍指向已公开发行的版本。
+
 ## Release
 
 [BlackEngine 0.4.13 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.13) 提供 Windows x64 和 Apple Silicon 桌面版。下表按下载文件大小计，1 MB 为 1,000,000 字节。
@@ -20,7 +28,7 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ## 安装 Full 和平台组件
 
-桌面只发行 Full。Editor 内置 wang-gui 和一套字体。首次启动在后台准备 Wang。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
+桌面只发行 Full。Editor 内置 wang-gui 和一套字体。独立下载工具链的安装包在首次启动时准备 Wang，内置版直接使用随包工具链。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
 
 0.4.13 按主机平台下载并校验 [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9)。编译器、示例和目标平台组件会另外占用磁盘空间。Android、iOS 的运行库可在需要导出时单独安装。系统 SDK 和签名要求见[平台说明](docs/desktop-distribution.md#下载中心)。
 
@@ -35,12 +43,12 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ## 用示例新建项目
 
-桌面安装包不附带游戏 Demo。首次启动创建本地空白场景。可用示例名、Git 仓库或 HTTPS ZIP 创建项目，详见[模板初始化](docs/projects.md)。
+首次启动停留在项目中心。选择“新建项目”可以离线创建空白 2D 或 3D 场景。游戏 Demo 按需下载，也可从 Git 仓库或 HTTPS ZIP [初始化工程](docs/projects.md)。
 
 ```sh
 ./be template list
 ./be template init demo3d ../MyGame
-./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/1de67a14a37d6ab5491b7a2fae68bc225e518ce0 ../MyIsland
+./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/bd5fa91990b142ccbabe673a0056678d935942a9 ../MyIsland
 ```
 
 ## 开发
@@ -53,23 +61,25 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ```sh
 wang run tools/be.wang -- dev
+wang run tools/be.wang -- prepare-gui
+wang run tools/be.wang -- gui check
+wang run tools/be.wang -- editor build
 wang run tools/be.wang -- impact src/tools/ModulePolicy.wang
 wang run tools/be.wang -- test module_policy
 wang run tools/be.wang -- build
 ```
 
-源码开发默认使用全局 Wang。可用 `WANG_EXE` 指定编译器，路径无效时直接报错。正式制包仍校验[锁定发行版](editor/wang-release.json)的编译器和宿主库摘要。以下示例在制包前使用已配置的发行版路径 `WANG_EXE`。
+源码开发使用支持 `const`、`var` 和 PascalCase 注解的全局 Wang。显式设置 `WANG_EXE` 时，路径无效会报错。运行 `build/source-editor/BlackEngine-Editor`（Windows 加 `.exe`）启动项目中心。全局工具链变更后，重新执行 `editor build`，以更新编译器和宿主库的摘要。
+
+打包默认使用[已发布的编译器锁](editor/wang-release.json)。`--bundled-wang` 将摘要匹配的编译器和宿主库一起装入包内。仅预览版可改用[锁定的源码快照](tools/source/wang-main.lock)，包内会标明来源和提交。
 
 ```sh
-"$WANG_EXE" build-bin tools/be.wang --backend native --no-plugins -o build/cli
-build/cli/blackengine prepare-gui
-build/cli/blackengine editor check
-build/cli/blackengine unit desktop_targets,installed_startup
-build/cli/blackengine self-test
-build/cli/blackengine pack --out dist/local-full
+wang run tools/be.wang -- self-test
+wang run tools/be.wang -- unit ProjectHub ProjectLocator RecentProjects Vcs
+wang run tools/be.wang -- pack --bundled-wang --out dist/local-preview
 ```
 
-[增量开发](docs/fast-dev.md)和[桌面制包](docs/desktop-distribution.md)使用以上入口。Windows x64 生成 ZIP 和 MSI，Apple Silicon 生成 ZIP。旧版专用脚本尚在迁移，直接执行剩余的 `.ps1` 仍需要相应解释器。
+[增量开发](docs/fast-dev.md)和[桌面制包](docs/desktop-distribution.md)使用以上入口。Windows x64 生成 ZIP 和 MSI，Apple Silicon 生成 ZIP 和 DMG。旧版专用脚本尚在迁移，直接执行剩余的 `.ps1` 仍需要相应解释器。
 
 ## 引擎
 
@@ -79,7 +89,7 @@ build/cli/blackengine pack --out dist/local-full
 - 物理使用确定性固定 tick；渲染与模拟解耦。
 - 内置游戏库位于 `packages/`；业务产品和第三方模块按需作为外部依赖。
 - [Wwise 音频接入](docs/sdk-macros.md#wwise) 使用独立兄弟仓库 `BlackEngine-Wwise`。通过 `be sdk list SDK_WWISE` 查询，默认关闭。引擎不附带 Wwise SDK 和音库。
-- Editor 使用独立锁定的 `wang-gui`；不会将 GUI 源码复制进 BlackEngine。
+- Editor、示例和可选包共用一个 `wang-gui` 精确提交。`be update-gui` 仅尝试官方稳定 Release，先检查标签、提交、语法和所有权，通过后再验证消费工程。无法兼容时保留原锁。
 
 ## 原生 Hybrid 开发包
 

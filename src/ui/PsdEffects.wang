@@ -1,0 +1,150 @@
+// Raster layer effects are evaluated after the PSD's alpha and clipping
+// masks. Expansion is in document pixels; the canvas scales the result once.
+import "PsdText.wang" as text;
+@Version("1")
+
+pub class Image {
+    error:string;x:int64;y:int64;w:int64;h:int64;rgba:bytes;work:int64;
+    mask:bytes;temp:bytes;
+    fn Fill(src:bytes,w:int32,h:int32,fill:int64)->int32{
+        var peak:int32=0;
+        for y in 0..h{
+            var k=(y*w*4) as int32;
+            var p=(((y-self.y)*self.w-self.x)*4) as int32;
+            for x in 0..w{
+                self.rgba[p]=src[k];self.rgba[p+1]=src[k+1];self.rgba[p+2]=src[k+2];
+                const a=src[k+3];if(a>peak){peak=a;}
+                self.rgba[p+3]=((a*fill+127)/255) as int32;k+=4;p+=4;
+            }
+        }
+        return peak;
+    }
+    fn Seed(src:bytes,w:int32,h:int32,dx:int64,dy:int64){
+        self.mask=Bytes.New((self.w*self.h) as int32);
+        var k:int32=3;
+        for y in 0..h{
+            var p=((y-self.y+dy)*self.w-self.x+dx) as int32;
+            for x in 0..w{self.mask[p]=src[k];p+=1;k+=4;}
+        }
+    }
+    // Add a straight-alpha contribution. The outline fills only the area
+    // outside the source, so fill opacity can be zero without losing a ring.
+    fn Add(p:int32,rgb:int64,weight:int64){
+        if(weight<=0){return;}
+        const old=self.rgba[p+3];const alpha=old+weight;
+        self.rgba[p]=((self.rgba[p]*old+rgb/65536*weight+alpha/2)/alpha) as int32;
+        self.rgba[p+1]=((self.rgba[p+1]*old+rgb/256%256*weight+alpha/2)/alpha) as int32;
+        self.rgba[p+2]=((self.rgba[p+2]*old+rgb%256*weight+alpha/2)/alpha) as int32;
+        self.rgba[p+3]=alpha as int32;
+    }
+    // Forward and reverse chamfer scans, with a fractional boundary
+    // seeded by the source alpha. Select the precision to fit one byte.
+    fn Stroke(radius:int64,rgb:int64,alpha:int64,peak:int32){
+        const w=self.w as int32;const n=self.mask.Len();const dist=Bytes.New(n);
+        const unit=Math.Imin(10,254/(radius+1)) as int32;const diag=(unit*14+5)/10;
+        for i in 0..n{
+            var d:int32=255;const a=self.mask[i];
+            if(a>0){d=((peak-a)*unit+peak/2)/peak;}
+            const x=i%w;
+            if(x>0 && dist[i-1]+unit<d){d=dist[i-1]+unit;}
+            if(i>=w){
+                if(dist[i-w]+unit<d){d=dist[i-w]+unit;}
+                if(x>0 && dist[i-w-1]+diag<d){d=dist[i-w-1]+diag;}
+                if(x<w-1 && dist[i-w+1]+diag<d){d=dist[i-w+1]+diag;}
+            }
+            dist[i]=d;
+        }
+        var i=n;
+        while(i>0){
+            i-=1;var d=dist[i];const x=i%w;
+            if(x<w-1 && dist[i+1]+unit<d){d=dist[i+1]+unit;}
+            if(i+w<n){
+                if(dist[i+w]+unit<d){d=dist[i+w]+unit;}
+                if(x>0 && dist[i+w-1]+diag<d){d=dist[i+w-1]+diag;}
+                if(x<w-1 && dist[i+w+1]+diag<d){d=dist[i+w+1]+diag;}
+            }
+            dist[i]=d;
+            const coverage=Math.Imin(peak,(((radius+1)*unit-d)*peak+unit/2)/unit);
+            if(coverage>self.mask[i]){self.Add(i*4,rgb,((coverage-self.mask[i])*alpha+127)/255);}
+        }
+    }
+    // Rolling sums keep each blur pass linear regardless of the radius.
+    fn Filter(rows:int32,n:int32,step:int32,pitch:int32,r:int32,horizontal:bool){
+        var src=self.mask;var dst=self.temp;if(!horizontal){src=self.temp;dst=self.mask;}
+        for row in 0..rows{
+            const start=row*pitch;var sum:int32=0;var i:int32= -r;
+            while(i<n){
+                if(i+r<n){sum+=src[start+(i+r)*step];}
+                if(i>r){sum-=src[start+(i-r-1)*step];}
+                if(i>=0){dst[start+i*step]=(sum+r)/(2*r+1);}
+                i+=1;
+            }
+        }
+    }
+    fn Shadow(src:bytes,sw:int64,sh:int64,s:text.Style,opacity:int64){
+        const radius=s.blur;
+        const w=self.w as int32;const h=self.h as int32;
+        if(radius>0){
+            self.temp=Bytes.New(w*h);
+            for size in [radius/2,(radius+1)/2]{
+                if(size==0){continue;}
+                self.Filter(h,w,1,w,size as int32,true);
+                self.Filter(w,h,w,1,size as int32,false);
+            }
+        }
+        for i in 0..self.mask.Len(){
+            if(self.mask[i]==0){continue;}
+            var cover=self.rgba[i*4+3] as int64;
+            if(s.conceal && s.fillOpacity<255){
+                const x=i%w+self.x;const y=i/w+self.y;
+                if(x>=0 && y>=0 && x<sw && y<sh){
+                    const a=src[((y*sw+x)*4+3) as int32];
+                    cover+=a-(a*s.fillOpacity+127)/255;
+                }
+            }
+            // The input planes already contain layer opacity. Combine
+            // within that opacity to avoid darkening overlapping regions.
+            const divisor=255*opacity;
+            const weight=(self.mask[i]*s.shadowOpacity*(opacity-cover)+divisor/2)/divisor;
+            if(weight>0){self.Add(i*4,s.shadowColor,weight);}
+        }
+    }
+}
+fn Byte(v:int64)->bool{return v>=0 && v<=255;}
+pub fn Bake(src:bytes,w:int64,h:int64,s:text.Style,pixels:int64,work:int64)->Image{
+    return BakeLayer(src,w,h,s,255,pixels,work);
+}
+pub fn BakeLayer(src:bytes,w:int64,h:int64,s:text.Style,opacity:int64,pixels:int64,work:int64)->Image{
+    const out=new Image{x:0,y:0,w:w,h:h,error:"",rgba:Bytes.New(0),mask:Bytes.New(0),temp:Bytes.New(0),work:0};
+    if(w<1 || w>4096 || h<1 || h>4096 || src.Len()!=w*h*4 || s.stroke<0 || s.stroke>64 ||
+       s.dx< -4096 || s.dx>4096 || s.dy< -4096 || s.dy>4096 || s.blur<0 || s.blur>512 ||
+       s.strokeColor<0 || s.strokeColor>16777215 || s.shadowColor<0 || s.shadowColor>16777215 ||
+       !Byte(opacity) || !Byte(s.fillOpacity) || !Byte(s.strokeOpacity) || !Byte(s.shadowOpacity)){
+        out.error="invalid raster effect or source extent";return out;
+    }
+    var stroke=s.stroke;if(s.strokeOpacity==0){stroke=0;}
+    out.x= -stroke;out.y= -stroke;var right=stroke;var bottom=stroke;var passes:int64=1;
+    if(stroke>0){passes+=3;}
+    if(s.shadowOpacity>0){
+        out.x=Math.Imin(out.x,s.dx-s.blur);out.y=Math.Imin(out.y,s.dy-s.blur);
+        right=Math.Imax(right,s.dx+s.blur);bottom=Math.Imax(bottom,s.dy+s.blur);
+        passes+=2;if(s.blur>0){passes+=4;}
+    }
+    out.w=w+right-out.x;out.h=h+bottom-out.y;
+    const area=out.w*out.h;out.work=area*passes;
+    if(out.w>4096 || out.h>4096 || area>4194304 || area>pixels || out.work>work){
+        out.error="raster effect expansion or work budget exceeded";return out;
+    }
+    out.rgba=Bytes.New((area*4) as int32);
+    const peak=out.Fill(src,w as int32,h as int32,s.fillOpacity);
+    if(peak>opacity){out.error="raster effect alpha exceeds layer opacity";return out;}
+    if(peak>0 && stroke>0){
+        out.Seed(src,w as int32,h as int32,0,0);
+        out.Stroke(stroke,s.strokeColor,s.strokeOpacity,peak);
+    }
+    if(peak>0 && s.shadowOpacity>0){
+        out.Seed(src,w as int32,h as int32,s.dx,s.dy);
+        out.Shadow(src,w,h,s,opacity);
+    }
+    out.mask=Bytes.New(0);out.temp=Bytes.New(0);return out;
+}

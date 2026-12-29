@@ -1,6 +1,6 @@
 # BlackEngine RealtimeGI
 
-在桌面 OpenGL 兼容上下文中给不透明三维场景增加动态间接光和反射。场景在运行时生成世界空间体素，无需 UV2、离线烘焙或手工布置探针。该包在 BlackEngine 源码树中使用，共用锁定的 wang-gui v0.4.0、DesktopGL 和 RenderGraph。已有 AutoGi 和 DynamicGi 的默认行为保持不变。
+在桌面 OpenGL 兼容上下文中给不透明三维场景增加动态间接光和反射。场景在运行时生成世界空间体素，无需 UV2、离线烘焙或手工布置探针。该包在 BlackEngine 源码树中使用，与编辑器共用锁定的 wang-gui 稳定版标签和提交、DesktopGL 和 RenderGraph。已有 AutoGi 和 DynamicGi 的默认行为保持不变。
 
 ## 接入普通 Scene
 

@@ -1,0 +1,113 @@
+// Only engine code registers providers. Project files never select executables.
+// Paths and operations are passed as distinct arguments all the way to the host.
+import "NativeTools.wang" as cli;
+import "DownloadStore.wang" as store;
+import "Host.wang" as host;
+@Version("1")
+
+pub interface Provider {
+    fn Id()->string;
+    fn Label()->string;
+    fn Detect(root:string)->bool;
+    fn Actions()->string;
+    fn Execute(root:string,action:string,args:List<string>)->json;
+}
+class Entry {driver:Provider;}
+class Slot {owner:Rc<Entry>;}
+pub fn Error(message:string)->json{
+    const result=Json.Object();
+    Json.Put(result,"ok",Json.FromBool(false));store.Text(result,"error",message);
+    return result;
+}
+pub fn Flag(obj:json,name:string,b:bool){Json.Put(obj,name,Json.FromBool(b));}
+pub fn Names(tokens:string)->json{
+    const values=Json.Array();
+    for name in tokens.Split(" "){if(name!=""){Json.Push(values,Json.FromString(name));}}
+    return values;
+}
+pub fn Supports(tokens:string,action:string)->bool{
+    return action!="" && !action.Contains(" ") && (" "+tokens+" ").Contains(" "+action+" ");
+}
+fn ValidId(value:string)->bool{
+    if(value=="" || value.Len()>32){return false;}
+    for ch in value.AsBytes(){
+        if((ch<97 || ch>122) && (ch<48 || ch>57) && ch!=45){return false;}
+    }
+    return true;
+}
+pub class Registry {
+    slots:List<Slot>;
+    pub fn Add(provider:Provider)->bool{
+        const id=provider.Id();
+        if(!ValidId(id) || !Supports(provider.Actions(),"status")){return false;}
+        for item in self.slots{if(item.owner.Get().driver.Id()==id){return false;}}
+        self.slots.Push(new Slot{owner:Rc.New(new Entry{driver:provider})});return true;
+    }
+    pub fn Providers()->json{
+        const values=Json.Array();
+        for slot in self.slots{Json.Push(values,Json.FromString(slot.owner.Get().driver.Id()));}
+        return values;
+    }
+    // Provider detection is read-only. An empty project is a valid status
+    // response, but initialization requires an explicit provider and action.
+    pub fn Route(root:string,action:string,args:List<string>,requested:string)->json{
+        const names=self.Providers();
+        var chosen:int32= -1;
+        var canInit=false;
+        var populated=false;
+        for i in 0..self.slots.Len(){
+            const driver=self.slots.Get(i as int32).owner.Get().driver;
+            if(Supports(driver.Actions(),"init")){canInit=true;}
+            const present=driver.Detect(root);
+            if(present){populated=true;}
+            if(action=="init"){
+                if(requested==driver.Id()){chosen=i as int32;}
+            }else if(present && (requested=="" || driver.Id()==requested)){
+                if(chosen>=0){return Error("More than one version control provider detected. Select one explicitly.");}
+                chosen=i as int32;
+            }
+        }
+        if(action=="init" && populated){return Error("This project already uses version control.");}
+        if(chosen<0){
+            if(requested!="" || action!="status" || args.Len()!=0){return Error("No matching version control repository in this project.");}
+            const result=cli.Result();
+            store.Text(result,"format","be.vcs/1");store.Text(result,"action","status");
+            store.Text(result,"provider","");store.Text(result,"providerName","");Flag(result,"initialized",false);
+            Json.Put(result,"providers",names);Json.Put(result,"paths",Json.Array());Json.Put(result,"conflicts",Json.Array());
+            var caps="";if(canInit){caps="init";}
+            Json.Put(result,"capabilities",Names(caps));return result;
+        }
+        const driver=self.slots.Get(chosen).owner.Get().driver;
+        if(!Supports(driver.Actions(),action)){return Error("Unsupported version control operation: "+action);}
+        const result=driver.Execute(root,action,args);
+        store.Text(result,"format","be.vcs/1");store.Text(result,"action",action);
+        store.Text(result,"provider",driver.Id());store.Text(result,"providerName",driver.Label());
+        Json.Put(result,"providers",names);Flag(result,"initialized",populated || store.Ok(result));
+        return result;
+    }
+    pub fn Run(args:List<string>){
+        var provider=cli.Arg(args,0);if(provider=="vcs"){provider="";}
+        var at:int32=1;
+        if(provider=="" && cli.Arg(args,1)=="--provider"){
+            provider=cli.Arg(args,2).ToLower();
+            if(!ValidId(provider)){cli.Fail("Expected a version control provider ID.");return;}
+            at=3;
+        }
+        const action=cli.Arg(args,at).ToLower();
+        if(action=="providers" && args.Len()==2){
+            const result=cli.Result();store.Text(result,"format","be.vcs/1");
+            Json.Put(result,"providers",self.Providers());Io.Println(Json.Stringify(result));return;
+        }
+        if(args.Len()<at+2 || args.Len()>at+6){cli.Fail("be vcs [--provider ID] ACTION PROJECT [arguments]");return;}
+        const root=cli.Project(cli.Arg(args,at+1));
+        var start=at+2;
+        if(action=="init" && provider==""){
+            if(args.Len()!=4){cli.Fail("be vcs init PROJECT PROVIDER");return;}
+            provider=cli.Arg(args,3).ToLower();start=4;
+        }
+        const answer=self.Route(root,action,cli.Tail(args,start),provider);
+        Io.Println(Json.Stringify(answer));
+        if(!store.Ok(answer)){host.Exit(1);}
+    }
+}
+pub fn New()->Registry{return new Registry{slots:List.New()};}

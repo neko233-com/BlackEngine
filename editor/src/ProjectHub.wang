@@ -1,0 +1,188 @@
+// A project is only opened after the picker, Finder or an explicit list action
+// identifies it. Refreshing the list never loads project scripts or scenes.
+import gui;
+import os;
+import "ProjectHubModel.wang" as hub;
+import "ProjectHubView.wang" as paint;
+import "ProjectLocator.wang" as locator;
+import "RecentProjects.wang" as recent;
+import "ProjectPicker.wang" as picker;
+import "FinderProject.wang" as finder;
+import "GameControls.wang" as controls;
+import "Local.wang" as language;
+import "Pointer.wang" as pointer;
+import "../../src/ui/TextField.wang" as field;
+import "../../src/platform/DisplayTiming.wang" as display;
+@Version("1")
+
+class Session {
+    state:hub.State;view:paint.View;engine:string;
+    dragging:string;grab:int64;
+    fn Reload(forget:string){
+        const picked=self.state.Current();
+        const history=recent.Load();
+        if(forget!="" && !history.Forget(forget)){self.state.error="history";return;}
+        if(history.error!="" && history.rows.Len()==0){self.state.error="history";return;}
+        self.state.items.Clear();
+        for row in history.rows{
+            self.state.Add(row.root,row.name,row.demo,row.opened,row.available);
+        }
+        self.state.Filter(picked);
+        if(history.error!=""){self.state.error="history";}
+    }
+    fn Open(path:string)->string{
+        const chosen=locator.Inspect(path);
+        if(chosen.error!=""){
+            if(self.state.dialog==""){self.Reload("");}
+            self.state.error=chosen.error;return "";
+        }
+        return chosen.root;
+    }
+    fn Browse(v:gui.Ui,action:string)->string{
+        const s=self.state;
+        var mode="open";var title=s.Text("选择项目文件或目录","選擇專案檔案或資料夾","Select a project file or folder");
+        if(!s.combined){title=s.Text("选择项目文件","選擇專案檔案","Select a project file");}
+        if(action!="choose"){mode="folder";title=s.Text("选择项目目录","選擇專案資料夾","Select a project folder");}
+        if(action=="browse"){title=s.Text("选择保存位置","選擇儲存位置","Select a location");}
+        const answer=picker.Choose(mode,title,s.folder);
+        gui.activate(v);
+        if(answer.cancelled){return "";}
+        if(answer.manual){
+            if(action=="browse"){s.SetFocus("folder",true);}else{s.Dialog("manual");}
+            s.error=answer.error;return "";
+        }
+        if(answer.error!=""){s.error=answer.error;return "";}
+        if(action=="browse"){s.Folder(answer.path);return "";}
+        return self.Open(answer.path);
+    }
+    fn Clipboard(action:string){
+        const s=self.state;
+        if(action=="paste"){
+            if(!hub.Editable(s.focus)){return;}
+            var text=gui.paste();
+            if(s.focus=="folder" || s.focus=="path"){
+                text=picker.PastePath(text);
+                if(text==""){s.error="invalid-path";return;}
+                s.SetFocus(s.focus,true);
+            }
+            s.Insert(text);return;
+        }
+        const value=s.Selection();
+        if(value==""){return;}
+        if(!gui.copy(value)){s.error="clipboard";return;}
+        if(action=="cut"){s.Key(8,false,false,"");}
+        else if(!hub.Editable(s.focus)){s.message=s.Text("已复制路径","已複製路徑","Path copied");}
+    }
+    fn Dispatch(v:gui.Ui,action:string)->string{
+        const s=self.state;
+        if(action=="choose" || action=="directory" || action=="browse"){return self.Browse(v,action);}
+        if(action=="open"){
+            var path=s.Submission();
+            if(s.dialog=="manual"){path=picker.PastePath(path);}
+            if(path==""){s.error="invalid-path";return "";}
+            return self.Open(path);
+        }
+        if(action=="create"){
+            const parent=picker.PastePath(s.folder);
+            if(parent==""){s.error="invalid-path";return "";}
+            const created=locator.CreateKind(self.engine,hub.Join(parent,s.name),s.kind);
+            if(created.error!=""){s.error=created.error;return "";}
+            return self.Open(created.root);
+        }
+        if(action=="refresh"){self.Reload("");}
+        else if(action=="forget"){
+            const path=s.Current();s.Dialog("");
+            if(path!=""){self.Reload(path);}
+        }else if(action=="copy" || action=="cut" || action=="paste"){self.Clipboard(action);}
+        return "";
+    }
+    fn Click(v:gui.Ui,now:int64)->string{
+        const id=v.target;const s=self.state;
+        if(id=="modal"){return "";}
+        if(id=="rail"){
+            var amount=s.page;if(v.host.y<self.view.thumb){amount=0-amount;}
+            s.Scroll(amount);return "";
+        }
+        if(id=="thumb"){
+            self.grab=v.host.y-self.view.thumb;
+            if(gui.capture_pointer(v)){self.dragging=id;gui.drag_samples(v,true);}
+            return "";
+        }
+        if(id.StartsWith("row:") || id.StartsWith("open:")){
+            const parts=id.Split(":");
+            const index=parts.Get(1).ToI64() as int32;
+            const action=s.Click(index,now);
+            if(id.StartsWith("open:") && index==s.selected){return "open";}
+            return action;
+        }
+        if(hub.Editable(id) && s.focus==id){
+            const caret=self.view.Cursor(s,v.host.x);
+            if(pointer.Pressed(v,16)){field.Select(s.edit,s.edit.anchor,caret);}
+            else{field.Select(s.edit,caret,caret);}
+            if(gui.capture_pointer(v)){self.dragging=id;gui.drag_samples(v,true);}
+            return "";
+        }
+        if(id=="" && s.dialog==""){s.SetFocus("list",false);return "";}
+        return s.Action(id);
+    }
+    fn Release(v:gui.Ui){
+        if(self.dragging==""){return;}
+        if(gui.has_capture(v)){gui.release_pointer(v);}
+        gui.drag_samples(v,false);self.dragging="";
+    }
+    fn Motion(v:gui.Ui){
+        if(v.key==512 || v.key==514){
+            const s=self.state;
+            if(self.dragging=="thumb"){s.Seek(v.host.y-self.grab-self.view.rail,self.view.travel);}
+            else if(self.dragging==s.focus){field.Select(s.edit,s.edit.anchor,self.view.Cursor(s,v.host.x));}
+        }
+        if(v.key==514 || v.key==27 || !gui.has_capture(v) || !pointer.Foreground(v)){self.Release(v);}
+    }
+}
+
+pub fn Choose(engine:string)->string{
+    const locale=controls.SystemLocale();
+    const title="BlackEngine  ·  "+hub.Label(locale,"项目","專案","Projects");
+    const v=gui.window(title,1120,720);
+    const pending=finder.Listen();
+    if(!gui.activate(v) || !language.OpenFace(v,language.Face())){
+        pending.Close();gui.shutdown(v);Io.Println("Cannot initialize the BlackEngine project window.");return "";
+    }
+    gui.icon(v,engine+"/assets/branding/default/app.ico");
+    const logo=engine+"/assets/branding/default/icon-128.png";
+    const s=hub.New(locale,locator.DefaultFolder(),picker.CombineOpen());
+    s.native=picker.NativeAvailable();
+    const session=new Session{state:s,view:paint.New(),engine:engine,dragging:"",grab:0};
+    session.Reload("");
+    const wait=display.OpenWaiter();
+    var root="";var nextCheck=os.monotonic_ms()+15000;
+    while(!v.close && root==""){
+        gui.poll(v);
+        if(v.close){break;}
+        const now=os.monotonic_ms();const incoming=pending.Take();
+        var changed=v.dirty || session.view.Hover(v);
+        if(incoming!=""){
+            session.Release(v);s.Dialog("");root=session.Open(incoming);changed=true;
+        }else if(session.dragging!=""){
+            session.Motion(v);if(v.key!=0){changed=true;}
+        }else if(v.key!=0 || v.text!="" || v.wheel!=0){
+            var action="";
+            if(v.key==513){action=session.Click(v,now);}
+            else if(v.wheel!=0){s.Scroll(0-v.wheel*3);}
+            else if(v.key<512){action=s.Key(v.key,v.ctrl,pointer.Pressed(v,16),v.text);}
+            if(action=="quit"){break;}
+            if(action!=""){root=session.Dispatch(v,action);}
+            changed=true;
+        }else if(now>=nextCheck && s.dialog==""){
+            // Handle a project being removed by another process while the
+            // launcher is still visible. Keep keyboard selection by path.
+            session.Reload("");nextCheck=now+15000;changed=true;
+        }
+        if(root==""){
+            if(changed && v.width>0 && v.height>0){session.view.Draw(v,s,logo,Time.NowMs());}
+            else{wait.Wait(12);}
+        }
+    }
+    session.Release(v);wait.Close();pending.Close();gui.shutdown(v);
+    return root;
+}

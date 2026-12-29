@@ -4,7 +4,7 @@
 
 ## 直接试玩 Midnight Survey
 
-[原生 demo](demo/main.wang) 把三个种子 233、808、1441 串成一趟探险，单独通过 Git 标签和锁文件引用 wang-gui v0.4.0。保留引擎仓的原有相对目录。从仓库根目录用 pwsh 7 和已准备的 GUI 缓存运行。默认启动参数 `--smoke` 只走逻辑回放，以下例子显式选择 `--play`。
+[原生 demo](demo/main.wang) 把三个种子 233、808、1441 串成一趟探险，与编辑器共用同一个 wang-gui 稳定版标签和提交。保留引擎仓的原有相对目录。从仓库根目录用 pwsh 7 和已准备的 GUI 缓存运行。默认启动参数 `--smoke` 只走逻辑回放，以下例子显式选择 `--play`。
 
 ```powershell
 . ./scripts/guard.ps1

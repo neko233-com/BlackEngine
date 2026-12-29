@@ -113,11 +113,15 @@ fn Slot()->int64{
     }
     Fail("Both source compiler slots are still busy");return -1;
 }
-pub fn Run(exe:string,args:List<string>,dir:string)->string{
+pub fn TryRun(exe:string,args:List<string>,dir:string)->json{
     var ticket:int64=-1;
     if(Has(["build","build-bin","build-lib","test","check"],Arg(args,0))){ticket=Slot();}
     const r=Sys.Exec(exe,args,dir);
     if(ticket>=0){Sys.FsUnlock(ticket);}
+    return r;
+}
+pub fn Run(exe:string,args:List<string>,dir:string)->string{
+    const r=TryRun(exe,args,dir);
     const text=Str(r,"stdout");
     if(!Success(r)){
         var details=Str(r,"stderr")+"\n"+text;
@@ -157,13 +161,11 @@ pub fn Digest(file:string)->string{
     Fail("Hash failed "+file);return "";
 }
 pub fn Release()->json{return Json.Parse(Read("editor/wang-release.json"));}
-// Source and distribution checks use the same compiler version. Full also
-// verifies the exact compiler and host digests for the current platform.
+// Distribution inputs must match the published release exactly. Source
+// development uses the latest compiler with the current language contract.
 pub fn AcceptCompiler(version:string,locked:string)->bool{
     return locked!="" && version=="wang "+locked;
 }
-// Only accept an absolute result from the system path locator. The PATH:
-// selector for where.exe excludes its implicit current-directory search.
 pub fn GlobalCandidate(file:string)->bool{
     const p=Path(file).ToLower();
     if(Win()){
@@ -188,9 +190,34 @@ fn GlobalWang()->string{
     }
     Fail("Missing global Wang. Install the latest Wang on PATH or set WANG_EXE.");return "";
 }
+pub fn CompilerPath(explicit:string)->string{
+    if(explicit==""){return GlobalWang();}
+    const path=Absolute(explicit);
+    if(Path(path).ToLower().Contains("/target/debug/")){return "";}
+    return path;
+}
+pub fn SourceVersion(value:string)->bool{
+    if(!value.StartsWith("wang ")){return false;}
+    const parts=value.Substr(5,value.Len()-5).Split(".");
+    if(parts.Len()!=3){return false;}
+    for part in parts{
+        if(part==""){return false;}
+        for ch in part.AsBytes(){if(ch<48 || ch>57){return false;}}
+    }
+    return true;
+}
+pub fn RealCompiler(path:string)->string{
+    if(Win()){return path;}
+    const real=Run(Tool("readlink"),["-f",path],Root());
+    Need(real.StartsWith("/") && !real.Contains("\n") && !real.ToLower().Contains("/target/debug/"),"Invalid compiler target");
+    return real;
+}
 pub fn GetWang(pinned:bool)->string{
-    var compiler=os.env("WANG_EXE");
-    if(compiler==""){compiler=GlobalWang();}else{compiler=Absolute(compiler);}
+    const requested=os.env("WANG_EXE");
+    const selected=CompilerPath(requested);
+    Need(selected!="","Expected a Wang Release executable");
+    const compiler=RealCompiler(selected);
+    if(requested==""){Need(GlobalCandidate(compiler),"Global Wang must resolve outside the checkout and sibling build directories");}
     const pin=Release();
     if(pinned){
         const asset=Json.Get(pin,"assets."+Target());
@@ -202,7 +229,13 @@ pub fn GetWang(pinned:bool)->string{
         }
     }
     const version=Run(compiler,["--version"],Root());
-    Need(AcceptCompiler(version,Str(pin,"version")),"Unsupported Wang compiler at "+compiler+": "+version);
+    if(pinned){Need(AcceptCompiler(version,Str(pin,"version")),"Unsupported Wang distribution compiler at "+compiler+": "+version);}
+    else{
+        Need(SourceVersion(version),"Expected a Wang Release at "+compiler+": "+version);
+        // The language change landed on main before the version number changed.
+        const probe=TryRun(compiler,["check","tools/source/Host.wang","--ownership"],Root());
+        Need(Success(probe),"Wang must compile current const syntax directly. Rebuild the latest Wang Release: "+Str(probe,"stderr").Split("\n").Get(0));
+    }
     return compiler;
 }
 pub fn Version()->string{
@@ -212,3 +245,68 @@ pub fn Version()->string{
     Fail("No engine version");return "";
 }
 pub fn Strings(values:List<string>)->json{const out=Json.Array();for v in values{Json.Push(out,Json.FromString(v));}return out;}
+
+pub fn Field(toml:string,key:string)->string{
+    for row in toml.Split("\n"){
+        const parts=row.Split("\"");
+        if(parts.Len()>=3 && parts.Get(0).Replace(" ","").Trim()==key+"="){return parts.Get(1);}
+    }
+    return "";
+}
+
+pub fn External(from:string,to:string){
+    Safe(to);Dir(Parent(to));Need(!Exists(to),"Destination exists: "+to);
+    var copy=Tool("cp");if(Win()){copy=Path(os.env("ProgramFiles"))+"/Git/usr/bin/cp.exe";}
+    Run(copy,["-P",from,Absolute(to)],Root());
+    Need(File(to),"Refusing linked input "+from);
+}
+
+pub fn Imports(path:string)->List<string>{
+    const links:List<string> = List.New();
+    const file=Read(path);
+    if(!file.Contains("import")){return links;}
+    for raw in file.Split("\n"){
+        const line=raw.Trim();
+        if(!line.StartsWith("import ")){continue;}
+        const parts=line.Split("\"");
+        if(parts.Len()<3){continue;}
+        const name=parts.Get(1);if(!name.EndsWith(".wang")){continue;}
+        if(path.StartsWith("tools/native/") && (name=="project/gameplay.wang" || name=="View.wang")){continue;}
+        const key=Normalize(Parent(path)+"/"+name).Replace("runtime/src/","editor/src/");
+        Need(Relative(key),"Import escaped checkout in "+path);
+        links.Push(key);
+    }
+    return links;
+}
+pub fn Closure(entries:List<string>)->List<string>{
+    const pending:List<string> = List.New();const files:List<string> = List.New();
+    const seen:Map<string,bool> = Map.New();for entry in entries{pending.Push(entry);}
+    var i:int32=0;
+    while(i<pending.Len()){
+        const path=pending.Get(i);i+=1;
+        if(seen.Has(path)){continue;}
+        seen.Set(path,true);Safe(path);files.Push(path);
+        for dep in Imports(path){pending.Push(dep);}
+    }
+    return files;
+}
+
+// A named branch cache can lag upstream or contain only a shallow snapshot.
+// Provision missing objects in the verified Wang cache, never in a game.
+pub fn ResolveBranch(compiler:string,probe:string,folder:string,origin:string,commit:string){
+    Need(Hex(commit,40) && origin.StartsWith("https://github.com/neko233-com/"),"Invalid dependency identity");
+    const ready=Sys.Exec(Tool("git"),["rev-parse","--verify","HEAD"],folder);
+    if(!Success(ready)){
+        // A cold typed slot requires explicit provisioning. Keep the lock
+        // independent from the branch tip even if main moved during fetch.
+        const locked=Read(probe+"/wang.lock");
+        Run(compiler,["get","--update",probe],Root());
+        Write(probe+"/wang.lock",locked);
+    }
+    Need(Git(["remote","get-url","origin"],folder)==origin &&
+            Git(["--no-optional-locks","status","--porcelain","--untracked-files=all"],folder)=="","Unexpected or modified Wang cache");
+    if(!Success(Sys.Exec(Tool("git"),["cat-file","-e",commit+"^\{commit}"],folder))){
+        Git(["fetch","--no-tags","--no-recurse-submodules","origin",commit],folder);
+    }
+    Run(compiler,["get",probe],Root());
+}

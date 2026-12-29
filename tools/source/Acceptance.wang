@@ -63,7 +63,7 @@ class Fixture{
         }
         h.Need(h.Digest(self.dir+"/"+id+"/player.settings.json")==identity,"Changed project ID");
     }
-    fn Check(demos:bool){
+    fn Check(demos:bool,bundled:bool){
         const catalog=self.Request(["download","list"]);
         const rows=Json.Get(catalog,"components");
         var expected:int64=11;if(h.Win()){expected=12;}
@@ -72,7 +72,9 @@ class Fixture{
         for i in 0..Json.Len(rows){
             const row=Json.Get(rows,"["+ToString(i)+"]");const id=h.Str(row,"id");
             h.Need(id!="pwsh" && id!="powershell","Unexpected shell component");
-            if(id=="wang" || id=="web" || id=="windows-embed"){
+            if(id=="wang" && bundled){
+                h.Need(Json.AsBool(Json.Get(row,"ready")) && h.Hex(h.Str(row,"sha256"),64),"Bundled Wang not verified");
+            }else if(id=="wang" || id=="web" || id=="windows-embed"){
                 h.Need(h.Str(row,"url")==prefix+h.Str(row,"archive") && h.Hex(h.Str(row,"archiveSha256"),64),"Unpinned Wang download "+id);
             }
         }
@@ -81,18 +83,22 @@ class Fixture{
         self.Refuse(["download","install","android-sdk"]);self.Refuse(["download","install","../wang"]);
         const first=self.Request(["editor","startup-check"]);
         const again=self.Request(["editor","startup-check"]);
-        const project=h.Path(h.Str(first,"project"));
-        h.Need(project.StartsWith(h.Absolute(self.dir)+"/home/") && h.Str(first,"project")==h.Str(again,"project") &&
-            Json.AsBool(Json.Get(first,"created")) && !Json.AsBool(Json.Get(again,"created")),"Startup isolation or reuse failed");
-        self.Request(["wang","download","--offline","--mirror",self.mirror]);
+        for launch in [first,again]{
+            h.Need(h.Str(launch,"mode")=="project-hub" && h.Str(launch,"project")=="" &&
+                !Json.AsBool(Json.Get(launch,"created")),"Startup must open the project hub without creating a game");
+        }
+        if(!bundled){
+            self.Request(["wang","download","--offline","--mirror",self.mirror]);
+            const bad=self.dir+"/damaged";h.Dir(bad);
+            h.Write(bad+"/"+h.Str(h.Release(),"assets."+h.Target()+".archive"),"invalid");
+            self.Refuse(["download","reinstall","wang","--mirror",h.Absolute(bad)]);
+            self.Request(["download","reinstall","wang"]);
+        }
         self.Request(["wang","verify"]);
-        const bad=self.dir+"/damaged";h.Dir(bad);
-        h.Write(bad+"/"+h.Str(h.Release(),"assets."+h.Target()+".archive"),"invalid");
-        self.Refuse(["download","reinstall","wang","--mirror",h.Absolute(bad)]);
-        self.Request(["wang","verify"]);self.Request(["download","reinstall","wang"]);
         const game=h.Absolute(self.dir+"/First Game");self.Request(["new",game]);
+        h.Need(h.File(self.dir+"/First Game/project.toml"),"New project missing project.toml");
         const identity=h.Digest(self.dir+"/First Game/player.settings.json");
-        self.Request(["check",game]);self.Request(["asset","ensure",game]);
+        self.Request(["check",game+"/project.toml"]);self.Request(["asset","ensure",game]);
         const asset="assets/default.texture.json";
         const before=self.Request(["asset","resolve",game,asset]);
         const plan=self.Request(["asset","rename",game,asset,"moved.texture.json","--preview"]);
@@ -100,22 +106,26 @@ class Fixture{
         self.Request(["asset","rename",game,asset,"moved.texture.json","--apply","--expect",h.Str(plan,"token")]);
         const after=self.Request(["asset","resolve",game,"assets/moved.texture.json"]);
         h.Need(h.Hex(h.Str(before,"guid"),32) && h.Str(before,"guid")==h.Str(after,"guid"),"Asset identity changed");
-        self.Request(["asset","verify",game]);self.Request(["package","plan",game,"tween"]);
+        self.Request(["asset","verify",game]);self.Request(["package","plan",game,"input"]);
         const commands=Json.Get(Json.Parse(self.Call(["agent","tools"],false)),"tools");
         const scene=Json.Parse(self.Call(["editor","inspect",game,"scene"],false));
-        h.Need(Json.Len(commands)>=18 && h.Hex(h.Str(scene,"revision"),64),"Missing agent tools or scene revision");
-        const output=self.dir+"/Desktop Game";self.Request(["build",game,h.Absolute(output)]);
+        const descriptor=Json.Parse(self.Call(["editor","inspect",game+"/project.toml","scene"],false));
+        h.Need(Json.Len(commands)>=18 && h.Hex(h.Str(scene,"revision"),64) &&
+            h.Str(scene,"revision")==h.Str(descriptor,"revision"),"Missing agent tools or inconsistent project resolution");
+        const output=self.dir+"/Desktop Game";self.Request(["build",game+"/blackengine.project.json",h.Absolute(output)]);
         if(h.Win()){h.Need(h.File(output+"/BlackEngine.exe"),"Missing executable");}
         else{h.Run(h.Tool("codesign"),["--verify","--strict","--deep",output+"/BlackEngine.app"],h.Root());}
         h.Need(identity==h.Digest(self.dir+"/First Game/player.settings.json"),"Build changed project identity");
         if(demos){self.Demo("demo2d");self.Demo("demo3d");}
-        self.Request(["download","uninstall","wang"]);self.Refuse(["wang","verify"]);
+        if(bundled){
+            self.Refuse(["download","uninstall","wang"]);self.Request(["wang","verify"]);
+        }else{self.Request(["download","uninstall","wang"]);self.Refuse(["wang","verify"]);}
     }
 }
 pub fn Exports(args:List<string>){
     const engine=h.Local(h.Arg(args,1));const project=h.Local(h.Arg(args,2));const out=h.Local(h.Arg(args,3));
     h.Safe(project);h.Need(out.StartsWith("build/"),"Keep export fixtures under build");
-    const exe=h.Absolute(engine+"/be"+h.Ext());const plan=full.Make(h.Target());
+    const exe=h.Absolute(engine+"/be"+h.Ext());const plan=full.InstalledPlan(engine);
     const before=full.Verify(plan,engine);const identity=h.Digest(project+"/player.settings.json");
     h.Fresh(out);const receipts=Json.Array();
     const targets=h.Arg(args,4).Split(",");
@@ -160,11 +170,11 @@ pub fn Exports(args:List<string>){
     const result=h.Report();Json.Put(result,"exports",receipts);h.Print(result);
 }
 pub fn Run(args:List<string>){
-    const engine=h.Local(h.Arg(args,1));const plan=full.Make(h.Target());const before=full.Verify(plan,engine);
-    const compiler=h.GetWang(true);const path="build/acceptance/"+ToString(Time.NowMs());
+    const engine=h.Local(h.Arg(args,1));const plan=full.InstalledPlan(engine);const before=full.Verify(plan,engine);
+    const compiler=h.GetWang(!plan.bundled);const path="build/acceptance/"+ToString(Time.NowMs());
     h.Fresh(path);h.Dir(path+"/home");
     const qa=new Fixture{dir:path,engine:engine,mirror:h.Parent(compiler)};
-    const demos=h.Has(args,"--demos");qa.Check(demos);
+    const demos=h.Has(args,"--demos");qa.Check(demos,plan.bundled);
     const after=full.Verify(plan,engine);
     h.Need(h.Str(before,"sha256")==h.Str(after,"sha256"),"Changed Full distribution");
     const result=h.Report();h.Text(result,"target",plan.target);h.Text(result,"work",path);

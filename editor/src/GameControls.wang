@@ -1,9 +1,11 @@
 import gui;
 import os;
 import "Chrome.wang" as chrome;
+import "CodeMetrics.wang" as metrics;
 import "../../src/ui/DateTimePicker.wang" as dates;
 import "../../src/ui/SceneUi.wang" as ui;
 import "../../src/ui/CanvasSystem.wang" as canvas;
+import "../../src/ui/Event.wang" as event;
 @Version("1")
 
 const BG:int64=0x1b1e25;
@@ -34,7 +36,7 @@ fn Message(obj:ptr,method:string)->ptr{
     const sel=Ptr.CallPtr(Ptr.Resolve(lib,"sel_registerName"),name);Ptr.Free(name);
     return Ptr.CallPtr(Ptr.Resolve(lib,"objc_msgSend"),obj,sel);
 }
-fn SystemLocale()->string{
+pub fn SystemLocale()->string{
     if(os.platform()=="windows"){
         const code=Ptr.CallI32(Ptr.Resolve("kernel32.dll","GetUserDefaultUILanguage"))%65536;
         if(code==1028 || code==3076 || code==5124){return "zh-TW";}
@@ -56,59 +58,177 @@ fn Button(v:gui.Ui,x:int64,y:int64,w:int64,id:string,text:string,color:int64){
     gui.label(v,x+pad,y+4,w-pad-3,text,TEXT,bg);
     gui.hit(v,"date:"+id,x,y,w,31);
 }
+class BoundValue {mode:string;source:string;value:int64;}
 pub class Controls {
-    picker:dates.Picker;locale:string;values:Map<string,int64>;id:string;
-    changed:string;value:int64;
-    pub fn Reset(){self.values=Map.New();self.picker.Finish(false);self.id="";self.changed="";}
+    picker:dates.Picker;locale:string;values:Map<string,BoundValue>;id:string;timeFocus:bool;
+    changed:string;value:int64;held:string;capturing:bool;
+    face:metrics.Widths;widths:Map<string,int64>;
+    pub fn Reset(){
+        self.values.Clear();self.widths.Clear();self.picker.Finish(false);
+        self.id="";self.held="";self.changed="";self.timeFocus=false;
+    }
     fn Label(cn:string,tw:string,en:string)->string{
         if(self.locale=="zh-CN"){return cn;}if(self.locale=="zh-TW"){return tw;}return en;
     }
     fn Value(id:string,kind:string,raw:string)->int64{
-        if(self.values.Has(id)){return self.values.Get(id);}
+        // Preview edits remain local until the publisher changes its value.
+        // Reusing a handle for a different kind cannot inherit a stale edit.
+        if(self.values.Has(id)){
+            const prior=self.values.Get(id);
+            if(prior.mode==kind && prior.source==raw){return prior.value;}
+        }
         var value:int64=0;
         if(raw!="" && raw.Len()<=12){
             var good=true;
             for i in 0..raw.Len(){if(!"0123456789".Contains(raw.Substr(i as int32,1))){good=false;}}
             if(good){value=ParseI64(raw);}
         }
-        if(kind=="Toggle"){return Math.Imin(1,value);}
-        if(kind=="Slider"){return Math.Imin(100,value);}
-        if(!dates.Valid(value)){value=Now();self.values.Set(id,value);}
+        if(kind=="Toggle"){value=Math.Imin(1,value);}
+        else if(kind=="Slider"){value=Math.Imin(100,value);}
+        else if(!dates.Valid(value)){value=Now();}
+        self.values.Set(id,new BoundValue{mode:kind,source:raw,value:value});
         return value;
+    }
+    // Widths belong to the active native face. Keep a bounded cache when
+    // live game labels change each tick. Long titles are clipped by the node.
+    fn Width(v:gui.Ui,text:string)->int64{
+        if(self.face.face!=v.host.typeface){self.widths.Clear();}
+        self.face.Measure(v);
+        if(self.widths.Has(text)){return self.widths.Get(text);}
+        var width:int64=0;
+        for i in 0..Math.Imin(text.Len(),256){width+=self.face.Advance(text.Substr(i as int32,1));}
+        const pixels=(width+63)/64+self.face.padding*2+2;
+        if(self.widths.Len()>=320){self.widths.Clear();}
+        self.widths.Set(text,pixels);return pixels;
+    }
+    pub fn Caption(v:gui.Ui,text:string,x:int64,y:int64,w:int64,h:int64,ink:int64,bg:int64){
+        if(w<12 || h<12 || text==""){return;}
+        const height=Math.Imin(24,h);
+        const limit=Math.Imin(w,4096*height/24);
+        const width=Math.Imin(limit,(self.Width(v,text)*height+23)/24);
+        const left=x+(w-width)/2;const top=y+(h-height)/2;
+        if(!gui.label_mask_sized(v,left,top,width,height,text,ink)){
+            gui.label_sized(v,left,top,width,height,text,ink,bg);
+        }
     }
     pub fn Paint(v:gui.Ui,id:string,mode:string,raw:string,x:int64,y:int64,w:int64,h:int64){
         const value=self.Value(id,mode,raw);
         if(mode=="Toggle"){
+            const size=Math.Imin(w,h);
             var color=FIELD;var dx=x+3;
-            if(value==1){color=BLUE;dx=x+w-h+3;}
-            chrome.Fill(v,x,y,w,h,h/2,color,0x1f2632,false);
-            if(h>=8){chrome.Fill(v,dx,y+3,h-6,h-6,(h-6)/2,TEXT,color,false);}
+            if(value==1){color=BLUE;dx=x+w-size+3;}
+            chrome.Fill(v,x,y,w,h,size/2,color,0x1f2632,false);
+            if(size>=8){chrome.Fill(v,dx,y+(h-size)/2+3,size-6,size-6,(size-6)/2,TEXT,color,false);}
         }else if(mode=="Slider"){
-            gui.box(v,x,y+h/2-2,w,4,0x455063);
-            const fill=w*value/100;gui.box(v,x,y+h/2-2,fill,4,0x51a6ff);
-            chrome.Fill(v,x+Math.Imax(0,Math.Imin(w-12,fill-6)),y+h/2-6,12,12,6,TEXT,FIELD,false);
+            const thickness=Math.Imin(4,h);const top=y+(h-thickness)/2;
+            gui.box(v,x,top,w,thickness,0x455063);
+            const fill=w*value/100;gui.box(v,x,top,fill,thickness,0x51a6ff);
+            const size=Math.Imin(12,Math.Imin(w,h));
+            chrome.Fill(v,x+Math.Imax(0,Math.Imin(w-size,fill-size/2)),y+(h-size)/2,size,size,size/2,TEXT,FIELD,false);
         }else{
             chrome.Fill(v,x,y,w,h,5,FIELD,0x1f2632,false);
-            if(h>=18 && w>=50){gui.label(v,x+7,y+(h-20)/2,w-22,dates.Format(value,mode),TEXT,FIELD);}
-            if(w>=20){gui.tri(v,x+w-15,y+h/2-2,x+w-7,y+h/2-2,x+w-11,y+h/2+3,DIM);}
+            if(h>=12 && w>=50){self.Caption(v,dates.Format(value,mode),x+7,y,w-29,h,TEXT,FIELD);}
+            if(w>=20 && h>=8){gui.tri(v,x+w-15,y+h/2-2,x+w-7,y+h/2-2,x+w-11,y+h/2+3,DIM);}
         }
     }
     fn Set(id:string,value:int64){
-        self.values.Set(id,value);self.changed=id;self.value=value;
+        self.values.Get(id).value=value;self.changed=id;self.value=value;
     }
-    pub fn Click(layer:ui.Layer,x:int64,y:int64)->bool{
-        const at=canvas.CanvasHitTest(layer.view,x,y);
-        if(at<0){return false;}
+    fn Activate(layer:ui.Layer,at:int64)->bool{
         const e=layer.items.Get(at as int32);const c=layer.view.elements.Get(at as int32);
+        if(e.mode=="Button"){self.changed=e.id;self.value=1;return true;}
+        if(e.mode=="Slider"){return true;}
         if(c.kind!="control"){return false;}
         const value=self.Value(e.id,e.mode,c.text);
         if(e.mode=="Toggle"){self.Set(e.id,1-value);return true;}
-        if(e.mode=="Slider"){
-            const span=Math.Imax(1,(c.rect.w as int64)-1);
-            self.Set(e.id,Math.Imax(0,Math.Imin(100,((x-(c.rect.x as int64))*100+span/2)/span)));return true;
-        }
-        self.id=e.id;
+        self.id=e.id;self.timeFocus=e.mode=="TimePicker";
         return self.picker.Begin(e.mode,value,101010000,999912312359);
+    }
+    pub fn Cancel(layer:ui.Layer){
+        self.held="";
+        canvas.CanvasRouteKey(layer.view,"escape");
+    }
+    // Only a release over the original pressed target can activate it.
+    // Sliders continuously follow the captured pointer, including outside
+    // the track, while the logical handle remains visible and focused.
+    pub fn Pointer(layer:ui.Layer,code:int64,x:int64,y:int64)->bool{
+        if(self.picker.open || (code!=513 && self.held=="")){return false;}
+        const down=code==513;const up=code==514;
+        if(!down && !up && code!=512){return false;}
+        const view=layer.view;
+        const before=canvas.CanvasFocused(view);
+        const press=view.pressed_id;
+        const hit=canvas.CanvasRoutePointer(view,event.PointerNew(x,y,!up,down,up));
+        if(down){
+            self.held="";
+            if(hit.target_id<0 || (hit.kind!="scroll" && view.focus_id!=hit.target_id)){
+                view.CancelPress();return before>=0;
+            }
+            self.held=layer.items.Get(hit.target_id as int32).id;
+        }
+        const owner=self.held;if(up){self.held="";}
+        if(hit.kind=="scroll" || !layer.indices.Has(owner)){return true;}
+        const at=layer.indices.Get(owner);
+        if((!down && press!=at) || view.focus_id!=at){return true;}
+        if(layer.items.Get(at).mode=="Slider"){
+            const rect=view.elements.Get(at).rect;
+            const span=Math.Imax(1,(rect.w as int64)-1);
+            const pos=Math.Imax(0,Math.Imin(span,x-(rect.x as int64)));
+            const next=(pos*100+span/2)/span;
+            if(self.Value(owner,"Slider",view.elements.Get(at).text)!=next){self.Set(owner,next);}
+        }else if(up && hit.kind=="click" && hit.target_id==at){
+            self.Activate(layer,at);
+        }
+        return true;
+    }
+    pub fn Click(layer:ui.Layer,x:int64,y:int64)->bool{
+        if(!self.Pointer(layer,513,x,y)){return false;}
+        if(self.held==""){return false;}
+        return self.Pointer(layer,514,x,y);
+    }
+    // Unfocused movement remains gameplay input. Tab enters the UI and
+    // Escape returns keyboard control. Keep Shift+Space for pane maximize.
+    pub fn Key(layer:ui.Layer,key:int64,shift:bool)->bool{
+        if(self.picker.open || self.held!="" || (shift && key!=9)){return false;}
+        const view=layer.view;
+        const focus=canvas.CanvasFocused(view);
+        if(focus<0 && key!=9){return false;}
+        if(focus>=0 && layer.items.Get(focus as int32).mode=="Slider" &&
+           (key==37 || key==39 || (key>=33 && key<=36))){
+            const at=focus as int32;const e=layer.items.Get(at);
+            const old=self.Value(e.id,e.mode,view.elements.Get(at).text);
+            var n=old;
+            if(key==37){n-=1;}else if(key==39){n+=1;}
+            else if(key==33){n+=10;}else if(key==34){n-=10;}
+            else if(key==35){n=100;}else{n=0;}
+            n=Math.Imax(0,Math.Imin(100,n));
+            if(n!=old){self.Set(e.id,n);}
+            return true;
+        }
+        var token="";
+        if(key==9){token="tab";if(shift){token="shift+tab";}}
+        else if(key==37){token="left";}else if(key==38){token="up";}
+        else if(key==39){token="right";}else if(key==40){token="down";}
+        else if(key==36){token="home";}else if(key==35){token="end";}
+        else if(key==13 || key==32){token="enter";}else if(key==27){token="escape";}
+        if(token==""){return false;}
+        const action=canvas.CanvasRouteKey(view,token);
+        if(action.kind=="click"){return self.Activate(layer,action.target_id);}
+        return action.kind!="none" || focus>=0;
+    }
+    pub fn CalendarKey(key:int64)->bool{
+        const p=self.picker;if(!p.open){return false;}
+        if(key==9 && p.mode=="DateTimePicker"){self.timeFocus=!self.timeFocus;return true;}
+        if(p.mode!="TimePicker" && (key==33 || key==34)){
+            self.timeFocus=false;
+            if(key==33){return p.Month(-1);}return p.Month(1);
+        }
+        if(key<37 || key>40){return false;}
+        if(self.timeFocus || p.mode=="TimePicker"){
+            if(key==37){return p.Minutes(-60);}if(key==39){return p.Minutes(60);}
+            if(key==38){return p.Minutes(1);}return p.Minutes(-1);
+        }
+        return p.MoveDate(key==37 || key==38,key==38 || key==40);
     }
     pub fn Draw(v:gui.Ui){
         const p=self.picker;const n=p.draft;
@@ -133,12 +253,13 @@ pub class Controls {
             const first=dates.First(year,month);
             for i in 1..dates.Days(year,month)+1{
                 const slot=i-1+first;var bg=BG;
-                if(i==n/10000%100){bg=BLUE;}
+                if(i==n/10000%100){bg=BLUE;if(self.timeFocus){bg=0x334b6e;}}
                 Button(v,x+20+slot%7*51,y+118+slot/7*36,46,"day"+ToString(i),ToString(i),bg);
             }
         }
         if(p.mode!="DatePicker"){
             const row=y+h-112;
+            if(self.timeFocus){gui.box(v,x+21,row+35,350,2,0x65e9ff);}
             Button(v,x+21,row,40,"h-","−",FIELD);Button(v,x+131,row,40,"h+","+",FIELD);
             gui.label(v,x+85,row+4,40,dates.Two(n/100%100),TEXT,BG);
             gui.label(v,x+191,row+4,12,":",DIM,BG);
@@ -155,12 +276,19 @@ pub class Controls {
         if(v.key==513 && v.target.StartsWith("date:")){id=v.target.Substr(5,v.target.Len()-5);}
         if(v.key==27 || v.close || id=="cancel"){p.Finish(false);return;}
         if(v.key==13 || id=="ok"){p.Finish(true);self.Set(self.id,p.value);return;}
-        if(id=="prev" || v.key==33){p.Month(-1);}else if(id=="next" || v.key==34){p.Month(1);}
+        if(id==""){self.CalendarKey(v.key);return;}
+        if(id=="body"){return;}
+        self.timeFocus=id=="h-" || id=="h+" || id=="m-" || id=="m+" || p.mode=="TimePicker";
+        if(id=="prev"){p.Month(-1);}else if(id=="next"){p.Month(1);}
         else if(id=="prevYear"){p.Month(-12);}else if(id=="nextYear"){p.Month(12);}
         else if(id.StartsWith("day")){p.Day(ParseI64(id.Substr(3,id.Len()-3)));}
         else if(id=="h-"){p.Minutes(-60);}else if(id=="h+"){p.Minutes(60);}
-        else if(id=="m-" || v.key==40){p.Minutes(-1);}else if(id=="m+" || v.key==38){p.Minutes(1);}
+        else if(id=="m-"){p.Minutes(-1);}else if(id=="m+"){p.Minutes(1);}
         else if(id=="now"){p.Choose(Now());}
     }
 }
-pub fn New()->Controls{return new Controls{picker:dates.New(),locale:SystemLocale(),values:Map.New(),id:"",changed:"",value:0};}
+pub fn ForLocale(locale:string)->Controls{
+    return new Controls{picker:dates.New(),locale:dates.Locale(locale),values:Map.New(),
+        id:"",held:"",capturing:false,timeFocus:false,changed:"",value:0,face:metrics.New(),widths:Map.New()};
+}
+pub fn New()->Controls{return ForLocale(SystemLocale());}

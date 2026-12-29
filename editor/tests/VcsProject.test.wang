@@ -1,0 +1,320 @@
+// Only ephemeral local repositories. No network operations or project code.
+import os;
+import "../src/Vcs.wang" as vcs;
+import "../src/VcsGit.wang" as git;
+import "../src/NativeGit.wang" as native;
+import "../src/DownloadStore.wang" as store;
+@Version("1")
+
+fn Success(value:json){
+    if(!store.Ok(value)){Panic(Json.Stringify(value));}
+}
+fn Fixture(label:string)->string{
+    Sys.FsGrant("delete");
+    const base=store.Path(os.cwd())+"/build";
+    Success(Sys.FsMkdirAll(base));
+    for i in 0..64{
+        const dir=base+"/vcs-"+label+" 临时项目-"+ToString(Time.NowMs())+"-"+ToString(i);
+        if(store.Ok(Sys.FsMkdir(dir))){return dir;}
+    }
+    Panic("Cannot allocate isolated VCS directory");return "";
+}
+fn Cleanup(root:string){
+    Assert(root.StartsWith(store.Path(os.cwd())+"/build/vcs-"));
+    Success(Sys.FsRemoveAll(root));
+}
+fn Registry()->vcs.Registry{
+    const registry=vcs.New();
+    Assert(registry.Add(new native.Provider{legacy:false}));return registry;
+}
+fn Setup(root:string,registry:vcs.Registry){
+    const empty=registry.Route(root,"status",[],"");
+    Success(empty);Assert(!Json.AsBool(Json.Get(empty,"initialized")));
+    Assert(!store.File(root+"/.git/HEAD"));
+    Success(registry.Route(root,"init",[],"git"));
+    Assert(store.File(root+"/.git/HEAD"));
+    Assert(!store.Ok(registry.Route(root,"init",[],"git")));
+    const config=root+"/.git/config";
+    const text=store.Read(config);
+    Success(Sys.FsWriteTextAtomic(config,text+"\n[user]\n name = VCS Test\n email = fixture@example.invalid\n[commit]\n gpgsign = false\n"));
+}
+@Test
+fn StageAndUndoExactlyOnePath(){
+    const root=Fixture("stage");
+    const registry=Registry();Setup(root,registry);
+    const file="测试 [1].txt";
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"first\n"));
+    Success(Sys.FsWriteTextAtomic(root+"/测试 1.txt","untouched\n"));
+    const initial=registry.Route(root,"status",[],"");
+    Success(initial);AssertEq(Json.Len(Json.Get(initial,"paths")),2);
+    AssertEq(store.Str(initial,"branch"),"main");
+    const preview=registry.Route(root,"diff",[file,"working"],"");Success(preview);
+    Assert(store.Str(preview,"diff").Contains("+first"));
+    Success(registry.Route(root,"stage",[file],""));
+    const first=registry.Route(root,"status",[],"");
+    AssertEq(Json.AsI64(Json.Get(first,"stagedCount")),1);
+    AssertEq(store.Str(first,"paths[0].path"),file);
+    Success(registry.Route(root,"unstage",[file],""));
+    AssertEq(store.Read(root+"/"+file),"first\n");
+    AssertEq(Json.AsI64(Json.Get(registry.Route(root,"status",[],""),"stagedCount")),0);
+    Cleanup(root);
+}
+fn Local(root:string,argv:List<string>)->string{
+    // Never let setup or history commands discover a parent repository.
+    Assert(store.File(root+"/.git/HEAD"));
+    const run=git.Exec(root,argv);
+    if(git.Code(run)!=0){Panic(git.Failure(run));}
+    return git.Output(run).Trim();
+}
+@Test
+fn StagedAndWorkingDiffUseIndependentSnapshots(){
+    const root=Fixture("diff");
+    const registry=Registry();Setup(root,registry);
+    const file="-intro.txt";
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"first\n"));
+    Success(registry.Route(root,"stage",[file],"git"));
+    Success(registry.Route(root,"commit",["初次写入"],"git"));
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"first\nsecond\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    const before=registry.Route(root,"status",[],"");
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"first\nnext\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    const after=registry.Route(root,"status",[],"");Success(after);
+    AssertEq(store.Str(before,"paths[0].state"),store.Str(after,"paths[0].state"));
+    Assert(store.Str(before,"token")!=store.Str(after,"token"));
+    Assert(!store.Ok(registry.Route(root,"commit",["stale",store.Str(before,"token")],"")));
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"first\nnext\nthird\n"));
+    const changed=registry.Route(root,"status",[],"");Success(changed);
+    AssertEq(store.Str(changed,"paths[0].state"),"MM");
+    const staged=registry.Route(root,"diff",[file,"staged"],"");Success(staged);
+    const working=registry.Route(root,"diff",[file,"working"],"");Success(working);
+    Assert(store.Str(staged,"diff").Contains("+next") && !store.Str(staged,"diff").Contains("third"));
+    Assert(store.Str(working,"diff").Contains("+third") && !store.Str(working,"diff").Contains("+next"));
+    Success(registry.Route(root,"unstage",[file],""));
+    AssertEq(store.Read(root+"/"+file),"first\nnext\nthird\n");
+    Success(registry.Route(root,"stage",[file],""));
+    const latest=registry.Route(root,"status",[],"");
+    Success(registry.Route(root,"commit",["Headline\n\nDetails",store.Str(latest,"token")],""));
+    const clean=registry.Route(root,"status",[],"");Success(clean);
+    AssertEq(Json.Len(Json.Get(clean,"paths")),0);
+    const log=registry.Route(root,"history",[],"");Success(log);
+    AssertEq(Json.Len(Json.Get(log,"commits")),2);
+    AssertEq(store.Str(log,"commits[0].subject"),"Headline");
+    AssertEq(store.Str(log,"commits[1].subject"),"初次写入");
+    AssertEq(store.Str(log,"commits[0].id"),store.Str(clean,"head"));
+    AssertEq(Json.Len(Json.Get(registry.Route(root,"history",["1"],""),"commits")),1);
+    Assert(!store.Ok(registry.Route(root,"history",["-1"],"")));
+    Cleanup(root);
+}
+@Test
+fn ConflictTokensRejectStaleAndOutsideResults(){
+    const root=Fixture("conflict");
+    const registry=Registry();Setup(root,registry);
+    const file="Hero.txt";
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"base\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    Success(registry.Route(root,"commit",["base"],""));
+    // Manufacture a sibling revision in the isolated fixture without
+    // switching, stashing, or resetting the active branch.
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"incoming\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    const tree=Local(root,["write-tree"]);
+    const side=Local(root,["commit-tree",tree,"-p","HEAD","-m","incoming"]);
+    Local(root,["update-ref","refs/heads/side",side]);
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"mine\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    Success(registry.Route(root,"commit",["mine"],""));
+    const status=registry.Route(root,"status",[],"");Success(status);
+    Assert(Json.Stringify(Json.Get(status,"branches")).Contains("side"));
+    Assert(!store.Ok(registry.Route(root,"merge",["--abort"],"")));
+    const merged=registry.Route(root,"merge",["side",store.Str(status,"token")],"");Success(merged);
+    AssertEq(Json.Len(Json.Get(merged,"conflicts")),1);
+    Assert(!store.Ok(registry.Route(root,"stage",[file],"")));
+    const first=registry.Route(root,"preview",[file],"");Success(first);
+    AssertEq(store.Str(first,"kind"),"text");
+    AssertEq(store.Str(first,"ours"),"mine\n");AssertEq(store.Str(first,"theirs"),"incoming\n");
+    Assert(store.Str(first,"result").Contains("<<<<<<<"));
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"manually changed\n"));
+    Assert(!store.Ok(registry.Route(root,"resolve",[file,"ours",store.Str(first,"token")],"")));
+    AssertEq(store.Read(root+"/"+file),"manually changed\n");
+    const current=registry.Route(root,"preview",[file],"");Success(current);
+    const token=store.Str(current,"token");
+    Assert(!store.Ok(registry.Route(root,"resolve",[file,"result",token,root+"/"+file],"")));
+    const temp=root+"/"+store.Str(current,"resultFile");
+    Success(Sys.FsWriteTextNewAtomic(temp,"both\n"));
+    Success(registry.Route(root,"resolve",[file,"result",token,temp],""));
+    AssertEq(store.Read(root+"/"+file),"both\n");
+    const done=registry.Route(root,"status",[],"");Success(done);
+    AssertEq(Json.Len(Json.Get(done,"conflicts")),0);
+    Success(registry.Route(root,"commit",["merged",store.Str(done,"token")],""));
+    AssertEq(Local(root,["show","HEAD:"+file]),"both");
+    Cleanup(root);
+}
+@Test
+fn NoArbitraryRepositoryOrPathCommands(){
+    const root=Fixture("bounds");
+    const registry=Registry();Setup(root,registry);
+    for file in ["../parent",".git/config","./name","a/../../b","/tmp/test","*","--all"]{
+        Assert(!store.Ok(registry.Route(root,"stage",[file],"")));
+    }
+    Assert(!store.Ok(registry.Route(root,"reset",["--hard"],"")));
+    const file=root+"/.git/config";
+    const before=store.Read(file);
+    Success(Sys.FsWriteTextAtomic(file,before+"\n[filter \"bad\"]\n clean = cannot-run\n"));
+    const refused=registry.Route(root,"status",[],"");
+    Assert(!store.Ok(refused) && store.Str(refused,"error").Contains("configuration"));
+    Assert(!store.Ok(registry.Route(root,"stage",[".gitattributes"],"")));
+    Cleanup(root);
+}
+@Test
+fn ADeletedDirectoryCannotStageItsDescendants(){
+    const root=Fixture("delete");
+    const registry=Registry();Setup(root,registry);
+    Success(Sys.FsMkdir(root+"/assets"));
+    for file in ["assets/a","assets/b"]{
+        Success(Sys.FsWriteTextAtomic(root+"/"+file,"content\n"));
+        Success(registry.Route(root,"stage",[file],""));
+    }
+    Success(registry.Route(root,"commit",["two files"],""));
+    Success(Sys.FsRemoveAll(root+"/assets"));
+    Assert(!store.Ok(registry.Route(root,"stage",["assets"],"")));
+    Success(registry.Route(root,"stage",["assets/a"],""));
+    const status=registry.Route(root,"status",[],"");Success(status);
+    AssertEq(Json.AsI64(Json.Get(status,"stagedCount")),1);
+    Assert(!store.Ok(registry.Route(root,"unstage",["assets"],"")));
+    Success(registry.Route(root,"unstage",["assets/a"],""));
+    Assert(!store.File(root+"/assets/a") && !store.File(root+"/assets/b"));
+    Cleanup(root);
+}
+@Test
+fn HookConfigurationCannotOverrideTheEditor(){
+    const root=Fixture("hooks");
+    const registry=Registry();Setup(root,registry);
+    const cfg=root+"/.git/config";
+    Success(Sys.FsWriteTextAtomic(cfg,store.Read(cfg)+"\n[core]\n hooksPath = project-hooks\n fsmonitor = project-monitor\n"));
+    const hooks=Local(root,["config","--get","core.hooksPath"]);
+    Assert(hooks=="/dev/null" || hooks=="NUL");
+    AssertEq(Local(root,["config","--get","core.fsmonitor"]),"false");
+    const text=registry.Route(root,"status",[],"");Success(text);
+    Assert(!Json.Stringify(Json.Get(text,"capabilities")).Contains("push"));
+    Assert(!Json.Stringify(Json.Get(text,"capabilities")).Contains("fetch"));
+    Cleanup(root);
+}
+
+@Test
+fn DeletedConflictSideIsDistinctFromAnEmptyFile(){
+    const root=Fixture("deleted");
+    const registry=Registry();Setup(root,registry);
+    const file="scene.txt";
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,"origin\n"));
+    Success(registry.Route(root,"stage",[file],""));
+    Success(registry.Route(root,"commit",["base"],""));
+    Success(Sys.FsRemove(root+"/"+file));
+    Success(registry.Route(root,"stage",[file],""));
+    const tree=Local(root,["write-tree"]);
+    const side=Local(root,["commit-tree",tree,"-p","HEAD","-m","remove"]);
+    Success(Sys.FsWriteTextAtomic(root+"/"+file,""));
+    Success(registry.Route(root,"stage",[file],""));
+    Success(registry.Route(root,"commit",["empty"],""));
+    Success(registry.Route(root,"merge",[side],""));
+    const preview=registry.Route(root,"preview",[file],"");Success(preview);
+    AssertEq(store.Str(preview,"ours"),"");AssertEq(store.Str(preview,"theirs"),"");
+    Assert(Json.AsBool(Json.Get(preview,"oursExists")));
+    Assert(!Json.AsBool(Json.Get(preview,"theirsExists")));
+    Assert(store.File(root+"/"+file));
+    Success(registry.Route(root,"resolve",[file,"theirs",store.Str(preview,"token")],""));
+    Assert(!store.File(root+"/"+file));
+    const settled=registry.Route(root,"status",[],"");Success(settled);
+    AssertEq(Json.Len(Json.Get(settled,"conflicts")),0);
+    Cleanup(root);
+}
+@Test
+fn AChildProjectNeverTargetsItsParentRepository(){
+    const root=Fixture("nested");
+    const registry=Registry();Setup(root,registry);
+    const child=root+"/child";Success(Sys.FsMkdir(child));
+    Success(Sys.FsWriteTextAtomic(child+"/gameplay.wang","@Version(\"1\")\n"));
+    const empty=registry.Route(child,"status",[],"");Success(empty);
+    Assert(!Json.AsBool(Json.Get(empty,"initialized")));
+    AssertEq(Json.Len(Json.Get(empty,"paths")),0);
+    Assert(!store.Ok(registry.Route(child,"stage",["gameplay.wang"],"")));
+    // Simulate a linked worktree without creating one. An editor must not
+    // follow a project-controlled gitdir pointer, even to a valid repository.
+    Success(Sys.FsWriteTextAtomic(child+"/.git","gitdir: ../.git\n"));
+    const linked=registry.Route(child,"status",[],"");
+    Assert(!store.Ok(linked) && store.Str(linked,"error").Contains("worktree"));
+    Assert(!store.Ok(registry.Route(child,"init",[],"git")));
+    Assert(!store.Ok(registry.Route(child,"stage",["gameplay.wang"],"git")));
+    Success(Sys.FsRemove(child+"/.git"));
+    // A partial .git previously allowed Git's discovery to climb upwards.
+    Success(Sys.FsMkdir(child+"/.git"));
+    Success(Sys.FsWriteTextAtomic(child+"/.git/config","[core]\n bare = false\n"));
+    Success(Sys.FsWriteTextAtomic(child+"/.git/HEAD","ref: refs/heads/main\n"));
+    Assert(!store.Ok(registry.Route(child,"status",[],"")));
+    Assert(git.Code(git.Exec(child,["rev-parse","--show-toplevel"]))!=0);
+    AssertEq(Local(root,["ls-files","--stage"]),"");
+    Cleanup(root);
+}
+@Test
+fn LiteralNamesRemainDistinctAcrossRenameAndDeletion(){
+    const root=Fixture("rename");
+    const registry=Registry();Setup(root,registry);
+    var old="计划 [01] '雪'.txt";
+    if(os.platform()!="windows"){old="计划 [01] \"雪\".txt";}
+    const next="assets 新版 [02] 🧊.txt";
+    const body="Binary files are documented here.\n";
+    Success(Sys.FsWriteTextAtomic(root+"/"+old,body));
+    const preview=registry.Route(root,"diff",[old,"working"],"");Success(preview);
+    Assert(!Json.AsBool(Json.Get(preview,"binary")));
+    Assert(store.Str(preview,"diff").Contains("+Binary files"));
+    Success(registry.Route(root,"stage",[old],""));
+    Success(registry.Route(root,"commit",["base"],""));
+    Success(Sys.FsRename(root+"/"+old,root+"/"+next));
+    const pending=registry.Route(root,"status",[],"");Success(pending);
+    // New and deleted paths are intentionally independent one-file operations.
+    AssertEq(Json.Len(Json.Get(pending,"paths")),2);
+    AssertEq(store.Str(pending,"paths[0].path"),old);
+    AssertEq(store.Str(pending,"paths[0].state")," D");
+    AssertEq(store.Str(pending,"paths[1].path"),next);
+    AssertEq(store.Str(pending,"paths[1].state"),"??");
+    Success(registry.Route(root,"stage",[old],""));
+    Success(registry.Route(root,"stage",[next],""));
+    const staged=registry.Route(root,"status",[],"");Success(staged);
+    AssertEq(Json.AsI64(Json.Get(staged,"stagedCount")),2);
+    Assert(store.Str(registry.Route(root,"diff",[old,"staged"],""),"diff").Contains("-Binary files"));
+    Assert(store.Str(registry.Route(root,"diff",[next,"staged"],""),"diff").Contains("+Binary files"));
+    Success(registry.Route(root,"unstage",[next],""));
+    Success(registry.Route(root,"unstage",[old],""));
+    Assert(!store.File(root+"/"+old));AssertEq(store.Read(root+"/"+next),body);
+    if(os.platform()!="windows"){
+        const bad="line\n? misleading.txt";
+        Success(Sys.FsWriteTextAtomic(root+"/"+bad,"control\n"));
+        const quoted=registry.Route(root,"status",[],"");Success(quoted);
+        AssertEq(Json.AsI64(Json.Get(quoted,"skipped")),1);
+        AssertEq(Json.Len(Json.Get(quoted,"paths")),2);
+        Assert(!store.Str(quoted,"status").Contains("misleading"));
+        Assert(!store.Ok(registry.Route(root,"stage",[bad],"")));
+    }
+    Cleanup(root);
+}
+@Test
+fn RefuseCommandBearingConfigurationBeforeReadingTheWorktree(){
+    const root=Fixture("untrusted");
+    const registry=Registry();Setup(root,registry);
+    const cfg=root+"/.git/config";const body=store.Read(cfg);
+    Success(Sys.FsWriteTextAtomic(root+"/.gitattributes","*.txt diff=local filter=project\n"));
+    Success(Sys.FsWriteTextAtomic(root+"/scene.txt","unchanged\n"));
+    for section in ["[diff]\n external = project-tool","[diff \"local\"]\n textconv = project-tool",
+                    "[diff \"local\"]\n command = project-tool","[credential]\n helper = project-tool",
+                    "[merge \"local\"]\n driver = project-tool","[filter \"project\"]\n process = project-tool",
+                    "[include]\n path = ../project-config","[core]\n sshCommand = project-tool"]{
+        Success(Sys.FsWriteTextAtomic(cfg,body+"\n"+section+"\n"));
+        const answer=registry.Route(root,"status",[],"");
+        Assert(!store.Ok(answer) && store.Str(answer,"error").Contains("configuration"));
+        Assert(!store.Ok(registry.Route(root,"diff",["scene.txt"],"")));
+        Assert(!store.Ok(registry.Route(root,"stage",["scene.txt"],"")));
+        Assert(!store.File(root+"/.git/index"));
+    }
+    AssertEq(store.Read(root+"/scene.txt"),"unchanged\n");
+    Cleanup(root);
+}

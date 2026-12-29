@@ -1,0 +1,329 @@
+// Launcher's data model has no window or filesystem dependency. Every open
+// request carries the chosen path, even if the list is refreshed while idle.
+import "../../src/ui/TextField.wang" as field;
+@Version("1")
+
+pub class Item {
+    name:string;root:string;demo:string;opened:int64;available:bool;words:string;
+}
+pub fn Label(locale:string,cn:string,tw:string,en:string)->string{
+    if(locale=="zh-CN"){return cn;}
+    if(locale=="zh-TW"){return tw;}
+    return en;
+}
+pub fn Age(locale:string,opened:int64,now:int64)->string{
+    if(opened<=0){return "—";}
+    const minutes=Math.Imax(0,now-opened)/60000;
+    if(minutes<1){return Label(locale,"刚刚","剛剛","Just now");}
+    if(minutes<60){return ToString(minutes)+Label(locale," 分钟前"," 分鐘前"," min ago");}
+    if(minutes<1440){return ToString(minutes/60)+Label(locale," 小时前"," 小時前"," hr ago");}
+    if(minutes<2880){return Label(locale,"昨天","昨天","Yesterday");}
+    return ToString(minutes/1440)+Label(locale," 天前"," 天前"," days ago");
+}
+fn Earlier(a:Item,b:Item)->bool{
+    const x=a.name.ToLower();const y=b.name.ToLower();
+    if(x==y){return a.root<b.root;}
+    return x<y;
+}
+pub fn Join(folder:string,name:string)->string{
+    const leaf=name.Trim();
+    const base=folder.Trim().Replace("\\","/");
+    for b in (base+leaf).AsBytes(){if(b<32 || b==127){return "";}}
+    if(leaf=="" || leaf.Len()>80 || leaf=="." || leaf.Contains("..") || leaf.Contains("/") || leaf.Contains("\\") ||
+        leaf.Contains(":") || leaf.Contains("\"") || leaf.Contains("*") || leaf.Contains("?") ||
+        leaf.Contains("<") || leaf.Contains(">") || leaf.Contains("|") || leaf.EndsWith(".") ||
+        leaf.AsBytes().Len()>255 || base==""){return "";}
+    if(base.EndsWith("/")){return base+leaf;}
+    return base+"/"+leaf;
+}
+pub fn Editable(name:string)->bool{return name=="search" || name=="name" || name=="folder" || name=="path";}
+pub class State {
+    locale:string;combined:bool;native:bool;
+    items:List<Item>;matches:List<int32>;selected:int32;first:int32;page:int32;
+    scope:string;alphabetical:bool;search:string;dialog:string;focus:string;
+    edit:field.Field;path:string;folder:string;name:string;kind:string;
+    error:string;message:string;lastClick:string;clickTime:int64;
+
+    pub fn Text(cn:string,tw:string,en:string)->string{return Label(self.locale,cn,tw,en);}
+    pub fn Add(root:string,name:string,demo:string,opened:int64,available:bool){
+        const words=(name+" "+root).ToLower();
+        self.items.Push(new Item{name:name,root:root,demo:demo,opened:opened,available:available,words:words});
+    }
+    pub fn Index()->int32{
+        if(self.selected<0 || self.selected>=self.matches.Len()){return -1;}
+        return self.matches.Get(self.selected);
+    }
+    pub fn Current()->string{
+        const i=self.Index();if(i<0){return "";}
+        return self.items.Get(i).root;
+    }
+    pub fn Resize(rows:int32){
+        if(rows<1){self.page=1;}else{self.page=rows;}
+        self.Reveal();
+    }
+    fn Reveal(){
+        if(self.selected>=self.matches.Len()){self.selected=self.matches.Len()-1;}
+        if(self.selected<0){self.selected=0;}
+        if(self.selected<self.first){self.first=self.selected;}
+        if(self.selected>=self.first+self.page){self.first=self.selected-self.page+1;}
+        if(self.first>self.matches.Len()-self.page){self.first=self.matches.Len()-self.page;}
+        if(self.first<0){self.first=0;}
+    }
+    pub fn Filter(preferred:string){
+        self.matches.Clear();
+        const words=self.search.Trim().ToLower().Replace("　"," ").Split(" ");
+        for i in 0..self.items.Len(){
+            const row=self.items.Get(i as int32);
+            if(self.scope!="" && row.demo!=self.scope){continue;}
+            var match=true;
+            for j in 0..words.Len(){
+                const term=words.Get(j as int32);
+                if(term!="" && !row.words.Contains(term)){match=false;break;}
+            }
+            if(!match){continue;}
+            var k=self.matches.Len();self.matches.Push(i as int32);
+            if(self.alphabetical){
+                while(k>0 && Earlier(row,self.items.Get(self.matches.Get(k-1)))){
+                    self.matches.Swap(k-1,k);k-=1;
+                }
+            }
+        }
+        self.selected=0;
+        if(preferred!=""){
+            for i in 0..self.matches.Len(){
+                if(self.items.Get(self.matches.Get(i as int32)).root==preferred){self.selected=i as int32;break;}
+            }
+        }
+        self.Reveal();self.lastClick="";
+    }
+    pub fn Move(delta:int32){
+        self.selected+=delta;
+        self.Reveal();self.lastClick="";
+    }
+    pub fn Scroll(lines:int64){
+        if(self.dialog!="" || self.matches.Len()<=self.page){return;}
+        self.first=Math.Imax(0,Math.Imin(self.first+lines,self.matches.Len()-self.page)) as int32;
+        if(self.selected<self.first){self.selected=self.first;}
+        if(self.selected>=self.first+self.page){self.selected=self.first+self.page-1;}
+        self.lastClick="";
+    }
+    pub fn Seek(offset:int64,travel:int64){
+        if(travel<=0 || self.matches.Len()<=self.page){return;}
+        const pixels=Math.Imin(travel,Math.Imax(0,offset));
+        const top=(pixels*(self.matches.Len()-self.page)+travel/2)/travel;
+        self.Scroll(top-self.first);
+    }
+    pub fn Value(id:string)->string{
+        if(id=="name"){return self.name;}
+        if(id=="folder"){return self.folder;}
+        if(id=="path"){return self.path;}
+        return self.search;
+    }
+    pub fn SetFocus(id:string,selectAll:bool){
+        if(self.focus!=id){
+            if(Editable(self.focus)){field.Blur(self.edit);}
+            self.focus=id;
+            if(Editable(id)){field.Focus(self.edit,self.Value(id));}
+        }
+        if(Editable(id) && selectAll){field.Key(self.edit,"ctrl+a");}
+    }
+    fn Mutated(){
+        const text=self.edit.value;
+        if(self.focus=="name"){self.name=text;}
+        else if(self.focus=="folder"){self.folder=text;}
+        else if(self.focus=="path"){self.path=text;}
+        else if(self.focus=="search" && self.search!=text){
+            const prefer=self.Current();self.search=text;self.Filter(prefer);
+        }
+        self.error="";self.message="";
+    }
+    pub fn Selection()->string{
+        if(!Editable(self.focus)){return self.Current();}
+        const a=self.edit.anchor;const b=self.edit.caret;
+        return self.edit.value.Substr(Math.Imin(a,b) as int32,Math.Iabs(a-b) as int32);
+    }
+    pub fn Insert(text:string){
+        if(text==""){return;}
+        if(!Editable(self.focus)){self.SetFocus("search",false);}
+        var limit:int64=4096;
+        if(self.focus=="name"){limit=80;}else if(self.focus=="search"){limit=192;}
+        if(self.edit.value.Len()-Math.Iabs(self.edit.caret-self.edit.anchor)+text.Len()>limit ||
+            !field.Insert(self.edit,text)){self.error="invalid-text";return;}
+        self.Mutated();
+    }
+    pub fn EmptyFilter(){
+        self.scope="";self.search="";
+        if(self.focus=="search"){field.Focus(self.edit,"");}
+        self.Filter("");
+    }
+    pub fn Dialog(id:string){
+        self.SetFocus("",false);self.dialog=id;self.lastClick="";self.error="";self.message="";
+        if(id=="new"){
+            self.name=self.Text("新项目","新專案","New Project");
+            self.SetFocus("name",true);
+        }else if(id=="manual"){
+            self.SetFocus("path",true);
+        }else if(id=="remove"){self.SetFocus("cancel",false);}
+        else{self.SetFocus("list",false);}
+    }
+    pub fn Folder(value:string){
+        if(value=="" || value.Len()>4096){self.error="invalid-path";return;}
+        self.folder=value;
+        self.SetFocus("folder",false);field.Focus(self.edit,value);
+        self.error="";
+    }
+    pub fn Submission()->string{
+        if(self.dialog=="new"){return Join(self.folder,self.name);}
+        if(self.dialog=="manual"){return self.path.Trim();}
+        return self.Current();
+    }
+    pub fn Confirm()->string{
+        if(self.dialog=="remove"){return "forget";}
+        if(self.dialog=="new"){
+            if(self.Submission()==""){self.error="invalid-name";return "";}
+            return "create";
+        }
+        if(self.dialog=="manual"){
+            if(self.path.Trim()==""){self.error="invalid-path";return "";}
+            return "open";
+        }
+        if(self.Index()<0){return "";}
+        return "open";
+    }
+    fn Cycle(reverse:bool){
+        const list:List<string> = List.New();
+        if(self.dialog=="new"){list.Push("name");list.Push("folder");if(self.native){list.Push("browse");}list.Push("demo2d");list.Push("demo3d");}
+        if(self.dialog=="manual"){list.Push("path");}
+        if(self.dialog!=""){list.Push("cancel");list.Push("confirm");}
+        else{
+            list.Push("search");list.Push("refresh");list.Push("all");list.Push("demo2d");list.Push("demo3d");list.Push("sort");
+            if(self.matches.Len()>0){list.Push("list");list.Push("copy");list.Push("remove");list.Push("confirm");}
+            else if(self.items.Len()>0){list.Push("clear");}
+            list.Push("new");list.Push("choose");
+            if(!self.combined && self.native){list.Push("directory");}
+            if(self.native){list.Push("manual");}list.Push("locale");
+        }
+        var next:int32=0;if(reverse){next=list.Len()-1;}
+        for i in 0..list.Len(){
+            if(list.Get(i as int32)==self.focus){
+                next=(i as int32+1)%list.Len();
+                if(reverse){next=(i as int32+list.Len()-1)%list.Len();}
+                break;
+            }
+        }
+        self.SetFocus(list.Get(next),false);
+    }
+    pub fn Action(id:string)->string{
+        self.error="";self.message="";self.lastClick="";
+        if(id=="confirm"){return self.Confirm();}
+        if(id=="cancel"){self.Dialog("");return "";}
+        if(Editable(id)){self.SetFocus(id,false);return "";}
+        if(id=="demo2d" || id=="demo3d" || id=="all"){
+            if(self.dialog=="new"){self.kind=id;self.SetFocus(id,false);}
+            else{
+                const prefer=self.Current();
+                self.scope=id;if(id=="all"){self.scope="";}
+                self.Filter(prefer);self.SetFocus("list",false);
+            }
+            return "";
+        }
+        if(self.dialog!=""){
+            if(id=="browse"){return "browse";}
+            return "";
+        }
+        if(!self.native && (id=="choose" || id=="directory")){self.Dialog("manual");}
+        else if(id=="new" || id=="manual"){self.Dialog(id);}
+        else if(id=="remove" && self.Index()>=0){self.Dialog("remove");}
+        else if(id=="clear" || id=="clear-search"){
+            if(id=="clear"){self.scope="";}
+            self.SetFocus("search",true);
+            field.Key(self.edit,"delete");self.Mutated();self.Filter(self.Current());
+        }
+        else if(id=="locale"){
+            if(self.locale=="en"){self.locale="zh-CN";}
+            else if(self.locale=="zh-CN"){self.locale="zh-TW";}else{self.locale="en";}
+        }else if(id=="sort"){
+            const prefer=self.Current();self.alphabetical=!self.alphabetical;
+            self.Filter(prefer);self.SetFocus("list",false);
+        }else if(id=="choose" || id=="directory" || id=="refresh" || id=="copy"){return id;}
+        else if(id=="list"){self.SetFocus("list",false);}
+        return "";
+    }
+    pub fn Click(index:int32,now:int64)->string{
+        if(self.dialog!="" || index<0 || index>=self.matches.Len()){return "";}
+        self.SetFocus("list",false);self.error="";self.message="";
+        self.selected=index;self.Reveal();
+        const path=self.Current();
+        if(path==self.lastClick && now>=self.clickTime && now-self.clickTime<=450){
+            self.lastClick="";return "open";
+        }
+        self.lastClick=path;self.clickTime=now;
+        return "";
+    }
+    pub fn Key(code:int64,ctrl:bool,shift:bool,text:string)->string{
+        if(code==9){self.Cycle(shift);return "";}
+        if(code==27){
+            if(self.dialog!=""){self.Dialog("");}
+            else if(self.search!=""){self.EmptyFilter();}
+            else if(self.focus!="list" || self.error!=""){self.error="";self.SetFocus("list",false);}
+            else{return "quit";}
+            return "";
+        }
+        if(code==13){
+            if(self.focus=="search" || self.focus=="list" || Editable(self.focus)){return self.Confirm();}
+            return self.Action(self.focus);
+        }
+        if(ctrl){
+            if(self.dialog==""){
+                if(code==78){return self.Action("new");}
+                if(code==79){if(shift){return self.Action("directory");}return self.Action("choose");}
+                if(code==76){return self.Action("manual");}
+                if(code==70){self.SetFocus("search",true);return "";}
+                if(code==82){return "refresh";}
+            }
+            if(code==67){return "copy";}
+            if(code==86){if(!Editable(self.focus) && self.dialog==""){self.Dialog("manual");}return "paste";}
+            if(code==88 && Editable(self.focus)){return "cut";}
+        }
+        if(self.dialog==""){
+            if(code==116){return "refresh";}
+            if(code==38 || code==40 || code==33 || code==34){
+                self.SetFocus("list",false);
+                var by:int32=1;if(code==33 || code==34){by=self.page;}
+                if(code==38 || code==33){by=0-by;}
+                self.Move(by);return "";
+            }
+            if(!Editable(self.focus)){
+                if(code==36 || code==35){
+                    self.SetFocus("list",false);
+                    self.selected=0;if(code==35){self.selected=self.matches.Len()-1;}
+                    self.Reveal();return "";
+                }
+                if(code==46){return self.Action("remove");}
+            }
+        }
+        if(Editable(self.focus)){
+            var token="";
+            if(ctrl && code==65){token="ctrl+a";}
+            else if(ctrl && code==90){token="ctrl+z";if(shift){token="ctrl+shift+z";}}
+            else if(ctrl && code==89){token="ctrl+y";}
+            else if(code==8){token="backspace";}
+            else if(code==46){token="delete";}
+            else if(code==37){token="left";}
+            else if(code==39){token="right";}
+            else if(code==36){token="home";}
+            else if(code==35){token="end";}
+            if(shift && (code==37 || code==39 || code==35 || code==36)){token="shift+"+token;}
+            if(token!=""){if(field.Key(self.edit,token)){self.Mutated();}return "";}
+        }
+        if(!ctrl && text!="" && (code==258 || code==0 || code==32 || (code>=48 && code<=111) || (code>=186 && code<=226))){
+            if(Editable(self.focus) || self.dialog==""){self.Insert(text);}
+        }
+        return "";
+    }
+}
+pub fn New(locale:string,folder:string,combined:bool)->State{
+    return new State{locale:locale,combined:combined,native:true,items:List.New(),matches:List.New(),selected:0,first:0,page:6,
+        scope:"",alphabetical:false,search:"",dialog:"",focus:"list",edit:field.Create(4096),
+        path:"",folder:folder,name:"",kind:"demo3d",error:"",message:"",lastClick:"",clickTime:0};
+}

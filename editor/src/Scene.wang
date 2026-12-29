@@ -35,7 +35,8 @@ pub fn Project(cam:Camera,x:float64,y:float64,z:float64)->Vertex{
         const v=(cam.rise*(cam.s*(x-p.x)+cam.c*(z-p.z))-cam.up*(y-p.y))*k;
         return new Vertex{x:cam.cx+Math.Round(u) as int64,y:cam.cy+Math.Round(v) as int64};
     }
-    return new Vertex{x:cam.cx+((cam.c*x-cam.s*z)*cam.zoom) as int64,y:cam.cy+((cam.rise*(cam.s*x+cam.c*z)-cam.up*y)*cam.zoom) as int64};
+    return new Vertex{x:cam.cx+Math.Round((cam.c*x-cam.s*z)*cam.zoom) as int64,
+        y:cam.cy+Math.Round((cam.rise*(cam.s*x+cam.c*z)-cam.up*y)*cam.zoom) as int64};
 }
 fn Line(v:gui.Ui,a:Vertex,b:Vertex,color:int64){gui.line(v,a.x,a.y,b.x,b.y,color);}
 fn Tri(v:gui.Ui,a:Vertex,b:Vertex,c:Vertex,color:int64){
@@ -843,7 +844,11 @@ pub class Navigation {
     lensMode:int64;gridVisible:bool;labelsVisible:bool;rotationLocked:bool;fullElevation:bool;
     speed:float64;oldSpeed:float64;locked:bool;
     camera:Camera;width:int64;height:int64;
-    dragZoom:float64;zoomFactor:float64;
+    dragZoom:float64;zoomFactor:float64;pendingZoom:float64;
+    // Integer screen pan plus a fractional carry. A zoom followed by its
+    // inverse must restore the exact view, even far from the viewport centre.
+    carryX:float64;carryY:float64;oldCarryX:float64;oldCarryY:float64;
+    originX:int64;originY:int64;dollyX:int64;dollyY:int64;
     fly_x:float64;fly_y:float64;fly_z:float64;
     last_x:float64;last_y:float64;last_z:float64;sample_ms:int64;
     x:int64;y:int64;focus:string;framed:bool;fx:float64;fy:float64;fz:float64;
@@ -854,19 +859,66 @@ pub class Navigation {
     pitch:float64;origin_pitch:float64;rise:float64;up:float64;
     angle:float64;origin_angle:float64;pointer:float64;turn:float64;
     values:List<string>;yaw:float64;
+    // The optical centre comes from the actual Scene rectangle, including a
+    // floating/split dock's offset. Store it before applying pan or framing.
+    pub fn PlaceCamera(x:int64,y:int64,w:int64,h:int64,angle:float64,scale:float64,slots:int64,imported:bool){
+        if(w<1 || h<1 || !(scale>0.0)){self.InvalidateProjection();self.pendingZoom=0.0;return;}
+        const zoom=Math.Min((w as float64)/8.5,(h as float64)/5.1)*scale;
+        const cam=self.camera;
+        cam.left=x;cam.top=y;cam.right=x+w;cam.bottom=y+h;
+        self.left=x;self.top=y;self.right=x+w;self.bottom=y+h;
+        cam.s=Math.Sin(angle);cam.c=Math.Cos(angle);cam.rise=self.rise;cam.up=self.up;
+        cam.zoom=zoom;
+        self.originX=x+w/2;self.originY=y+h/2;
+        if(imported){cam.zoom=zoom*0.91;}
+        if(slots>0){
+            cam.zoom=Math.Min((w as float64)/11.2,(h as float64)/6.4)*scale;
+        }else if(!self.perspective && !imported && !self.framed){
+            self.originY=y+h*59/100;
+        }
+        self.pendingZoom=cam.zoom;
+        if(!self.drag || self.field==""){self.units=cam.zoom;}
+        var tx=self.fly_x;var ty=self.fly_y;var tz=self.fly_z;
+        if(self.framed){tx+=self.fx;ty+=self.fy;tz+=self.fz;}
+        cam.cx=self.originX;cam.cy=self.originY;
+        if(self.perspective){
+            if(!self.framed && slots==0 && imported){ty+=1.05;}
+            // Lift the subpixel part onto the right/down axes. Keep it in
+            // world space so the same ray is preserved at every depth.
+            const u=self.carryX/cam.zoom;const v=self.carryY/cam.zoom;
+            lens.Place(cam.eye,cam.cx,cam.cy,lens.Focal(w,h,self.lensMode),cam.zoom,angle,self.rise,self.up,self.x,self.y,
+                tx-cam.c*u-cam.s*self.rise*v,ty+self.up*v,tz+cam.s*u-cam.c*self.rise*v);
+        }else{
+            // Reusing a camera across projections must also clear its eye.
+            cam.eye.f=0.0;cam.eye.x=0.0;cam.eye.y=0.0;cam.eye.z=0.0;
+            const u=cam.c*tx-cam.s*tz;
+            var v=cam.rise*(cam.s*tx+cam.c*tz)-cam.up*ty;
+            if(!self.framed && slots==0 && imported){v-=1.05;}
+            cam.cx+=self.x+Math.Round(self.carryX-u*cam.zoom) as int64;
+            cam.cy+=self.y+Math.Round(self.carryY-v*cam.zoom) as int64;
+        }
+    }
+    fn AnchorZoom(x:int64,y:int64,ratio:float64,panX:float64,panY:float64){
+        const dx=(x-self.originX) as float64;const dy=(y-self.originY) as float64;
+        const px=Math.Min(10000000.0,Math.Max(-10000000.0,dx+(panX-dx)*ratio));
+        const py=Math.Min(10000000.0,Math.Max(-10000000.0,dy+(panY-dy)*ratio));
+        self.x=Math.Round(px) as int64;self.y=Math.Round(py) as int64;
+        self.carryX=px-(self.x as float64);self.carryY=py-(self.y as float64);
+    }
+    pub fn ZoomAt(x:int64,y:int64,ratio:float64){
+        // The session zoom range is 0.04..32.0.
+        if(self.drag || self.camera.zoom<=0.0 || !(ratio>0.0 && ratio<=800.0) || ratio==1.0){return;}
+        const cam=self.camera;
+        if(x<cam.left || x>=cam.right || y<cam.top || y>=cam.bottom){return;}
+        self.AnchorZoom(x,y,ratio,(self.x as float64)+self.carryX,(self.y as float64)+self.carryY);
+        self.pendingZoom*=ratio;
+    }
     fn DrawView(v:gui.Ui,nodes:List<Item>,lib:models.Library,id:string,x:int64,y:int64,w:int64,h:int64,angle:float64,scale:float64,slots:int64,shapes:Primitives,masked:bool,clip:frames.Rect){
-        if(clip.width<=0 || clip.height<=0){return;}
+        if(clip.width<=0 || clip.height<=0 || w<1 || h<1 || !(scale>0.0)){return;}
         const bg:int64=0x292929;
         gui.clip(v,clip.x,clip.y,clip.width,clip.height);
         gui.box(v,x,y,w,h,bg);
         gui.hit(v,"viewport",clip.x,clip.y,clip.width,clip.height);
-        const zoom=Math.Min((w as float64)/8.5,(h as float64)/5.1)*scale;
-        const cam=new Camera{eye:lens.Create(),rise:self.rise,up:self.up,cx:x+w/2,cy:y+h*59/100,zoom:zoom,s:Math.Sin(angle),c:Math.Cos(angle),left:clip.x,top:clip.y,right:clip.x+clip.width,bottom:clip.y+clip.height};
-        if(lib.meshes.Len()>0){cam.zoom=zoom*0.91;cam.cy=y+h/2+(cam.zoom*1.05) as int64;}
-        if(slots>0){
-            cam.zoom=Math.Min((w as float64)/11.2,(h as float64)/6.4)*scale;
-            cam.cy=y+h/2;
-        }
         if(masked && self.locked && self.focus!=id){self.locked=false;}
         if(self.focus!="" && (!self.framed || self.locked)){
             var n:int32=0;
@@ -879,15 +931,12 @@ pub class Navigation {
                 n+=1;
             }
         }
-        if(!self.drag || self.field==""){self.units=cam.zoom;}
+        self.PlaceCamera(x,y,w,h,angle,scale,slots,lib.meshes.Len()>0);
+        const cam=self.camera;
+        cam.left=clip.x;cam.top=clip.y;cam.right=clip.x+clip.width;cam.bottom=clip.y+clip.height;
         var cell=0.0;
         if(masked && self.snap.enabled){cell=self.snap.move;}
         if(self.perspective){
-            cam.cy=y+h/2;
-            var tx=self.fly_x;var ty=self.fly_y;var tz=self.fly_z;
-            if(self.framed && self.focus!=""){tx+=self.fx;ty+=self.fy;tz+=self.fz;}
-            else if(slots==0 && lib.meshes.Len()>0){ty+=1.05;}
-            lens.Place(cam.eye,cam.cx,cam.cy,lens.Focal(w,h,self.lensMode),cam.zoom,angle,self.rise,self.up,self.x,self.y,tx,ty,tz);
             if(self.gridVisible){
                 if(cam.up==0.0){
                     // A horizontal plane seen straight on has constant depth.
@@ -899,13 +948,6 @@ pub class Navigation {
                 }else{lens.GroundCells(v,cam.eye,w,h,cell);}
             }
         }else{
-            if(self.framed && self.focus!=""){
-                const center=Project(cam,self.fx,self.fy,self.fz);
-                cam.cx+=x+w/2-center.x;cam.cy+=y+h/2-center.y;
-            }
-            cam.cx+=self.x;cam.cy+=self.y;
-            const shift=Project(cam,self.fly_x,self.fly_y,self.fly_z);
-            cam.cx-=shift.x-cam.cx;cam.cy-=shift.y-cam.cy;
             if(self.gridVisible){
                 if(cam.rise==0.0){
                     // At an elevation view the ground collapses into a line.
@@ -917,58 +959,90 @@ pub class Navigation {
                 }
             }
         }
-        self.camera=cam;self.width=v.width;self.height=v.height;
+        self.width=v.width;self.height=v.height;
         // Shared depth-tested pass for primitives, GLB and gameplay slots.
         // Bounding-box hit areas cannot represent holes or hidden triangles.
         Actors(v,self.camera,nodes,lib,shapes,id,self.tool,false,self.slotLabel,masked,self.labelsVisible);
         Handles(v,self.camera,self,nodes,id,angle,masked);
+        if(masked && self.drag && self.mode=="Dolly"){
+            // A hollow reticle leaves the anchored surface visible. Keep it
+            // inside the Scene clip and out of the geometry/ID passes.
+            const x0=self.dollyX;const y0=self.dollyY;
+            for side in 0..2{
+                const d=side*17-12;
+                gui.box(v,x0+d-1,y0-2,9,4,0x102031);
+                gui.box(v,x0-2,y0+d-1,4,9,0x102031);
+                gui.box(v,x0+d,y0-1,7,2,0x8de7ff);
+                gui.box(v,x0-1,y0+d,2,7,0x8de7ff);
+            }
+        }
         gui.clip(v,0,0,0,0);
     }
     pub fn Focus(id:string){
         self.locked=false;
-        self.focus=id;self.framed=false;self.x=0;self.y=0;
+        self.focus=id;self.framed=false;self.x=0;self.y=0;self.carryX=0.0;self.carryY=0.0;
         self.fly_x=0.0;self.fly_y=0.0;self.fly_z=0.0;
     }
     pub fn FrameSelection(nodes:List<Item>,lib:models.Library,id:string,angle:float64,zoom:float64,follow:bool)->float64{
-        if(self.drag || id==""){return zoom;}
+        if(id==""){return zoom;}
+        return self.FrameBounds(nodes,lib,id,angle,zoom,follow,false);
+    }
+    pub fn FrameAll(nodes:List<Item>,lib:models.Library,angle:float64,zoom:float64)->float64{
+        return self.FrameBounds(nodes,lib,"",angle,zoom,false,true);
+    }
+    fn FrameBounds(nodes:List<Item>,lib:models.Library,id:string,angle:float64,zoom:float64,follow:bool,all:bool)->float64{
+        if(self.drag){return zoom;}
+        const w=self.right-self.left;const h=self.bottom-self.top;
+        const safeW=Math.Max(1.0,Math.Max((w as float64)*0.24,(w as float64)*0.42-96.0));
+        const safeH=Math.Max(1.0,(h as float64)*0.36);
+        var depthScale=0.0;
+        if(self.perspective){depthScale=1.0/lens.Focal(w,h,self.lensMode);}
         const bounds=FrameBox();
+        const fit=new FrameFit{bounds:bounds,s:Math.Sin(angle),c:Math.Cos(angle),rise:self.rise,up:self.up,
+            safeW:safeW,safeH:safeH,depthScale:depthScale,left:0.0,right:0.0,top:0.0,bottom:0.0};
         const meshes=new MeshBounds{cache:Map.New(),boxes:List.New()};
+        const local=FrameBox();
         var active:int32= -1;
         var i:int32=0;
         while(i<nodes.Len()){
             const n=nodes.Get(i);
             if(n.id==id){active=i;}
-            if((n.id==id || n.chosen || n.groupOutline) && n.kind!="empty" && !n.hidden && n.activeInHierarchy){
-                meshes.FrameNode(bounds,n,lib);
+            if((all || n.id==id || n.chosen || n.groupOutline) && n.kind!="empty" && !n.hidden && n.activeInHierarchy){
+                meshes.Local(local,n,lib);
+                fit.Include(n,local);
             }
             i+=1;
         }
-        if(active<0){return zoom;}
-        const anchor=nodes.Get(active);
+        if((!all && active<0) || (all && !bounds.valid)){return zoom;}
         Focus(self,id);self.locked=follow;self.framed=true;
-        self.fx=anchor.px;self.fy=anchor.py;self.fz=anchor.pz;
-        if(!bounds.valid){return 1.65;}
-        self.fly_x=(bounds.minX+bounds.maxX)*0.5-anchor.px;
-        self.fly_y=(bounds.minY+bounds.maxY)*0.5-anchor.py;
-        self.fly_z=(bounds.minZ+bounds.maxZ)*0.5-anchor.pz;
-        // Fit a conservative projection of the world box. Account for the
-        // nearest depth in perspective, and exclude side overlays from the fit.
-        const w=self.right-self.left;const h=self.bottom-self.top;
-        if(w<=0 || h<=0 || self.camera.zoom<=0.0 || zoom<=0.0){return 1.65;}
-        const dx=(bounds.maxX-bounds.minX)*0.5;
-        const dy=(bounds.maxY-bounds.minY)*0.5;
-        const dz=(bounds.maxZ-bounds.minZ)*0.5;
-        const s=Math.Abs(Math.Sin(angle));const c=Math.Abs(Math.Cos(angle));
-        const span=dx*s+dz*c;
-        const u=dx*c+dz*s;
-        const v=span*Math.Abs(self.rise)+dy*self.up;
-        const safeW=Math.Max((w as float64)*0.24,(w as float64)*0.42-96.0);
-        const safeH=(h as float64)*0.36;
-        var inverse=Math.Max(Math.Max(u,0.25)/safeW,Math.Max(v,0.25)/safeH);
-        if(self.perspective){
-            inverse+=(span*self.up+dy*Math.Abs(self.rise))/lens.Focal(w,h,self.lensMode);
+        if(all){self.fx=0.0;self.fy=0.0;self.fz=0.0;}
+        else{
+            const anchor=nodes.Get(active);
+            self.fx=anchor.px;self.fy=anchor.py;self.fz=anchor.pz;
         }
-        return Math.Max(0.04,Math.Min(32.0,zoom/(inverse*self.camera.zoom)));
+        if(!bounds.valid){
+            if(zoom>0.0){self.pendingZoom*=1.65/zoom;}
+            return 1.65;
+        }
+        // Invert the view basis (legacy ortho elevation isn't unit length).
+        // Keep the active pivot separate so Shift+F follows its translation.
+        const u=(bounds.minX+bounds.maxX)*0.5;
+        const v=(bounds.minY+bounds.maxY)*0.5;
+        const d=(bounds.minZ+bounds.maxZ)*0.5;
+        const norm=self.rise*self.rise+self.up*self.up;
+        const ground=(self.rise*v+self.up*d)/norm;
+        self.fly_x=fit.c*u+fit.s*ground-self.fx;
+        self.fly_y=(self.rise*d-self.up*v)/norm-self.fy;
+        self.fly_z=fit.c*ground-fit.s*u-self.fz;
+        // A queued Home/F can follow wheel, dolly or lens changes before
+        // the next frame. Keep the pointer ID camera tied to the last draw.
+        var pixelZoom=self.pendingZoom;
+        if(pixelZoom<=0.0){pixelZoom=self.camera.zoom;}
+        if(w<=0 || h<=0 || pixelZoom<=0.0 || zoom<=0.0){return 1.65;}
+        const inverse=fit.InverseZoom(u,v,d);
+        const next=Math.Max(0.04,Math.Min(32.0,zoom/(inverse*pixelZoom)));
+        self.pendingZoom*=next/zoom;
+        return next;
     }
     pub fn SetupAxes(angle:float64,worldYaw:float64){
         self.tiltedAxes=false;
@@ -1054,6 +1128,7 @@ pub class Navigation {
         if(self.drag || self.units<=0.0 || !Inside(self,x,y)){return;}
         if(!middle && !alt && self.tool!="Pan" && (!n.activeInHierarchy || n.hidden || self.id=="" || n.id!=self.id)){return;}
         self.start_x=x;self.start_y=y;self.old_x=self.x;self.old_y=self.y;
+        self.oldCarryX=self.carryX;self.oldCarryY=self.carryY;
         self.px=n.px;self.py=n.py;self.pz=n.pz;
         self.angle=angle;self.origin_angle=angle;self.origin_pitch=self.pitch;self.yaw=ParseF64(n.worldYaw);
         self.turn=0.0;self.drag=true;self.button=1;self.mode=self.tool;self.field="";
@@ -1068,15 +1143,15 @@ pub class Navigation {
                 // offset to a fixed world target before orbiting so that the
                 // centre of the view stays put, rather than circling a stale ID.
                 self.last_x=self.fly_x;self.last_y=self.fly_y;self.last_z=self.fly_z;
-                if(self.camera.zoom>0.0 && (self.x!=0 || self.y!=0)){
-                    const u=(self.x as float64)/self.camera.zoom;
-                    const v=(self.y as float64)/self.camera.zoom;
+                if(self.camera.zoom>0.0){
+                    const u=((self.x as float64)+self.carryX)/self.camera.zoom;
+                    const v=((self.y as float64)+self.carryY)/self.camera.zoom;
                     const s=Math.Sin(angle);const c=Math.Cos(angle);
                     const norm=self.rise*self.rise+self.up*self.up;
                     self.fly_x-=c*u+s*self.rise*v/norm;
                     self.fly_y+=self.up*v/norm;
                     self.fly_z+=s*u-c*self.rise*v/norm;
-                    self.x=0;self.y=0;
+                    self.x=0;self.y=0;self.carryX=0.0;self.carryY=0.0;
                 }
             }
         }
@@ -1138,6 +1213,7 @@ pub class Navigation {
         if(!self.drag){return "";}
         if(cancel || (self.field!="" && (!n.activeInHierarchy || n.hidden || self.id!=n.id))){
             self.drag=false;self.x=self.old_x;self.y=self.old_y;self.angle=self.origin_angle;Tilt(self,self.origin_pitch);
+            self.carryX=self.oldCarryX;self.carryY=self.oldCarryY;
             if(self.mode=="Orbit"){self.fly_x=self.last_x;self.fly_y=self.last_y;self.fly_z=self.last_z;}
             if(self.id==n.id){
                 if(self.mode=="Rotate"){n.RotateTo(self.yaw);}
@@ -1219,8 +1295,10 @@ pub class Navigation {
         if(self.drag || !Inside(self,x,y)){return;}
         self.start_x=x;self.start_y=y;self.angle=angle;self.origin_angle=angle;self.origin_pitch=self.pitch;
         self.last_x=self.fly_x;self.last_y=self.fly_y;self.last_z=self.fly_z;
+        self.old_x=self.x;self.old_y=self.y;self.oldCarryX=self.carryX;self.oldCarryY=self.carryY;
+        self.dollyX=x;self.dollyY=y;
         self.oldSpeed=self.speed;
-        self.mode="Fly";if(self.rotationLocked){self.mode="Pan";self.old_x=self.x;self.old_y=self.y;}
+        self.mode="Fly";if(self.rotationLocked){self.mode="Pan";}
         self.button=2;self.drag=true;self.axis=0;self.field="";self.sample_ms=now;
         self.zoomFactor=1.0;
     }
@@ -1229,7 +1307,9 @@ pub class Navigation {
         if(cancel){
             self.angle=self.origin_angle;Tilt(self,self.origin_pitch);
             self.fly_x=self.last_x;self.fly_y=self.last_y;self.fly_z=self.last_z;
+            self.x=self.old_x;self.y=self.old_y;self.carryX=self.oldCarryX;self.carryY=self.oldCarryY;
             self.speed=self.oldSpeed;
+            if(self.mode=="Dolly" && self.zoomFactor>0.0){self.pendingZoom/=self.zoomFactor;}
             self.zoomFactor=1.0;
         }
         self.drag=false;self.sample_ms=0;
@@ -1253,11 +1333,18 @@ pub class Navigation {
         if(self.mode=="Dolly"){
             // Relative zoom from drag start; accumulate finite deltas to avoid
             // a jump when Shift changes state in the middle of the gesture.
+            if(!(self.dragZoom>0.0)){return;}
             var speed=0.006;
             if(boost){speed=0.018;}
             const delta=((x-self.start_x-y+self.start_y) as float64)*speed;
+            const previous=self.zoomFactor;
             const factor=self.zoomFactor*Math.Exp(Math.Min(4.0,Math.Max(-4.0,delta)));
             self.zoomFactor=Math.Max(0.04,Math.Min(32.0,self.dragZoom*factor))/self.dragZoom;
+            self.pendingZoom*=self.zoomFactor/previous;
+            if(self.camera.zoom>0.0){
+                self.AnchorZoom(self.dollyX,self.dollyY,self.zoomFactor,
+                    (self.old_x as float64)+self.oldCarryX,(self.old_y as float64)+self.oldCarryY);
+            }
             self.start_x=x;self.start_y=y;
             return;
         }
@@ -1274,7 +1361,7 @@ pub class Navigation {
             // pivot by the opposite arc, keeping the world-space eye fixed.
             const k=1.0/self.camera.zoom;
             const r=self.camera.eye.f*k;
-            const a=(self.x as float64)*k;const b=(self.y as float64)*k;
+            const a=((self.x as float64)+self.carryX)*k;const b=((self.y as float64)+self.carryY)*k;
             const before=r*prevUp-b*prevRise;
             const after=r*self.up-b*self.rise;
             const ds=Math.Sin(prevAngle)-Math.Sin(self.angle);
@@ -1352,6 +1439,7 @@ pub fn Navigation()->Navigation{
         tiltedAxes:false,axisView:rotation.Euler(0.0,0.0,0.0),
         lensMode:0,gridVisible:true,labelsVisible:true,rotationLocked:false,fullElevation:false,
         slotLabel:" Slot ",speed:4.0,oldSpeed:4.0,locked:false,perspective:false,slopeX:0.0,slopeY:0.0,camera:empty_camera,width:0,height:0,dragZoom:1.0,zoomFactor:1.0,
+        pendingZoom:0.0,carryX:0.0,carryY:0.0,oldCarryX:0.0,oldCarryY:0.0,originX:0,originY:0,dollyX:0,dollyY:0,
         fly_x:0.0,fly_y:0.0,fly_z:0.0,last_x:0.0,last_y:0.0,last_z:0.0,sample_ms:0,
         x:0,y:0,focus:"",framed:false,fx:0.0,fy:0.0,fz:0.0,
         tool:"Pan",drag:false,field:"",mode:"",axis:0,button:1,
@@ -1367,6 +1455,7 @@ pub fn Focus(nav:Navigation,id:string){nav.Focus(id);}
 // local transform. Only F / Shift+F needs the GLB vertex walk, not redraw.
 class FrameBox {
     valid:bool; minX:float64;minY:float64;minZ:float64;maxX:float64;maxY:float64;maxZ:float64;
+    fn Reset(){self.valid=false;}
     fn IncludePoint(x:float64,y:float64,z:float64){
         if(!self.valid){
             self.minX=x;self.maxX=x;self.minY=y;self.maxY=y;self.minZ=z;self.maxZ=z;self.valid=true;return;
@@ -1427,21 +1516,27 @@ fn MeshBox(mesh:models.Mesh)->FrameBox{
 }
 class MeshBounds {
     cache:Map<string,int32>;boxes:List<FrameBox>;
-    fn FrameNode(b:FrameBox,n:Item,lib:models.Library){
+    fn Local(local:FrameBox,n:Item,lib:models.Library){
         const cache=self.cache;const boxes=self.boxes;
-        var local=FrameBox();
+        local.Reset();
         if(n.kind=="plane" || n.kind=="cube" || n.kind=="pyramid"){
             var halfY=0.5;if(n.kind=="plane"){halfY=0.0;}
             IncludePoint(local,-0.5,-halfY,-0.5);IncludePoint(local,0.5,halfY,0.5);
-        }else{
-            const key=ToString(n.mesh_index)+":"+n.kind;
-            if(cache.Has(key)){local=boxes.Get(cache.Get(key));}
-            else{
-                const index=models.Find(lib,n.kind,n.mesh_index);
-                if(index<0){return;}
-                local=MeshBox(lib.meshes.Get(index));cache.Set(key,boxes.Len());boxes.Push(local);
-            }
+            return;
         }
+        const key=ToString(n.mesh_index)+":"+n.kind;
+        if(!cache.Has(key)){
+            const index=models.Find(lib,n.kind,n.mesh_index);
+            if(index<0){return;}
+            cache.Set(key,boxes.Len());boxes.Push(MeshBox(lib.meshes.Get(index)));
+        }
+        const b=boxes.Get(cache.Get(key));
+        if(b.valid){
+            IncludePoint(local,b.minX,b.minY,b.minZ);IncludePoint(local,b.maxX,b.maxY,b.maxZ);
+        }
+    }
+    fn FrameNode(b:FrameBox,n:Item,lib:models.Library){
+        const local=FrameBox();self.Local(local,n,lib);
         if(!local.valid){return;}
         const x=(local.minX+local.maxX)*n.sx*0.5;
         const z=(local.minZ+local.maxZ)*n.sz*0.5;
@@ -1455,6 +1550,48 @@ class MeshBounds {
         const rz=dx*Math.Abs(r.zx)+dy*Math.Abs(r.zy)+dz*Math.Abs(r.zz);
         IncludePoint(b,cx-rx,cy-ry,cz-rz);
         IncludePoint(b,cx+rx,cy+ry,cz+rz);
+    }
+}
+// Fit each oriented local box directly. A world AABB introduces empty corners
+// when the camera and a long object share a diagonal, or objects are far apart.
+class FrameFit {
+    bounds:FrameBox;s:float64;c:float64;rise:float64;up:float64;
+    safeW:float64;safeH:float64;depthScale:float64;
+    left:float64;right:float64;top:float64;bottom:float64;
+    fn Include(n:Item,b:FrameBox){
+        if(!b.valid){return;}
+        const r=n.axes;
+        var i:int64=0;
+        while(i<8){
+            var x=b.minX;var y=b.minY;var z=b.minZ;
+            if(i%2==1){x=b.maxX;}
+            if(i/2%2==1){y=b.maxY;}
+            if(i>=4){z=b.maxZ;}
+            x*=n.sx;y*=n.sy;z*=n.sz;
+            const wx=n.px+r.X(x,y,z);const wy=n.py+r.Y(x,y,z);const wz=n.pz+r.Z(x,y,z);
+            const flat=self.s*wx+self.c*wz;
+            const u=self.c*wx-self.s*wz;const v=self.rise*flat-self.up*wy;
+            const d=self.up*flat+self.rise*wy;
+            // For each frustum side, keep the limiting signed extent and
+            // depth together. The nearest corner needn't be the widest one.
+            const k=d*self.depthScale;
+            const a=u/self.safeW;const h=v/self.safeH;
+            if(!self.bounds.valid){
+                self.left=k-a;self.right=k+a;self.top=k-h;self.bottom=k+h;
+            }else{
+                self.left=Math.Max(self.left,k-a);self.right=Math.Max(self.right,k+a);
+                self.top=Math.Max(self.top,k-h);self.bottom=Math.Max(self.bottom,k+h);
+            }
+            self.bounds.IncludePoint(u,v,d);
+            i+=1;
+        }
+    }
+    fn InverseZoom(u:float64,v:float64,d:float64)->float64{
+        const horizontal=Math.Max(self.left+u/self.safeW,self.right-u/self.safeW);
+        const vertical=Math.Max(self.top+v/self.safeH,self.bottom-v/self.safeH);
+        // Preserve a minimum footprint at the nearest point, even edge-on.
+        const minimum=0.25/Math.Min(self.safeW,self.safeH)+self.bounds.maxZ*self.depthScale;
+        return Math.Max(minimum,Math.Max(horizontal,vertical))-d*self.depthScale;
     }
 }
 // Selection helpers share the framing cache, including imported geometry.

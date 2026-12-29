@@ -116,7 +116,8 @@ if ($Action -ceq 'Stage') {
             $text=[Text.Encoding]::UTF8.GetString($bytes)
             if ($text -cmatch '(?m)^gui\s*=') {
                 $relative=[IO.Path]::GetRelativePath([IO.Path]::GetDirectoryName($target),"$Destination/gui").Replace('\','/')
-                $body=(ConvertTo-BeGuiPath -Manifest $text -Path '../gui').Replace('"../gui"',('"'+$relative+'"'))
+                $binding=Read-BeGuiBinding $text
+                $body=$text.Replace($binding.Line,('gui = { path = "'+$relative+'" }'))
                 $bytes=[Text.Encoding]::UTF8.GetBytes($body)
             }
         }

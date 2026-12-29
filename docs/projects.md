@@ -1,15 +1,36 @@
 # BlackEngine 工程、Hub 和纯 Wang Editor
 
+## 选择和打开工程
+
+不带参数启动时，编辑器会显示项目中心。可按名称或路径筛选最近项目，按 2D 或 3D 过滤，或用回车打开所选工程。支持手动粘贴目录、工程文件和本地文件 URL。首次进入不会自动创建工作目录。
+
+新工程包含 `project.toml`，它只引用同目录的项目清单。
+
+```toml
+[project]
+manifest = "blackengine.project.json"
+```
+
+项目清单仍保存工程配置，`player.settings.json` 保存应用身份。旧工程可直接打开目录或 `blackengine.project.json`，无需改写文件。单独的 `wang.toml` 是 Wang 包清单。启动时只读取项目数据。运行游戏、扩展或构建要由用户单独发起。
+
+最近项目保存在用户主目录的 `BlackEngine/recent-projects.json`，最多 32 条。验证目录或主清单已删除后清理对应记录。外置卷离线或父目录不可访问时保留记录，重新连接后可恢复。如果只删除了 `project.toml`，仍可凭同目录的主清单打开工程。手动移除只影响历史记录。
+
+```sh
+./be editor open "/path/My Game/project.toml"
+./be editor inspect "/path/My Game/project.toml" scene
+./be vcs status "/path/My Game"
+```
+
 ## 从 Git、HTTP 或 Demo 新建
 
-安装版首次启动会在本地创建 Untitled 空白场景。游戏示例在选择时下载。以下命令从引擎根目录运行，目标必须是尚不存在的目录。
+在项目中心选择“新建项目”可离线创建空白场景。游戏示例在选择时下载。以下命令从引擎根目录运行，目标必须是尚不存在的目录。
 
 ```sh
 ./be template list
 ./be template init demo2d ../Arena
 ./be demo init demo-ios ../IslandDemo
 ./be template init --git https://github.com/neko233-com/BlackEngine-demo-ios.git ../Island
-./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/1de67a14a37d6ab5491b7a2fae68bc225e518ce0 ../Coast
+./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/bd5fa91990b142ccbabe673a0056678d935942a9 ../Coast
 ```
 
 - `be template init`、`be demo init` 和 `be init template` 使用同一个初始化入口。接受 Git 仓库地址、HTTPS ZIP 地址（本机回环地址也支持 HTTP）或示例名。ZIP 可用 `--sha256` 指定预期摘要。请优先使用 HTTPS。
@@ -19,13 +40,13 @@
 
 ## 从源码仓库创建项目
 
-先按[桌面工具链说明](bootstrap.md#源码开发与制包)设置 `WANG_EXE`，在仓库根目录运行。以下示例把游戏建在仓库外的空闲路径。源码入口会复用或创建本机 Full 暂存目录。
+先按[桌面工具链说明](bootstrap.md#源码开发与制包)安装全局 Wang，在仓库根目录运行以下命令。游戏将创建在仓库外的空闲路径。源码入口会复用或构建本机编辑器和 CLI。
 
 ```sh
-"$WANG_EXE" run tools/be.wang -- template list
-"$WANG_EXE" run tools/be.wang -- template init demo3d ../MyWorld
-"$WANG_EXE" run tools/be.wang -- check ../MyWorld
-"$WANG_EXE" run tools/be.wang -- editor inspect ../MyWorld agent
+wang run tools/be.wang -- template list
+wang run tools/be.wang -- template init demo3d ../MyWorld
+wang run tools/be.wang -- check ../MyWorld
+wang run tools/be.wang -- editor inspect ../MyWorld agent
 ```
 
 项目内的 `blackengine.project.json` 记录模板、版本和相对入口。[应用 ID 和发行版本](project-identity.md) 单独保存在 `player.settings.json`。打开项目不会自动执行源码。只对可信项目运行构建和试玩。
@@ -36,7 +57,7 @@
 
 | 项目 | 职责与边界 |
 |---|---|
-| ../wang | 工具链，指定 WANG_EXE 或从同级仓库定位。核心不引入窗口/GPU。 |
+| ../wang | 语言和运行时的独立源码仓库。编译器默认使用 PATH 中的全局 Wang，可用 `WANG_EXE` 显式指定。 |
 | [wang-gui](https://github.com/neko233-com/wang-gui) | 独立 Wang 库。编辑器通过 [Git 标签](../editor/wang.toml) 和[锁文件](../editor/wang.lock) 固定版本，首次使用见[工作区指南](unified-editor.md#启动)。控件、命中、虚拟搜索、纹理缓存、窗口、OpenGL 及事件循环均由 Wang 实现。Windows 系统 ABI 通过 Ptr 调用；无自制 DLL、其他语言 GUI 桥或 WebView。 |
 | editor 0.1.0 | Wang 原生 AOT + wang-gui。工程、层级、Scene / Game、检查器、控制台和 Agent 协同，按文件 SHA-256 防覆盖。Scene 是几何预览，不是最终材质。嵌入式游戏支持[暂停、继续和单步](player-transport.md)。 |
 | ../BlackEngine-Hub 0.1.0 | Wang 原生 AOT + wang-gui。发现模板、创建工程、维护最近列表，通过指定路径打开 Editor，不随游戏分发。旧 WPF 工程仅供迁移参考。 |

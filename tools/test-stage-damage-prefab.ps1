@@ -3,7 +3,8 @@
 param()
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$base=[IO.Directory]::CreateTempSubdirectory('be-stage-damage-')
+. "$PSScriptRoot/../scripts/guard.ps1"
+$base=New-BeRunCache
 $root=$base.FullName
 $project="$root/试验 Project"
 $assets="$project/assets"
@@ -63,7 +64,8 @@ try {
     Refuse 'missing seed' { Stage }
     $seed=& $helper -Project $project -SourceDirectory $src
     if (!$seed.Contains('return new Binding { pool: component.create(1, true, tiles, 16766044, 45, 5) };') -or
-        !$seed.Contains('import "BMFontComp233.wang"') -or $seed.Contains('configure')) {
+        !$seed.Contains('import "BMFontComp233.wang"') -or $seed.Contains('configure') -or
+        !$seed.Contains('pub fn emit(') -or $seed.Contains('pub fn Measure(')) {
         throw 'Incorrect seed values'
     }
     Write-Text $binding $seed
@@ -145,7 +147,18 @@ try {
         throw 'Disabled tween should still configure the selected component'
     }
     Write-Text $prefab $json
-    if ((Generate) -cne $seed) {throw 'New script implicitly enabled a tween for an old prefab'}
+    # The batch marker changes the render API independently of tween settings.
+    # The factory and the hit/tick methods must still match the old prefab.
+    $batch=Generate
+    if (!$batch.Contains('pub fn Measure(') -or $batch.Contains('pub fn emit(') -or
+        !$batch.Contains('return c.pool.Measure(index, used, ox, oy, w, h);') -or
+        $batch.Contains('configure') -or
+        $batch.Substring(0,$batch.IndexOf('pub fn Measure(')) -cne $seed.Substring(0,$seed.IndexOf('pub fn emit('))) {
+        throw 'Batch rendering changed an existing prefab or selected the wrong API'
+    }
+    $null=Check-Stage (Stage -Geometry) $batch
+    Write-Text $prefab $json.Replace('true','false')
+    if (!(Generate).Contains('if (false) { return c.pool.Measure(')) {throw 'Disabled batch rendered glyphs'}
     foreach ($pair in @(
         @(',"tween":"punch"',''), @(',"power":100',''), @(',"size":5',''),
         @('tween','Tween'), @('power','Power'), @('punch','Punch'), @('punch','slide'), @('punch','punch '),
@@ -195,8 +208,5 @@ try {
     Refuse 'missing motion even when disabled' { Stage -Only }
     "PASS damage prefab stage: $bad refusals; legacy and 7 tweens, both player entries, full and gameplay-only, ancestors and fingerprints"
 } finally {
-    $homeDir=[IO.Path]::TrimEndingDirectorySeparator([IO.Path]::GetFullPath([IO.Path]::GetTempPath()))
-    if ($base.Parent.FullName -ne $homeDir -or !$base.Name.StartsWith('be-stage-damage-') -or
-        (Get-Item -LiteralPath $root -Force).LinkType) {throw 'Unexpected temporary stage location'}
-    $base.Delete($true)
+    Close-BeRunCache $base
 }

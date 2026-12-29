@@ -12,88 +12,18 @@ $guiRoot=Get-BeGuiRoot -Editor $editorRoot
 if($Gui -and (Get-Item -LiteralPath $Gui).FullName -ne $guiRoot){
     throw 'Expected the Git checkout pinned by the editor lock'
 }
-# Additional imports belong to specific editor units only. Keep the standalone
-# library independent of engine sources and of editor-only platform bindings.
-$engineImports=@{
-    'main.wang'=@('graphics/DesktopRuntime')
-    'Browser.wang'=@('ui/TextField','render/MmdTextures')
-    'CanvasDesigner.wang'=@('ui/CanvasAsset','ui/ProgressBar','core/Image')
-    'CanvasDesignerView.wang'=@('ui/ProgressBar')
-    'CanvasDevice.wang'=@('graphics/CanvasGl','ui/WorldCanvas')
-    'CanvasDraft.wang'=@('ui/CanvasAsset','ui/Canvas','ui/ProgressBar')
-    'CanvasInspector.wang'=@('core/Image','ui/CanvasStage')
-    'CanvasModels.wang'=@('core/PngDecode','core/Bmath','core/Scene','ui/Batch','ui/CanvasAsset','ui/ModelView')
-    'GameUi.wang'=@('ui/SceneUi','ui/CanvasSystem')
-    'QuickKeys.wang'=@('ui/SceneUi')
-    'SpineHost.wang'=@('lib/spine/Runtime','graphics/SpineGL')
-    'Importer.wang'=@('core/Png')
-    'MeshData.wang'=@('core/PngDecode','render/MmdTextures')
-    'Texdecode.wang'=@('core/Image','core/PngDecode','core/RasterDecode')
-    'MeshMmd.wang'=@('render/MmdSpace')
-    'MeshMmdMotion.wang'=@('render/MmdSkin','render/MmdMotion')
-    'Models.wang'=@('render/MmdStatic')
-    'PanelStorage.wang'=@('ui/CanvasAsset')
+# The pinned upstream suite owns backend imports and ABI policy. Let Wang
+# resolve the editor's actual imports instead of guessing from DLL names.
+$engine=(Get-Item -LiteralPath "$PSScriptRoot/..").FullName
+if ($editorRoot -ne (Get-Item -LiteralPath "$engine/editor").FullName) {
+    Push-Location -LiteralPath $editorRoot
+    try { Invoke-BeProcess $wang @('check','src/main.wang','--ownership') 300 } finally { Pop-Location }
 }
-$editorLibraries=@{
-    'AudioPlayer.wang'='winmm|msvcrt'
-    'Host.wang'='ole32'
-    'LayoutDialog.wang'='comdlg32'
-    'PerfStream.wang'='msvcrt'
-    'ScriptIde.wang'='advapi32|comdlg32'
-    'Texdecode.wang'='shlwapi|ole32|d3d11|d2d1'
-}
-foreach ($root in $guiRoot,$editorRoot) {
-    $files=@(Get-ChildItem -LiteralPath "$root/src" -Recurse -Force)
-    foreach ($unit in $files) {
-        if ($unit.LinkType -or (!$unit.PSIsContainer -and $unit.Extension -cne '.wang')) {
-            throw "Not Wang source: $($unit.FullName)"
-        }
-        if ($unit.PSIsContainer) { continue }
-        $source=[IO.File]::ReadAllText($unit.FullName)
-        $libs='user32|kernel32|opengl32|gdi32|gdiplus|dwmapi|shell32'
-        $reviewed=@()
-        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src')) {
-            foreach ($path in $engineImports[$unit.Name]) { $reviewed+="../../src/$path.wang" }
-            if ($unit.Name -ceq 'MeshMmd.wang') { $reviewed+='../../packages/wang-mmd/src/Mmd.wang' }
-            if ($unit.Name -ceq 'MeshMmdMotion.wang') { $reviewed+='../../packages/wang-gltf/src/SkinPose.wang' }
-            if ($unit.Name -ceq 'Importer.wang') { $reviewed+='../../packages/wang-aseprite/src/lib.wang' }
-            if ($unit.Name -ceq 'ScriptIde.wang') { $reviewed+=@('../../packages/BlackEngine-IDE-OpenIdea/src/Arguments.wang','../../packages/BlackEngine-IDE-VSCode/src/Arguments.wang') }
-            if ($editorLibraries.ContainsKey($unit.Name)) { $libs+='|'+$editorLibraries[$unit.Name] }
-            if ($unit.Name -ceq 'Scene.wang') {
-                # Existing GL clear-color declaration takes float32 ABI parameters.
-                $source=$source -creplace '(?m)^extern "opengl32\.dll" \{\s*fn GlClearColor\(r:float32,g:float32,b:float32,a:float32\);\s*\}', ''
-            }
-        }
-        if ($source -match '(?m)^\s*(?:pub\s+)?extern\b') {throw "Foreign declaration: $unit"}
-        foreach ($match in [regex]::Matches($source,'(?m)^\s*import\s+"([^"]+)"')) {
-            $path=$match.Groups[1].Value
-            if ($path -match '(^[\\/]|^[a-zA-Z]:|\.\.[\\/])' -and $path -cnotin $reviewed) {
-                throw "Foreign import in $unit ($path)"
-            }
-        }
-        $calls=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(')
-        $allowed=[regex]::Matches($source,('Ptr\s*\.\s*Resolve\s*\(\s*"(?:'+$libs+')\.dll"\s*,'))
-        $platformLibraries=@()
-        if ($root -eq $guiRoot) {
-            $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*"(?:/usr/lib/(?:libobjc\.A|libSystem\.B)\.dylib|/System/Library/Frameworks/(?:AppKit|Foundation|CoreText|CoreGraphics|CoreFoundation|OpenGL)\.framework/[A-Za-z]+|libSystem\.B\.dylib|libGL\.so\.1|libc\.so\.6|libX11\.so\.6|libXft\.so\.2|libfontconfig\.so\.1|libgdk_pixbuf-2\.0\.so\.0|libgobject-2\.0\.so\.0|libglib-2\.0\.so\.0)"\s*,')
-        }
-        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src') -and $unit.Name -ceq 'Texdecode.wang') {
-            # Retrieve the active NSOpenGLContext for GUI texture ownership.
-            $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*"/usr/lib/libobjc\.A\.dylib"\s*,\s*"(?:objc_getClass|sel_registerName|objc_msgSend)"\s*\)')
-        }
-        if ($root -eq $editorRoot -and $unit.DirectoryName -eq (Join-Path $editorRoot 'src') -and $unit.Name -ceq 'Pointer.wang') {
-            $platformLibraries=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:"/usr/lib/libobjc\.A\.dylib"\s*,\s*"(?:objc_getClass|sel_registerName|objc_msgSend)"|"/System/Library/Frameworks/CoreGraphics\.framework/CoreGraphics"\s*,\s*"CGEventSourceKeyState"|"libX11\.so\.6"\s*,\s*"(?:XGetInputFocus|XQueryPointer|XKeysymToKeycode|XQueryKeymap)")\s*\)')
-        }
-        # Host.wang is the reviewed POSIX bridge: its dynamic Resolve targets
-        # PosixLib() (libSystem.B.dylib on macOS, libc.so.6 on Linux) or a
-        # local `lib` alias. Linux may also resolve dlsym in libdl.so.2. No other editor unit may resolve non-literal libs.
-        $posix=[regex]::Matches($source,'Ptr\s*\.\s*Resolve\s*\(\s*(?:(?:PosixLib\(\)|lib)\s*,|"libdl\.so\.2"\s*,\s*"dlsym"\s*\))')
-        if ($root -ne $editorRoot -or $unit.Name -cne 'Host.wang') { $posix=@() }
-        if ($calls.Count -ne ($allowed.Count + $posix.Count + $platformLibraries.Count)) { throw "Review non-system FFI in $unit" }
-    }
-    "Source boundary: $root ($(@($files | Where-Object { !$_.PSIsContainer }).Count) Wang units)"
-}
-if($SourceOnly){return}
+Push-Location -LiteralPath $engine
+try {
+    Invoke-BeProcess $wang @('run','tools/be.wang','--','gui','check') 300
+    if ($SourceOnly) { return }
+} finally { Pop-Location }
 function Run-Wang {
     Invoke-BeProcess $wang $args 900 | ForEach-Object {
         if ($_ -match '\b[1-9]\d* unsupported\b') { throw "Incomplete suite: $_" }
@@ -153,5 +83,3 @@ try {
         "Windows HWND probes skipped on $hostPlatform"
     }
 } finally { Pop-Location; Close-BeRunCache $run }
-Push-Location -LiteralPath $editorRoot
-try { Run-Wang check src/main.wang } finally { Pop-Location }

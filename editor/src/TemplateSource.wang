@@ -1,11 +1,13 @@
 // Materialize an explicit project request without checking out a working tree,
 // running hooks or importing instructions and signing material from the archive.
 import "../../src/tools/UpdateHost.wang" as transfer;
+import "../../src/tools/GuiDependency.wang" as gui_pin;
 import "NativeTools.wang" as cli;
 import "NativeBuild.wang" as build;
 import "DownloadStore.wang" as store;
 import "Host.wang" as host;
 import "Source.wang" as src;
+import "InstalledStartup.wang" as startup;
 @Version("1")
 
 fn Keep(path:string)->bool{
@@ -79,7 +81,8 @@ fn Adapt(engine:string,project:string,name:string,locked:bool)->string{
     const player=Json.Object();store.Text(player,"format","be.player/1");
     store.Text(player,"applicationId","com.neko233.games.g"+id.Substr(0,24));
     store.Text(player,"version","1.0.0");Json.Put(player,"build",Json.FromI64(1));
-    if(!store.Ok(Sys.FsWriteTextAtomic(meta,Json.Stringify(doc))) ||
+    if(!store.Ok(Sys.FsWriteTextAtomic(project+"/project.toml",startup.ProjectToml())) ||
+       !store.Ok(Sys.FsWriteTextAtomic(meta,Json.Stringify(doc))) ||
        !store.Ok(Sys.FsWriteTextAtomic(project+"/game.settings.json",Json.Stringify(prefs))) ||
        !store.Ok(Sys.FsWriteTextAtomic(project+"/player.settings.json",Json.Stringify(player))) ||
        !store.Ok(Sys.FsCopy(engine+"/templates/PROJECT-DESKTOP-AGENTS.md",project+"/AGENTS.md"))){return "Cannot initialize game";}
@@ -93,6 +96,52 @@ pub fn Folder(id:string)->string{
     if(id=="reef"){return "examples/TidalGarden";}
     return "";
 }
+// The pinned demo archive and the engine can advance independently. Bind
+// only the new project to the engine's reviewed GUI, including local packages
+// which import it. The verified download cache remains byte-identical.
+const GUI_ORIGIN:string="https://github.com/neko233-com/wang-gui";
+pub fn DemoGuiManifest(text:string,required:bool)->string{
+    var binding="";
+    for row in text.Split("\n"){
+        const line=row.Trim();
+        if(line.Split("=").Get(0).Trim()!="gui"){continue;}
+        const parts=line.Split("\"");
+        if(binding!="" || parts.Len()!=5 || parts.Get(0)!="gui = \{ git = " || parts.Get(1)!=GUI_ORIGIN ||
+           parts.Get(2)!=", tag = " || !gui_pin.Stable(parts.Get(3)) || parts.Get(4)!=" }"){return "";}
+        binding=line;
+    }
+    if(binding==""){
+        if(required || text.Contains(GUI_ORIGIN)){return "";}
+        return text;
+    }
+    return text.Replace(binding,gui_pin.Declaration(gui_pin.Version()));
+}
+pub fn DemoGuiLock(text:string,manifest:string)->string{
+    const rows=text.Split("[[packages]]");
+    if(rows.Get(0).Trim()!="version = 2"){return "";}
+    var binding="";
+    for row in rows{
+        const block=row.Trim();
+        const lines=block.Split("\n");
+        if(lines.Get(0).Trim()!="name = \"gui\""){continue;}
+        if(binding!="" || lines.Len()!=5 || lines.Get(1).Trim()!="git = \""+GUI_ORIGIN+"\""){return "";}
+        const kind=lines.Get(2).Trim().Split("\"");
+        const ref=lines.Get(3).Trim().Split("\"");
+        const hash=lines.Get(4).Trim().Split("\"");
+        if(kind.Len()!=3 || kind.Get(0)!="selector = " || kind.Get(2)!="" ||
+           ref.Len()!=3 || ref.Get(0)!="tag = " || ref.Get(2)!="" ||
+           hash.Len()!=3 || hash.Get(0)!="commit = " || hash.Get(2)!="" || !cli.Hex(hash.Get(1),40)){return "";}
+        if(kind.Get(1)!="tag" || !gui_pin.Stable(ref.Get(1))){return "";}
+        const declaration=gui_pin.Declaration(ref.Get(1));
+        if(!manifest.Contains(declaration)){return "";}
+        binding=block;
+    }
+    if(binding==""){return "";}
+    const commit=gui_pin.Commit();
+    if(!cli.Hex(commit,40)){return "";}
+    const locked=gui_pin.LockRow(gui_pin.Version(),commit);
+    return text.Replace(binding,locked);
+}
 pub fn Standalone(dir:string,id:string,manifest:string,project:string)->string{
     const folder=Folder(id);
     const keys=Json.Keys(Json.Parse(manifest));
@@ -103,6 +152,21 @@ pub fn Standalone(dir:string,id:string,manifest:string,project:string)->string{
     }
     var text="[package]\nname = \"platformer\"\nversion = \"0.1.0\"\nentry = \"src/game/RunMario.wang\"\n";
     if(id!="mario"){
+        for key in keys{
+            if(!key.EndsWith("/wang.toml")){continue;}
+            const file=project+"/"+key;
+            const body=store.Read(file);
+            const top=store.Parent(key)==folder;
+            const next=DemoGuiManifest(body,top);
+            if(next=="" || (next!=body && !store.Ok(Sys.FsWriteTextAtomic(file,next)))){
+                return "Invalid demo GUI dependency in "+key;
+            }
+            const lock=store.Parent(file)+"/wang.lock";
+            if(top || (body.Contains(GUI_ORIGIN) && store.File(lock))){
+                const updated=DemoGuiLock(store.Read(lock),body);
+                if(updated=="" || !store.Ok(Sys.FsWriteTextAtomic(lock,updated))){return "Invalid GUI lock for "+key;}
+            }
+        }
         const original=store.Read(project+"/"+folder+"/wang.toml");
         text="";
         for line in original.Split("\n"){

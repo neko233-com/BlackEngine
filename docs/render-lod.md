@@ -4,20 +4,20 @@
 
 ## 资源绑定
 
-在加载时调用 `bb.sprite_lod(atlas, mask)` 可直接得到一张完整图片的多级精灵。需要像素风点采样时仍用 `bb.sprite(atlas, mask)`。空的 `List<int64>` 遮罩表示全不透明。有遮罩时按整张图每像素一个 0 到 255 整数提供。
+在加载时调用 `bb.SpriteLod(atlas, mask)` 可直接得到一张完整图片的多级精灵。需要像素风点采样时仍用 `bb.Sprite(atlas, mask)`。空的 `List<int64>` 遮罩表示全不透明。有遮罩时按整张图每像素一个 0 到 255 整数提供。
 
 图集在选定子区后建链。下例中的 `atlas` 至少为 96 × 64，`mask`、`atlas` 由上层持有。
 
 ```wang
-const tree=bb.sprite(atlas,mask);
+const tree=bb.Sprite(atlas,mask);
 tree.sx=64;tree.sy=0;tree.sw=32;tree.sh=64;
 tree.width=1.0;tree.height=2.0;tree.lock_y=true;
-Assert(bb.prepare_lod(tree));
+Assert(bb.PrepareLod(tree));
 ```
 
-- 设置世界尺寸后用现有 `bb.draw(view, dst, tree)`，不需为每段距离提供单独素材。批量绘制同一帧时可复用同一实例，逐个更新位置。每个独立建链的实例拥有自己的较小级别，请避免为每个相同的远景重复建链。
+- 设置世界尺寸后用现有 `bb.Draw(view, dst, tree)`，不需为每段距离提供单独素材。批量绘制同一帧时可复用同一实例，逐个更新位置。每个独立建链的实例拥有自己的较小级别，请避免为每个相同的远景重复建链。
 - 第 0 级引用源矩形。随后各级的宽、高依次整除 2，最低为 1，直到 1 × 1。使用面积加权，奇数尺寸的末行末列也参与。先按透明度加权 RGB，再恢复色值，避免透明像素污染可见颜色。使用原始通道值，未做 sRGB 线性化。缩小后平均透明度低于 cutoff 的细线仍可能消失。
-- 贴图或遮罩内容改变、换帧、热重载后必须重新调用 `bb.prepare_lod`，同尺寸替换和像素原地修改无法自动识别。子区改变后未重新绑定会使 draw 返回 -1。建链失败返回 false 并清空旧链。`bb.clear_lod(tree)` 释放多级引用并恢复源图采样。
+- 贴图或遮罩内容改变、换帧、热重载后必须重新调用 `bb.PrepareLod`，同尺寸替换和像素原地修改无法自动识别。子区改变后未重新绑定会使 draw 返回 -1。建链失败返回 false 并清空旧链。`bb.ClearLod(tree)` 释放多级引用并恢复源图采样。
 
 ## 选择与测量
 

@@ -15,24 +15,24 @@ import "../audio/Diagnostics.wang" as diagnostics;
 @Version("1")
 
 fn main(){
-    const stream=duplex.create(2,8,2);
+    const stream=duplex.Create(2,8,2);
     const mixer=audio.AudioNew(1,2);
-    const s=session.create(stream,1,2,4,1);
-    const peer=session.join(s,11,false);
-    Assert(voice.allow(s.room,peer,true));
-    duplex.metering(stream,true);
+    const s=session.Create(stream,1,2,4,1);
+    const peer=session.Join(s,11,false);
+    Assert(voice.Allow(s.room,peer,true));
+    duplex.Metering(stream,true);
     const pcm:List<int64> = List.New();
     pcm.Push(100);pcm.Push(-200);
-    Assert(session.receive(s,peer,voice.epoch(s.room,peer),1,pcm));
-    session.mix(s,mixer);
-    const report=diagnostics.snapshot(s);
+    Assert(session.Receive(s,peer,voice.Epoch(s.room,peer),1,pcm));
+    session.Mix(s,mixer);
+    const report=diagnostics.Snapshot(s);
     Io.Println(Json.Stringify(report));
-    session.dispose(s);
-    duplex.dispose(stream);
+    session.Dispose(s);
+    duplex.Dispose(stream);
 }
 ```
 
-已有宿主可用 `snapshot_with_errors(s,captureErrors,outputErrors)` 补充两个方向的累计设备错误次数。未接入的方向传 -1，其他负数也统一输出 -1。传入 0 表示该方向有统计且没有错误。普通 `snapshot(s)` 两项均为 -1。函数不打开、枚举或探测设备。
+已有宿主可用 `SnapshotWithErrors(s,captureErrors,outputErrors)` 补充两个方向的累计设备错误次数。未接入的方向传 -1，其他负数也统一输出 -1。传入 0 表示该方向有统计且没有错误。普通 `Snapshot(s)` 两项均为 -1。函数不打开、枚举或探测设备。
 
 ## 字段和统计范围
 
@@ -57,7 +57,7 @@ fn main(){
 
 `tracks` 固定包含 `bgm`、`sfx`、`narration`、`voice`、`master`。每项只有 `left` 和 `right` 两个整数，单位为 PCM16 样本幅值。四条分轨是混合后、主输出限幅前的绝对峰值，可大于 32768。`master` 是主输出限幅后的绝对峰值，范围为 0 至 32768。
 
-电平默认关闭。调用 `duplex.metering(stream,true)` 后从下一次成功混音开始测量。-1 表示电平不可用，包括未开启、上一块已失效、混音失败或会话已关闭。0 表示测量到静音。语音分轨只统计实际进入本地混音的语音，默认不监听的本机麦克风不会贡献电平。
+电平默认关闭。调用 `duplex.Metering(stream,true)` 后从下一次成功混音开始测量。-1 表示电平不可用，包括未开启、上一块已失效、混音失败或会话已关闭。0 表示测量到静音。语音分轨只统计实际进入本地混音的语音，默认不监听的本机麦克风不会贡献电平。
 
 会话、房间、队列或共享流关闭后，快照将 `closed` 设为真，`ducking` 设为假。保留采样率，设备错误和全部电平返回 -1，其余数字清零。已生成的快照独立保留调用时的状态，宿主决定其保留周期。
 
@@ -75,7 +75,7 @@ pwsh -NoProfile -File ./editor/tools/test-editor-contract.ps1 -Units -Matrix
 pwsh -NoProfile -File ./tools/be.ps1 test tests/AudioDiagnostics.test.wang
 ```
 
-`be cui mix` 使用离线输入文件作为声源。每个立体声 BGM 或音效文件会占用两个硬声像音源，`active` 仍按一个文件统计。单独的 `snapshot(s)` 仅统计 Duplex 输入。离线命令的 `sending` 表示模拟按键发言状态，没有向外发送数据。
+`be cui mix` 使用离线输入文件作为声源。每个立体声 BGM 或音效文件会占用两个硬声像音源，`active` 仍按一个文件统计。单独的 `Snapshot(s)` 仅统计 Duplex 输入。离线命令的 `sending` 表示模拟按键发言状态，没有向外发送数据。
 
 查看[操作说明](../editor/docs/audio-monitor.md)了解输入路径、采样窗口和导出。单文件上限 32 MiB，合计 64 MiB。指定 `project` 后只替换约定的报告文件。既有 WAV 永不覆盖。报告与 WAV 分别提交，若另一进程在渲染期间改写报告，已生成的 WAV 保留，报告更新会报冲突。
 

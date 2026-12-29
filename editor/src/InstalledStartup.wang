@@ -1,5 +1,5 @@
-// Entry for an installed native Editor. Source checkouts always use explicit
-// arguments. Never use the launcher cwd or a project to find engine tools.
+// Resolve the native Editor from its executable, never from a project or cwd.
+// Startup only validates the engine. Project creation is an explicit action.
 import "Host.wang" as host;
 import "Source.wang" as src;
 import os;
@@ -71,7 +71,7 @@ fn HashText(value:string)->bool{
 
 // Full distributions exceed the 96-key budget of scene objects. Scan the
 // two-level inventory once, with separate keys for files and root fields.
-fn Inventory(text:string)->Map<string,string>{
+pub fn Inventory(text:string)->Map<string,string>{
     const values:Map<string,string> = Map.New();
     const data=text.AsBytes();
     const scan=jsonwire.scan_window(data,0,data.Len(),1048576,2,65536);
@@ -179,21 +179,32 @@ pub fn ProjectRoot(profile:string,engine:string,platform:string)->string{
 }
 pub fn Files()->List<string>{
     return ["blackengine.project.json","game.settings.json","player.settings.json","wang.toml",
-        "assets/game.graph.json","assets/main.scene","assets/default.texture.json","src/main.wang","AGENTS.md"];
+        "assets/game.graph.json","assets/main.scene","assets/default.texture.json","src/main.wang","AGENTS.md","project.toml"];
 }
 
+// One source of truth for the project name, settings and stable asset IDs.
+// The TOML entry cannot redirect an open to a different directory or program.
+pub fn ProjectToml()->string{
+    return "[project]\nmanifest = \"blackengine.project.json\"\n";
+}
 // A new scene requires one renderable node. No sample code or external assets.
 pub fn BlankFiles(id:string,guide:string)->List<string>{
+    return NamedFiles(id,guide,"Untitled","demo3d");
+}
+pub fn NamedFiles(id:string,guide:string,name:string,demo:string)->List<string>{
+    if(id.Len()!=32 || name.Trim()=="" || name.Len()>80 || (demo!="demo2d" && demo!="demo3d")){return List.New();}
     const identity=r#"{"format":"be.player/1","applicationId":"com.neko233.games.gPROJECT","version":"1.0.0","build":1}"#;
+    const meta=r#"{"format":"blackengine.project/1","name":"Untitled","template":"demo3d","entry":"src/main.wang","scene":"assets/main.scene","graph":"assets/game.graph.json"}"#;
+    const game=r#"{"format":"be.game/1","title":"Untitled","palette":0,"speed":1,"width":1920,"height":1080}"#;
     return [
-        r#"{"format":"blackengine.project/1","name":"Untitled","template":"demo3d","entry":"src/main.wang","scene":"assets/main.scene","graph":"assets/game.graph.json"}"#,
-        r#"{"format":"be.game/1","title":"Untitled","palette":0,"speed":1,"width":1920,"height":1080}"#,
+        src.Set(src.Set(meta,"name",src.Quote(name)),"template",src.Quote(demo)),
+        src.Set(game,"title",src.Quote(name)),
         identity.Replace("PROJECT",id.Substr(0,24)),
         "[package]\nname = \"untitled\"\nversion = \"0.1.0\"\nentry = \"src/main.wang\"\n",
         r#"{"format":"blackengine.graph/1","default":"main","assets":{"base":{"rgb":"FFFFFF"},"scene":{"scene":"main.scene"},"white":{"texture":"default.texture.json"}},"packages":{"main":["base","scene","white"]}}"#,
         r#"{"format":"be.scene/1","camera":{"eye":[4,4,6],"target":[0,0,0],"fov":45},"sun":{"direction":[-0.35,-1,-0.65],"intensity":0.85,"ambient":0.32},"nodes":[{"id":0,"name":"Ground","mesh":"plane","rgb":"627187","position":[0,0,0],"scale":[6,1,6]}]}"#,
         r#"{"format":"be.texture/1","palette":{".":"FFFFFFFF"},"rows":["..",".."]}"#,
-        "fn main() \{ }\n",guide];
+        "fn main() \{ }\n",guide,ProjectToml()];
 }
 fn PlainTree(path:string)->bool{
     var i:int32=1;
@@ -210,15 +221,6 @@ fn Read(path:string,limit:int64)->string{
     const text=host.DecodeText(b,true);
     Ptr.Free(b.data);
     return text;
-}
-fn ProjectValid(path:string)->bool{
-    if(!PlainTree(path+"/assets") || !PlainTree(path+"/src")){return false;}
-    const meta=host.Manifest(path);
-    return src.Valid(meta) && src.Str(meta,"format")=="blackengine.project/1" &&
-        src.Str(meta,"template")=="demo3d" && src.Str(meta,"entry")=="src/main.wang" &&
-        src.Str(meta,"graph")=="assets/game.graph.json" && host.ScenePath(path,meta)=="assets/main.scene" &&
-        host.GameplayPath(path,meta)!="invalid" && host.Safe(path+"/src/main.wang") &&
-        src.GameOk(Read(path+"/game.settings.json",4096)) && src.SceneOk(Read(path+"/assets/main.scene",1048576));
 }
 fn Within(root:string,path:string)->bool{
     return root!="" && (root==path || path.StartsWith(root+"/") || (root.EndsWith("/") && path.StartsWith(root)));
@@ -333,6 +335,10 @@ pub fn ForwardWindow(root:string)->bool{
 pub fn Prepare()->Launch{
     const platform=os.platform();
     const path=Normalize(host.ExecutablePath(),platform);
+    const sourceRoot=host.SourceRoot();
+    if(sourceRoot!=""){
+        return new Launch{engine:sourceRoot,root:"",error:"",created:false};
+    }
     var root=Engine(path,platform);
     const alias=root=="" && platform=="windows";
     var target="windows-x64";
@@ -343,18 +349,14 @@ pub fn Prepare()->Launch{
         target=parts.Get(parts.Len()-3);
     }
     const bundle=root+"/bootstrap/"+target;
-    var home=host.Getenv("HOME");
-    if(host.IsWindows()){home=Normalize(host.Getenv("USERPROFILE"),platform);}
-    const project=ProjectRoot(home,root,platform);
-    if(project==""){return Fail("Expected a local user profile outside the installation.");}
     if(host.Getenv("WANG_SANDBOX")!=""){
         const result=Sys.FsRoot();
         const fence=Normalize(Json.AsString(Json.Get(result,"value")),platform);
-        if(!Json.AsBool(Json.Get(result,"ok")) || !Within(fence,root) || !Within(fence,home)){
-            return Fail("WANG_SANDBOX does not include the installation and user profile. Use an explicitly permitted project.");
+        if(!Json.AsBool(Json.Get(result,"ok")) || !Within(fence,root)){
+            return Fail("WANG_SANDBOX does not include the installation. Use an explicitly permitted project.");
         }
     }
-    if(!PlainTree(bundle+"/bin") || !host.Safe(root+"/templates/catalog.json") || host.NativeTool(root,project)==""){return Fail("Incomplete Editor installation.");}
+    if(!PlainTree(bundle+"/bin") || !host.Safe(root+"/templates/catalog.json") || host.NativeTool(root,"")==""){return Fail("Incomplete Editor installation.");}
     const meta=Read(bundle+"/runtime.json",8192);
     if(!src.Valid(meta) || src.Str(meta,"schema")!="be.desktop/1" || src.Str(meta,"target")!=target ||
         src.Str(src.Raw(src.Raw(meta,"apps"),"editor"),"file")!=Program(platform)){
@@ -366,24 +368,5 @@ pub fn Prepare()->Launch{
             return Fail("Windows Full editor or private fonts failed verification. Restore the complete package and open bootstrap/windows-x64/bin/Editor.exe.");
         }
     }
-    if(!PlainTree(home)){return Fail("Expected a local user profile outside the installation.");}
-    const marker="blackengine.installed-project/1 Untitled";
-    var created=false;
-    if(!host.PlainDirectory(project)){
-        const guide=Read(root+"/templates/PROJECT-DESKTOP-AGENTS.md",65536);
-        const id=host.NewRoom();
-        if(guide=="" || id.Len()!=32){return Fail("Cannot initialize a new project.");}
-        created=host.CreateStarter(home,Files(),BlankFiles(id,guide),marker);
-        if(!created && !host.PlainDirectory(project)){
-            return Fail("Cannot create "+project+". Check permissions, available space, conflicting paths and the installation.");
-        }
-    }
-    if(!PlainTree(project) || Read(project+"/.blackengine-starter",128)!=marker){
-        return Fail("Another folder occupies "+project+". Move it aside or open it explicitly. Nothing was replaced.");
-    }
-    if(!ProjectValid(project)){
-        return Fail("Cannot open "+project+". Repair it or move it aside to create a new blank project. Nothing was replaced.");
-    }
-    if(!host.EnterStarterProject(project)){return Fail("Cannot enter the private project directory: "+project);}
-    return new Launch{engine:root,root:project,error:"",created:created};
+    return new Launch{engine:root,root:"",error:"",created:false};
 }

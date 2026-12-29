@@ -1,0 +1,247 @@
+// Headless cross-component regressions. Small targets compare complete RGB
+// buffers. A separate Full HD prepare pass stresses high-water storage.
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/ui/Canvas.wang" as canvas;
+import "../src/ui/CollectionView.wang" as collection;
+import "../src/ui/Sprite2D.wang" as sprite;
+import "../src/ui/CanvasEmitter.wang" as particles;
+import "../src/ui/ModelView.wang" as model;
+import "../src/ui/WorldCanvas.wang" as world;
+import "../src/ui/LayoutGroup.wang" as layout;
+import "../src/ui/Batch.wang" as batch;
+import "../src/ui/Event.wang" as event;
+import "../src/ui/Typography.wang" as typography;
+import "../src/ui/DynamicFont.wang" as font;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Image.wang" as image;
+@Version("1")
+
+class Storage implements collection.Source {
+    reads:int64;labels:bool;
+    fn Count()->int64{return 1000000;}
+    fn Key(i:int64)->string{return "item"+ToString(i);}
+    fn Index(key:string)->int64{
+        if(!key.StartsWith("item")){return -1;}
+        return ParseI64(key.Substr(4,key.Len()-4));
+    }
+    fn Icon(i:int64)->int32{return (i%3) as int32;}
+    fn Label(i:int64)->string{
+        self.reads+=1;if(!self.labels){return "";}
+        return ToString(i%10);
+    }
+}
+fn Dot(channel:int32)->batch.Picture{
+    const pixels=Bytes.New(4);pixels[channel]=255;pixels[3]=255;
+    return new batch.Picture{w:1,h:1,rgba:pixels};
+}
+fn Atlas()->sprite.Atlas{
+    // RGB coordinate samples are calibration data for the page cache.
+    const data=Bytes.New(12);
+    for i in 0..3{data[i*4+i]=255;data[i*4+3]=255;}
+    const a=sprite.Rgba(3,1,data);
+    Assert(a.Add("R",0,0,1,1,0.5,0.5));Assert(a.Add("G",1,0,1,1,0.5,0.5));
+    Assert(a.Add("B",2,0,1,1,0.5,0.5));Assert(a.Clip("rgb",["R","G","B"],[1,1,1],"loop"));
+    return a;
+}
+fn Burst(sys:ui.CanvasSystem,mask:int64,w:int64,h:int64,count:int64,n:int64)->List<particles.Emitter>{
+    const out:List<particles.Emitter> = List.New();
+    for i in 0..n{
+        var mode="alpha";if(i%2==1){mode="add";}
+        const e=particles.Create(mode+","+ToString(count)+",1,150,7,-4,6,"+ToString(i+10),w,h,0x51be9e);
+        AssertEq(e.error,"");out.Push(e);
+        Assert(ui.CanvasAddParticles(sys,0,mask,canvas.RtFill(),e.source,e.additive)>=0);
+    }
+    return out;
+}
+fn Inventory(sys:ui.CanvasSystem,parent:int64,w:int64,h:int64,col:int64,row:int64,gap:int64)->collection.View{
+    const v=collection.New(sys,0,parent,canvas.RtPreset("LT",0,0,w,h),col,row,gap);
+    for i in 0..3{AssertEq(v.AddPicture(Dot(i as int32)),i);}
+    return v;
+}
+fn Project(f:world.Frame,s:world.Surface,c:scene.Camera,tick:int64){
+    image.Clear(f.img,0,0,0);
+    if(tick%2==0){Assert(world.Begin(f,c));}else{Assert(world.BeginOrtho(f,c,4.25));}
+    Assert(world.Pin(f,s,0,0,96,54,3.25));AssertEq(world.Draw(f,s),96*54);
+}
+class Snapshot {
+    pixels:List<int64>;
+    fn Check(img:image.Image){
+        if(self.pixels.Len()==0){for value in img.rgb{self.pixels.Push(value);}return;}
+        AssertEq(self.pixels.Len(),img.rgb.Len());
+        for i in 0..self.pixels.Len(){
+            if(self.pixels.Get(i)!=img.rgb.Get(i)){Panic("Unexpected change at RGB channel "+ToString(i));}
+        }
+    }
+}
+fn Snapshot()->Snapshot{return new Snapshot{pixels:List.New()};}
+@Test
+fn ReplayScrollMasksParticlesModelsAndStyledRows(){
+    const s=world.Surface(9,96,54);const sys=s.sys;
+    const f=world.Frame(image.ImageNew(96,54));const c=scene.CameraDefault();
+    const b=typography.New();Assert(b.Register("ui",font.DynamicFontLoad("assets/fonts/STIXGeneral.otf")));
+    const root=ui.CanvasAddElement(sys,0,-1,canvas.RtFill(),"panel",0x0c1626,"",true);
+    const v=Inventory(sys,root,64,42,2,20,2);
+    const source=new Storage{reads:0,labels:true};
+    Assert(v.UseFont(b,"ui,10,center,fit"));Assert(v.Refresh(source));
+    AssertEq(v.bound,4);AssertEq(v.pool.Len(),4);
+    const mask=ui.CanvasAddElement(sys,0,root,canvas.RtPreset("LT",66,2,28,45),"group",0,"",true);
+    const emit=Burst(sys,mask,28,45,16,2);
+    const atlas=Atlas();const player=sprite.Actor(atlas);Assert(player.Play("rgb"));
+    const actor=player.Attach(sys,0,mask,"LT",2,8,10.0);Assert(actor>=0);
+    const view=model.New(22,22);view.orthoHeight=3.0;
+    scene.SceneAdd(view.world,scene.EntityNew(1,"Mesh",scene.MeshCube(),scene.MatSolid(0xcc713a)));
+    const modelId=ui.CanvasAddElement(sys,0,mask,canvas.RtPreset("LT",3,19,22,22),"ModelView",0,"",true);
+    Assert(sys.BindModel(modelId,view));
+    ui.CanvasAddElement(sys,0,root,canvas.RtPreset("LT",0,49,96,5),"HealthBar",0x88cd72,"50",true);
+    const shots:List<Snapshot> = List.New();
+    for i in 0..6{shots.Push(Snapshot());}
+    const batcher=sys.batch;var maxQuads:int32=0;var maxRuns:int32=0;var maxPics:int32=0;
+    for pass in 0..2{
+        for tick in 0..6{
+            const on=tick!=2 && tick!=4;
+            ui.CanvasSetVisible(sys,mask,on);
+            const rt=sys.elements.Get(mask as int32).rt;
+            var dx=0.0;if(tick==1 || tick==4){dx=1.0;}
+            rt.offset_min.x=66.0+dx;rt.offset_max.x=94.0+dx;sys.layout_dirty=true;
+            Assert(player.Seek(tick));Assert(player.Sync(sys));
+            for k in 0..emit.Len(){particles.Sample(emit.Get(k),tick);}
+            Assert(v.ScrollTo(22*((tick+1)%3)));
+            AssertEq(v.bound,4);AssertEq(v.first,((tick+1)%3)*2);
+            c.position.x=((tick+pass) as float64)*0.025;
+            Project(f,s,c,tick+pass);
+            AssertEq(sys.renderError,"");AssertEq(view.renders,1);
+            AssertEq(image.GetPixel(f.img,10,51),0x88cd72);AssertEq(image.GetPixel(f.img,53,51),0x253148);
+            AssertEq(image.GetPixel(f.img,65,10),0x0c1626);
+            if(on){
+                AssertEq(sys.last_particles,32);
+                AssertEq(image.GetPixel(f.img,69,10),[0xff0000,0x00ff00,0x0000ff].Get(tick%3));
+                AssertEq(sprite.Pick(sys,69,10,128),actor);
+                Assert(image.GetPixel(f.img,81,32)!=0x0c1626);
+            }else{
+                AssertEq(sys.last_particles,0);AssertEq(image.GetPixel(f.img,69,10),0x0c1626);
+                AssertEq(sprite.Pick(sys,69,10,128),root);AssertEq(image.GetPixel(f.img,81,32),0x0c1626);
+            }
+            const first=v.pool.Get((v.first%v.pool.Len()) as int32);
+            AssertEq(world.Pick(f,5,10).target_id,first.button);
+            AssertEq(world.Pick(f,5,10).surface,9);
+            AssertEq(sys.elements.Get(first.label as int32).text,ToString(v.first%10));
+            shots.Get(tick).Check(f.img);
+            const prepared=batcher.rebuilds;const reads=source.reads;const glyph=sys.elements.Get(first.label as int32);
+            const revision=glyph.source_version;
+            for k in 0..emit.Len(){particles.Sample(emit.Get(k),tick+6);}
+            Assert(player.Seek(tick+6) && player.Sync(sys));Assert(v.Sync());
+            Assert(!ui.CanvasDynamic(sys));
+            Project(f,s,c,tick+pass+1);AssertEq(batcher.rebuilds,prepared);
+            AssertEq(source.reads,reads);AssertEq(glyph.source_version,revision);
+            shots.Get(tick).Check(f.img);
+            if(pass==0){
+                maxQuads=batcher.quad_pool.Len();maxRuns=batcher.batch_pool.Len();maxPics=sys.pictures.Len();
+            }else{
+                AssertEq(batcher.quad_pool.Len(),maxQuads);AssertEq(batcher.vertex_pool.Len(),maxQuads*4);
+                AssertEq(batcher.batch_pool.Len(),maxRuns);AssertEq(sys.pictures.Len(),maxPics);
+            }
+        }
+    }
+    AssertEq(atlas.Extracts(),3);AssertEq(view.renders,1);
+    AssertEq(v.pool.Len(),4);AssertEq(source.reads,v.binds);
+}
+@Test
+fn FullHdStablePreparationReusesEveryQuad(){
+    const sys=ui.CanvasNew(1920,1080,1.0,0,"ScreenSpaceOverlay");
+    const group=layout.New(sys,0,-1,"horizontal");Assert(group.Gaps(20,0));
+    const inventory=ui.CanvasAddElement(sys,0,-1,canvas.RtFill(),"group",0,"",true);
+    const action=ui.CanvasAddElement(sys,0,-1,canvas.RtFill(),"group",0,"",true);
+    Assert(group.Add(inventory,900,1080,0));Assert(group.Add(action,1000,1080,0));Assert(group.Apply());
+    const v=Inventory(sys,inventory,900,550,8,102,10);const data=new Storage{reads:0,labels:false};
+    Assert(v.Refresh(data));AssertEq(v.bound,40);
+    const emit=Burst(sys,action,1000,1080,128,8);
+    const atlas=Atlas();const actors:List<sprite.Player> = List.New();
+    for i in 0..128{
+        const a=sprite.Actor(atlas);Assert(a.Play("rgb") && a.Seek(i%3));
+        Assert(a.Attach(sys,0,action,"LT",30+i%16*62,30+i/16*64,24.0)>=0);actors.Push(a);
+    }
+    for i in 0..16{
+        ui.CanvasAddElement(sys,0,inventory,canvas.RtPreset("LT",0,590+i*30,840,16),"HealthBar",0x50cd89,"65",true);
+    }
+    const b=sys.batch;Assert(ui.CanvasPrepare(sys)>0);
+    const quads=b.quad_pool.Len();const vertices=b.vertex_pool.Len();const runs=b.run_rebuilds;
+    // One button + one icon per item, track + thumb, effects, actors and bars.
+    AssertEq(quads,40*2+2+1024+128+16*2);AssertEq(vertices,quads*4);
+    AssertEq(atlas.Extracts(),3);AssertEq(sys.last_particles,1024);
+    for frame in 0..4{
+        for k in 0..emit.Len(){particles.Sample(emit.Get(k),frame*6);}
+        for k in 0..actors.Len(){const a=actors.Get(k);Assert(a.Step(6) && a.Sync(sys));}
+        Assert(group.Apply() && !group.changed);Assert(v.Sync());
+        Assert(ui.CanvasPrepare(sys)>0);AssertEq(sys.cached_elements,24);
+        AssertEq(b.quad_writes,0);AssertEq(b.quad_reuses,quads);AssertEq(b.run_rebuilds,runs);
+        AssertEq(data.reads,40);AssertEq(b.picture_cursor,168);AssertEq(atlas.Extracts(),3);
+    }
+    for i in 1..5{
+        for k in 0..emit.Len(){particles.Sample(emit.Get(k),i);}
+        for k in 0..actors.Len(){const a=actors.Get(k);Assert(a.Step(1) && a.Sync(sys));}
+        Assert(v.ScrollBy(112));Assert(ui.CanvasPrepare(sys)>0);
+        AssertEq(sys.last_particles,1024);AssertEq(b.run_rebuilds,runs);
+        AssertEq(b.quad_pool.Len(),quads);AssertEq(b.vertex_pool.Len(),vertices);
+        AssertEq(data.reads,40+8*i);AssertEq(sys.cached_elements,16);AssertEq(atlas.Extracts(),3);
+    }
+}
+
+// A world-space click is tied to the data key at press time, even when a
+// pinned surface reuses the very same node ID after a viewport-sized jump.
+fn At(v:collection.View,f:world.Frame,down:bool)->string{
+    const hit=world.Route(f,event.PointerNew(10,12,down,down,!down));
+    return v.Handle(new event.UiEvent{target_id:hit.target_id,kind:hit.kind});
+}
+@Test
+fn RecycledWorldButtonsCannotActivateAnUnseenItem(){
+    const s=world.Surface(3,96,54);const sys=s.sys;
+    const f=world.Frame(image.ImageNew(96,54));const camera=scene.CameraDefault();
+    const source=new Storage{reads:0,labels:false};
+    const v=Inventory(sys,-1,96,54,1,27,0);Assert(v.Refresh(source));
+    const button=v.pool.Get(0).button;const effects=Burst(sys,-1,96,54,24,2);
+    for i in 0..6{
+        for j in 0..effects.Len(){particles.Sample(effects.Get(j),i);}
+        Project(f,s,camera,i);AssertEq(world.Pick(f,10,12).target_id,button);
+        AssertEq(At(v,f,true),"");Assert(v.ScrollBy(54));
+        Project(f,s,camera,i+1);AssertEq(world.Pick(f,10,12).target_id,button);
+        AssertEq(At(v,f,false),"");
+        if(i==0){AssertEq(v.selected,"");}else{AssertEq(v.selected,"item"+ToString(i*2));}
+        AssertEq(At(v,f,true),"");AssertEq(At(v,f,false),"item"+ToString((i+1)*2));
+        AssertEq(v.selectedIndex,(i+1)*2);AssertEq(v.pool.Len(),2);
+    }
+    AssertEq(source.reads,14);AssertEq(v.binds,14);
+}
+
+// The expensive replacement image stays dormant while its ancestors are
+// clipped. Once visible it publishes exactly the latest pose, only once.
+@Test
+fn HiddenDirtyModelCoalescesWhileOtherLayersAnimate(){
+    const s=world.Surface(7,96,54);const sys=s.sys;
+    const f=world.Frame(image.ImageNew(96,54));const camera=scene.CameraDefault();
+    const clip=ui.CanvasAddElement(sys,0,-1,canvas.RtPreset("LT",0,0,32,32),"group",0,"",true);
+    const id=ui.CanvasAddElement(sys,0,clip,canvas.RtFill(),"ModelView",0,"",false);
+    const view=model.New(24,24);view.orthoHeight=3.0;
+    scene.SceneAdd(view.world,scene.EntityNew(2,"Part",scene.MeshPyramid(),scene.MatSolid(0xc97a41)));
+    Assert(sys.BindModel(id,view));
+    const stamp=ui.CanvasAddElement(sys,0,-1,canvas.RtPreset("LT",40,8,48,30),"group",0,"",true);
+    const fx=Burst(sys,stamp,48,30,16,2);
+    Project(f,s,camera,0);AssertEq(view.renders,1);
+    const stable=Snapshot();stable.Check(f.img);
+    ui.CanvasSetVisible(sys,clip,false);
+    for i in 1..7{
+        Assert(view.Orbit((i as float64)*10.0,14.0,5.0));
+        for j in 0..fx.Len(){particles.Sample(fx.Get(j),i);}
+        Project(f,s,camera,i);
+        AssertEq(image.GetPixel(f.img,16,16),s.background);
+        AssertEq(view.renders,1);Assert(!ui.CanvasDynamic(sys));
+    }
+    ui.CanvasSetVisible(sys,clip,true);Project(f,s,camera,7);AssertEq(view.renders,2);
+    Assert(!view.dirty);Assert(!ui.CanvasDynamic(sys));
+    Assert(view.Orbit(0.0,0.0,5.0));Project(f,s,camera,8);
+    AssertEq(view.renders,3);stable.Check(f.img);
+    const before=sys.batch.rebuilds;
+    for i in 0..3{
+        Assert(view.Orbit(0.0,0.0,5.0));Project(f,s,camera,i);stable.Check(f.img);
+        AssertEq(view.renders,3);AssertEq(sys.batch.rebuilds,before);
+    }
+}

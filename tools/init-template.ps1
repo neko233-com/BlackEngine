@@ -134,6 +134,33 @@ function Copy-StandaloneDemo([string]$Id,[string]$Folder,[string]$To) {
         [IO.File]::WriteAllText("$To/wang.toml","[package]`nname = `"platformer`"`nversion = `"0.1.0`"`nentry = `"src/game/RunMario.wang`"`n")
         return
     }
+    # The archive stays immutable. Bind the new project's GUI and its local
+    # dependencies to one editor revision before publishing the new tree.
+    . "$PSScriptRoot/resolve-gui.ps1"
+    $editorManifest=[IO.File]::ReadAllText("$engine/editor/wang.toml")
+    $pin=Read-BeGuiPin $editorManifest ([IO.File]::ReadAllText("$engine/editor/wang.lock"))
+    $line=(Read-BeGuiBinding $editorManifest).Line
+    foreach ($file in $catalog.demos[$Id].Keys) {
+        if (!$file.EndsWith('/wang.toml')) {continue}
+        $target=Join-Path $To $file
+        $body=[IO.File]::ReadAllText($target)
+        if ($file -cne "$Folder/wang.toml" -and $body -cnotmatch '(?m)^[ \t]*gui[ \t]*=') {continue}
+        $old=Read-BeGuiBinding $body
+        $updatedManifest=$body.Replace($old.Line,$line)
+        $lockFile=[IO.Path]::ChangeExtension($target,'lock')
+        if ($file -ceq "$Folder/wang.toml" -or [IO.File]::Exists($lockFile)) {
+            $lock=[IO.File]::ReadAllText($lockFile)
+            $prior=Read-BeGuiPin $body $lock
+            $row=[regex]::Match($lock,'(?m)^name = "gui"\r?\ngit = "[^"]+"\r?\nselector = "tag"\r?\ntag = "[^"]+"\r?\ncommit = "[0-9a-f]{40}"\r?$')
+            if (!$row.Success) {throw "Invalid GUI lock in demo $Id"}
+            $updated=$row.Value.Replace($prior.Tag,$pin.Tag).Replace($prior.Commit,$pin.Commit)
+            $lock=$lock.Replace($row.Value,$updated)
+            $resolved=Read-BeGuiPin $updatedManifest $lock
+            if ($resolved.Commit -cne $pin.Commit) {throw "GUI lock mismatch in demo $Id"}
+            [IO.File]::WriteAllText($lockFile,$lock)
+        }
+        [IO.File]::WriteAllText($target,$updatedManifest)
+    }
     # Retain shared imports in their original relative layout.
     $manifest=[IO.File]::ReadAllText("$To/$Folder/wang.toml")
     $manifest=[regex]::Replace($manifest,'(entry|path)\s*=\s*"([^"]+)"',{
@@ -184,6 +211,7 @@ try {
             ($meta.gameplay -cnotin 'src/gameplay.wang','src/GamePlay.wang' -or ![IO.File]::Exists("$stage/$($meta.gameplay)")))) {
             throw 'Unsupported BlackEngine project entry'
         }
+        [IO.File]::WriteAllText("$stage/project.toml",'[project]'+[char]10+'manifest = "blackengine.project.json"'+[char]10)
         $meta.name=$name
         $meta | ConvertTo-Json -Depth 64 | Set-Content -LiteralPath $manifest
         $settings=& "$PSScriptRoot/read-game-settings.ps1" -Project $stage

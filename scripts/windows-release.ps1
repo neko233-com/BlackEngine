@@ -110,30 +110,9 @@ function Add-BeWixNode([Xml.XmlElement]$Parent,[string]$Name,[hashtable]$Attribu
 function New-BeWindowsInstallerSource($Plan,[string[]]$Files) {
     if (!$Plan.msi) { throw 'Installer authoring requires an MSI plan' }
     Assert-BeWindowsPayload $Plan $Files
-    [xml]$doc=@'
-<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Manufacturer="neko233-com" Compressed="yes">
-    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer BlackEngine Tools release is installed." />
-    <MediaTemplate EmbedCab="yes" />
-    <Icon Id="Studio.ico" SourceFile="$(var.Payload)\assets\branding\default\app.ico" />
-    <Property Id="ARPPRODUCTICON" Value="Studio.ico" />
-    <StandardDirectory Id="LocalAppDataFolder">
-      <Directory Id="Programs" Name="Programs">
-        <Directory Id="INSTALLFOLDER" Name="BlackEngine" />
-      </Directory>
-    </StandardDirectory>
-    <StandardDirectory Id="ProgramMenuFolder">
-      <Component Id="StudioMenu" Guid="A266B4A1-F245-4D5A-A690-AFA33151E224">
-        <Shortcut Id="StudioLink" Target="[#StudioLauncher]" WorkingDirectory="INSTALLFOLDER" Icon="Studio.ico" />
-        <RegistryValue Root="HKCU" Key="Software\neko233\BlackEngineTools" Name="Menu" Type="integer" Value="1" KeyPath="yes" />
-      </Component>
-    </StandardDirectory>
-    <Feature Id="Main" Title="BlackEngine Tools" Level="1">
-      <ComponentRef Id="StudioMenu" />
-    </Feature>
-  </Package>
-</Wix>
-'@
+    # Keep upgrade, Start menu and file-verb policy in the same template as be pack.
+    $template=[IO.File]::ReadAllText("$PSScriptRoot/../tools/source/Installer.wxs.in")
+    [xml]$doc=$template.Replace('@DIRECTORIES@','').Replace('@COMPONENTS@','')
     $pkg=$doc.DocumentElement.FirstChild
     $msi=$Plan.installer
     $pkg.SetAttribute('Name',$msi.name)

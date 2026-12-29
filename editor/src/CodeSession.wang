@@ -56,17 +56,39 @@ pub fn Action(key:int64,ctrl:bool,shift:bool)->string{
     if(key==40){return "down";}
     return "";
 }
+// Offer snippets only for complete Wang triggers on otherwise empty rows.
+// The first editable name stays selected, just like a normal completion.
+class Snippet { key:string;body:string;slot:string; }
+fn Snippets()->List<Snippet>{
+    const items:List<Snippet> = List.New();
+    items.Push(new Snippet{key:"const",body:"const value = 0;",slot:"value"});
+    items.Push(new Snippet{key:"var",body:"var count: int64 = 0;",slot:"count"});
+    items.Push(new Snippet{key:"public",body:"public static const Limit: int64 = 60;",slot:"Limit"});
+    items.Push(new Snippet{key:"fn",body:"fn Update() \{\n    \n\}",slot:"Update"});
+    items.Push(new Snippet{key:"class",body:"class Player \{\n    hp: int64;\n\}",slot:"Player"});
+    items.Push(new Snippet{key:"for",body:"for i in 0..count \{\n    \n\}",slot:"count"});
+    items.Push(new Snippet{key:"if",body:"if (ready) \{\n    \n\}",slot:"ready"});
+    items.Push(new Snippet{key:"@Test",body:"@Test\nfn Sample() \{\n    AssertEq(2 + 2, 4);\n\}",slot:"Sample"});
+    items.Push(new Snippet{key:"@Editor.Button",body:"@Editor.Button(\"Reset\")\nfn Reset() \{\n    \n\}",slot:"Reset"});
+    return items;
+}
+fn Coordinate(text:string)->int64{
+    if(text.Len()<1 || text.Len()>8){return 0;}
+    for c in text.AsBytes(){if(c<48 || c>57){return 0;}}
+    return ParseI64(text);
+}
 pub class Session {
     root:string;zh:bool;trusted:bool;scriptSaved:bool;tabs:List<code.Buffer>;active:int32;
     scans:List<browser.View>;listed:int32;paths:List<string>;order:ordering.Index;fileTop:int64;
-    guide:help.Guide;docs:bool;section:string;topic:int32;docTop:int64;detail:int64;detailLimit:int64;
+    guide:help.Guide;docs:bool;docReveal:bool;section:string;topic:int32;docTop:int64;detail:int64;detailLimit:int64;
     mode:string;query:field.Field;needle:string;notice:string;prompt:string;
     dragging:bool;reveal:bool;outlineTop:int64;tabStart:int32;
     widths:metrics.Widths;choices:List<string>;choice:int32;
+    snippets:List<Snippet>;snippet:int32;
     pub fn TakeScriptSave()->bool{const saved=self.scriptSaved;self.scriptSaved=false;return saved;}
     pub fn SetDragging(value:bool){self.dragging=value;}
     pub fn Message(text:string){self.notice=text;}
-    pub fn ShowDocs(value:bool){self.docs=value;self.mode="";self.reveal=true;}
+    pub fn ShowDocs(value:bool){self.docs=value;self.docReveal=value;self.mode="";self.reveal=true;}
     pub fn Reveal(value:bool){self.reveal=value;}
     pub fn DetailLimit(value:int64){
         self.detailLimit=Math.Imax(0,value);
@@ -77,18 +99,44 @@ pub class Session {
         self.tabStart=Math.Imax(0,Math.Imin(self.active,Math.Imin(self.tabStart,self.tabs.Len()-slots))) as int32;
         return self.tabStart;
     }
+    // Marks are ordered by source offset. Two declarations may share a row.
+    pub fn ActiveSymbol()->int32{
+        if(self.active<0){return -1;}
+        const b=self.tabs.Get(self.active);
+        var first:int32=0;var end=b.symbols.Len();
+        while(first<end){
+            const mid=(first+end)/2;
+            if(b.symbols.Get(mid).at<=b.caret){first=mid+1;}else{end=mid;}
+        }
+        const row=b.Row(b.caret);
+        if(first<b.symbols.Len() && b.symbols.Get(first).row==row &&
+            (first==0 || b.symbols.Get(first-1).row!=b.symbols.Get(first).row)){return first;}
+        if(first>0 && row<b.levels.Len() && b.levels.Get(row)==0 && b.symbols.Get(first-1).row<row){return -1;}
+        return first-1;
+    }
     pub fn Scroll(area:string,delta:int64,page:int64){
         var count:int64=0;
         if(area=="detail"){
             self.detail=Math.Imax(0,Math.Imin(self.detailLimit,self.detail+delta*24));
         }else if(area=="docs"){
-            for i in 0..self.guide.pages.Len(){if(self.Matches(i as int32)){count+=1;}}
+            for i in 0..self.guide.pages.Len(){
+                if(!self.Matches(i as int32)){continue;}
+                if(self.docReveal && i==self.topic && delta==0 && page>0){
+                    self.docTop=Math.Imax(count-page+1,Math.Imin(count,self.docTop));
+                }
+                count+=1;
+            }
+            self.docReveal=false;
             self.docTop=Math.Imax(0,Math.Imin(count-page,self.docTop+delta));
         }else if(area=="files"){
             for i in 0..self.paths.Len(){if(self.PathMatches(self.paths.Get(i as int32))){count+=1;}}
             self.fileTop=Math.Imax(0,Math.Imin(count-page,self.fileTop+delta));
         }else if(area=="outline" && self.active>=0){
             count=self.tabs.Get(self.active).symbols.Len();
+            if(self.reveal && delta==0 && page>0){
+                const at=self.ActiveSymbol();
+                self.outlineTop=Math.Imax(at-page+1,Math.Imin(at,self.outlineTop));
+            }
             self.outlineTop=Math.Imax(0,Math.Imin(count-page,self.outlineTop+delta));
         }
     }
@@ -160,10 +208,16 @@ pub class Session {
         if(b.Go(loc.line)){
             const row=(loc.line-1) as int32;
             const at=Math.Imin(b.End(row),b.caret+loc.column-1);
-            b.Select(at,Math.Imin(b.End(row),at+1));
+            var stop=Math.Imin(b.End(row),at+1);
+            if(loc.endLine>=loc.line && loc.endLine<=b.lines.Len() && loc.endColumn>0){
+                const last=(loc.endLine-1) as int32;
+                stop=Math.Imax(stop,Math.Imin(b.End(last),b.starts.Get(last)+loc.endColumn-1));
+            }
+            b.Select(at,stop);
         }
         self.notice=loc.path+"   "+ToString(loc.line)+":"+ToString(loc.column);
         if(b.Dirty()){self.notice+=lang.Pick(self.zh,"   未覆盖未保存内容","   Kept unsaved edits");}
+        if(loc.message!=""){self.notice+="   "+loc.message;}
     }
     fn CloseTab(){
         var i=self.active;
@@ -218,14 +272,14 @@ pub class Session {
         }
         self.mode=mode;self.notice="";
         if(mode=="files"){self.fileTop=0;}
-        if(mode=="docs"){self.docs=true;self.docTop=0;}
+        if(mode=="docs"){self.docs=true;self.docTop=0;self.docReveal=false;}
         if(!field.Focus(self.query,value)){field.Focus(self.query,"");}
         field.Select(self.query,0,self.query.value.Len());
     }
     pub fn Topic(i:int32){
         if(i<0 || i>=self.guide.pages.Len()){return;}
         self.docs=true;self.topic=i;self.section=self.guide.pages.Get(i).section;
-        self.mode="";self.notice="";self.docTop=0;self.detail=0;
+        self.mode="";self.notice="";self.docReveal=true;self.detail=0;
     }
     pub fn Matches(i:int32)->bool{
         const p=self.guide.pages.Get(i);
@@ -285,9 +339,17 @@ pub class Session {
                 const path=self.paths.Get(self.order.ids.Get(i as int32) as int32);
                 if(self.PathMatches(path)){self.Open(path);return;}
             }
-        }else if(self.mode=="goto" && self.active>=0 && q.Len()>0 && q.Len()<=8){
-            for i in 0..q.Len(){if(!"0123456789".Contains(q.Substr(i as int32,1))){self.notice=lang.Pick(self.zh,"请输入行号","Enter a line number");return;}}
-            if(self.tabs.Get(self.active).Go(ParseI64(q))){self.mode="";self.reveal=true;return;}
+        }else if(self.mode=="goto" && self.active>=0){
+            const parts=q.Trim().Replace("：",":").Split(":");
+            const row=Coordinate(parts.Get(0));
+            var column:int64=1;
+            if(parts.Len()==2){column=Coordinate(parts.Get(1));}
+            const b=self.tabs.Get(self.active);
+            if(parts.Len()<=2 && row>0 && row<=b.lines.Len() && column>0 && column<=b.lines.Get((row-1) as int32).Len()+1){
+                b.Move(b.starts.Get((row-1) as int32)+column-1,false);
+                self.mode="";self.reveal=true;return;
+            }
+            self.notice=lang.Pick(self.zh,"请输入有效的行号或行号和列号，如 12:4","Enter a valid line or line and column, such as 12:4");return;
         }
         self.notice=lang.Pick(self.zh,"未找到","No match");
     }
@@ -300,12 +362,26 @@ pub class Session {
         const b=self.tabs.Get(self.active);
         if(b.caret!=b.anchor){return;}
         const prefix=b.Prefix();
-        self.choices.Clear();self.choice=0;
+        self.choices.Clear();self.choice=0;self.snippet= -1;self.mode="";
+        if(b.page.Opaque(b.caret)){self.notice=lang.Pick(self.zh,"字符串和注释中不补全代码","No code completions in strings or comments");return;}
         const before=b.caret-prefix.Len();
         const tagged=before>0 && b.text.Substr((before-1) as int32,1)=="@";
         const scoped=before>=8 && b.text.Substr((before-8) as int32,8)=="@Editor.";
         const context=b.Context();
+        if(context=="Wang"){
+            const row=b.Row(b.caret);
+            if(b.caret==b.End(row) && prefix!=""){
+                const trigger=b.lines.Get(row).Trim();
+                for i in 0..self.snippets.Len(){
+                    const item=self.snippets.Get(i as int32);
+                    if(item.key==trigger && trigger.EndsWith(prefix)){
+                        self.snippet=i as int32;self.choices.Push(trigger+"  …");break;
+                    }
+                }
+            }
+        }
         if(context=="Wang" && (tagged || scoped)){
+            if(tagged){self.Suggest("Version",prefix);self.Suggest("Test",prefix);}
             const names="Inspector ProjectSettings Button Toolbar Preview ShowIf EnableIf OnValueChanged Inspect Register Label Default Range Step Dropdown Group Tooltip ReadOnly Required Order HideInInspector FormerlySerializedAs Min Max Only Host".Split(" ");
             for i in 0..names.Len(){
                 const short=names.Get(i as int32);
@@ -313,7 +389,6 @@ pub class Session {
                 else if(short.StartsWith(prefix)){self.Suggest("Editor."+short,"");}
                 else{self.Suggest("Editor."+short,prefix);}
             }
-            if(tagged){self.Suggest("Version",prefix);self.Suggest("Test",prefix);}
             if(self.choices.Len()==0){self.notice=lang.Pick(self.zh,"没有匹配的注解","No matching annotations");return;}
             self.reveal=true;self.mode="complete";return;
         }
@@ -326,10 +401,9 @@ pub class Session {
                 if(source.page.Context(symbol.at)==context){self.Suggest(symbol.name,prefix);}
             }
         }
-        if(context!="Wang" && context!="BEUI"){
-            const words=syntax.Words(context).Split(" ");
-            for j in 0..words.Len(){self.Suggest(words.Get(j as int32),prefix);}
-        }else{
+        const keywords=syntax.Words(context).Split(" ");
+        for j in 0..keywords.Len(){self.Suggest(keywords.Get(j as int32),prefix);}
+        if(context=="Wang" || context=="BEUI"){
             for i in 0..self.guide.pages.Len(){
                 const words=self.guide.pages.Get(i as int32).keywords.Split(" ");
                 for j in 0..words.Len(){self.Suggest(words.Get(j as int32),prefix);}
@@ -340,7 +414,13 @@ pub class Session {
     }
     pub fn Accept(index:int32){
         if(self.mode!="complete" || index<0 || index>=self.choices.Len()){return;}
-        if(!self.tabs.Get(self.active).Complete(self.choices.Get(index))){
+        const b=self.tabs.Get(self.active);
+        var ok=false;
+        if(index==0 && self.snippet>=0){
+            const item=self.snippets.Get(self.snippet);
+            ok=b.Expand(item.key,item.body,item.slot);
+        }else{ok=b.Complete(self.choices.Get(index));}
+        if(!ok){
             self.notice=lang.Pick(self.zh,"无法插入补全项","Cannot insert completion");
         }
         self.reveal=true;self.mode="";
@@ -387,7 +467,7 @@ pub class Session {
         }
         if(action=="next"){self.Find();return;}
         if(action=="definition"){
-            if(!self.Jump(b.Word())){self.notice=lang.Pick(self.zh,"打开的文件中未找到声明","No declaration in open files");}
+            if((b.caret==b.anchor && b.page.Opaque(b.caret)) || !self.Jump(b.Word())){self.notice=lang.Pick(self.zh,"打开的文件中未找到声明","No declaration in open files");}
             return;
         }
         var ok=true;
@@ -400,6 +480,6 @@ pub class Session {
 }
 pub fn New()->Session{
     return new Session{root:"",zh:false,trusted:false,scriptSaved:false,tabs:List.New(),active:-1,scans:List.New(),
-        listed:0,paths:List.New(),order:ordering.New(),fileTop:0,guide:help.Build(false),docs:true,section:"Wang",topic:0,docTop:0,detail:0,detailLimit:0,
-        mode:"",query:field.Create(96),needle:"",notice:"",prompt:"",dragging:false,reveal:true,outlineTop:0,tabStart:0,widths:metrics.New(),choices:List.New(),choice:0};
+        listed:0,paths:List.New(),order:ordering.New(),fileTop:0,guide:help.Build(false),docs:true,docReveal:true,section:"Wang",topic:0,docTop:0,detail:0,detailLimit:0,
+        mode:"",query:field.Create(96),needle:"",notice:"",prompt:"",dragging:false,reveal:true,outlineTop:0,tabStart:0,widths:metrics.New(),choices:List.New(),choice:0,snippets:Snippets(),snippet: -1};
 }

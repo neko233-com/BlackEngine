@@ -6,25 +6,26 @@ Live2D 默认关闭。执行 `be package status PROJECT live2d` 查看状态。�
 
 ## 只读预览
 
-0.4.2 桌面 Full 包自带 `PackageInspect`。在安装目录运行 `pwsh -NoProfile -File ./tools/be.ps1 package plan /path/to/project tween` 可预览 Git 依赖和锁候选，无需在 PATH 上安装 Git。命令只读取选定工程。工程外的缓存不可见时 `cacheVerified` 保持为假。`list` 同时列出源码库，选择 `gltf`、`ui` 等引擎路径库需要下述源码目录，安装版将返回 `engine source required`。
+桌面 Full 包自带 `PackageInspect`。运行 `be package plan /path/to/project input` 可以离线预览 Git 依赖和锁候选。命令只读取选定工程。工程外的缓存不可见时 `cacheVerified` 保持为假。`list` 同时列出源码库，`tween`、`gltf`、`ui` 等路径库需要引擎源码，安装版会返回 `engine source required`。
 
 在 BlackEngine 根目录执行。命令只读项目和已存在的缓存，返回一行 JSON。不会拉取依赖、安装、更新锁、执行项目构建钩子或编辑模板。素材导入仍用 `be library`，引擎插件仍用 `Packages/manifest.json`，语言库用项目的 `wang.toml` 和 `wang.lock`。插件与语言库重名时拒绝计划。
 
 ```powershell
-pwsh -NoProfile -File ./tools/be.ps1 package list
-pwsh -NoProfile -File ./tools/be.ps1 package plan templates/sources/demo3d gltf mmd skinned_mesh ui
-pwsh -NoProfile -File ./tools/be.ps1 package plan templates/sources/demo3d srp postfx vegetation occlusion apv
-pwsh -NoProfile -File ./tools/be.ps1 package plan templates/sources/demo2d dungeon2d desktop_pet lipsync live2d vfx_graph
-pwsh -NoProfile -File ./tools/be.ps1 package plan templates/sources/demo2d camera input tween
-pwsh -NoProfile -File ./tools/be.ps1 package plan examples/optional-gameplay camera
-pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
+wang run src/tools/PackageInspect.wang -- list
+wang run src/tools/PackageInspect.wang -- plan templates/sources/demo3d gltf mmd skinned_mesh ui
+wang run src/tools/PackageInspect.wang -- plan templates/sources/demo3d srp postfx vegetation occlusion apv
+wang run src/tools/PackageInspect.wang -- plan templates/sources/demo2d dungeon2d desktop_pet lipsync live2d vfx_graph
+wang run src/tools/PackageInspect.wang -- plan templates/sources/demo2d camera input tween
+wang run src/tools/PackageInspect.wang -- plan examples/optional-gameplay camera
+wang run src/tools/PackageInspect.wang -- verify examples/ChronoArena
 ```
 
 | 输入别名 | 来源与边界 |
 | --- | --- |
-| `wjson` | [wang-json](../examples/optional-gameplay/wang.lock) v0.1.1。可直接声明，也可只由以下四库引入。 |
-| `camera`、`input`、`inventory`、`tween` | [独立 Git 仓库](../examples/optional-gameplay/wang.toml)，四库共用 `wjson`。五个库的 v0.1.1 标签及提交见[锁定清单](../examples/optional-gameplay/Ownership.md)。 |
-| `gui` | [ChronoArena](../examples/ChronoArena/wang.lock) 使用 v0.4.0，[Shader2d](../packages/shader2d/wang.lock) 使用 v0.6.0。单选默认 0.4.0，已有声明保留原标签。 |
+| `wjson` | [wang-json](../examples/optional-gameplay/wang.lock) 使用 `main` 分支与精确提交。可以直接声明，也可以由以下四库共享。 |
+| `camera`、`input`、`inventory` | [独立 Git 仓库](../examples/optional-gameplay/wang.toml)，固定提交见[锁定清单](../examples/optional-gameplay/Ownership.md)。 |
+| `tween` | [引擎内的 Tween](../packages/blackengine-tween/wang.toml)，通过相对路径引入。 |
+| `gui` | [ChronoArena](../examples/ChronoArena/wang.lock)、[Shader2D](../packages/shader2d/wang.lock) 和编辑器都锁定同一个 `wang-gui` 稳定版标签和提交。 |
 | `gltf`、`mmd`、`ui`、`lib`、`motion` | 仓内路径包，分别提供 glTF、MMD、UI 预设、素材库及伤害动效。 |
 | `action_timing`、`i18n`、`text_animation` | 动作时间轴、界面本地化和文字动效。 |
 | `aseprite`、`tiled`、`obj`、`asset_audit` | Aseprite、Tiled 地图和 OBJ 读取，以及资产审查。 |
@@ -36,14 +37,14 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
 | `dungeon2d`、`desktop_pet` | [地牢生成](../packages/BlackEngine-Dungeon2D/wang.toml) 和 [桌宠核心](../packages/DesktopPetFramework/wang.toml)。桌面窗口与 demo 不在包入口里。 |
 | `lipsync`、`live2d` | [音频口型](../packages/BlackEngine-LipSync/wang.toml) 和 [Live2D 配置与参数采样](../packages/BlackEngine-Live2D/wang.toml)。 |
 | `ide_common`、`vscode`、`openidea` | [IDE 工具](../tools/ide/wang.toml)，范围为 `tools`。两个 IDE 适配器共用一项 `ide_common`，不随 Player 打包。 |
-| `fx` | 仓内 Shader2d，需要 GUI v0.6.0，参见[项目声明](../packages/asset-library/examples/field-guide/wang.toml)。 |
-| `skinned_mesh`、`spine`、`emitter` | 依赖完整引擎源码树。蒙皮还需要 GUI v0.4.0，与 `fx` 在同一项目会产生版本冲突。 |
+| `fx` | 仓内 Shader2D 使用共享 GUI，参见[项目声明](../packages/asset-library/examples/field-guide/wang.toml)。 |
+| `skinned_mesh`、`realtime_gi`、`spine`、`emitter` | 依赖完整引擎源码树。蒙皮和实时 GI 可以与 `fx` 共用一份 GUI 锁。 |
 
 ## 如何读结果
 
-- `list` 只显示目录，共 41 个别名、42 行，两个 GUI 标签分别列出。Git 标签及完整提交来自已审核的正式锁。路径包的 `source` 以引擎根目录为基准，`entry` 以包目录为基准。保留目录大小写，例如 `BlackEngine-SRP`。路径包没有填入推测的 Git 标签，也没有独立发布承诺。
+- `list` 列出 42 个别名，每个别名一条记录。Git 依赖给出分支和完整提交。路径包的 `source` 以引擎根目录为基准，`entry` 以包目录为基准。保留目录大小写，例如 `BlackEngine-SRP`。
 - `plan` 对照已有直接声明 `declared` 和间接依赖 `indirect`，给出拟新增的 `add` 与配套的 `required`。新增锁行时 `lockVerified` 为假。缺 Git 缓存仍可预览。缺本地包、重名、自依赖、未知别名、来源或版本冲突、旧锁错误均会失败。
-- `verify` 核对所有声明、精确来源、标签、提交、间接锁及多余记录，然后核对缓存。失败返回非零。仅缓存不可用时 `lockVerified` 仍可为真，`cacheVerified` 为假。缓存存在只证明目录、入口、依赖和 Git 来源、分离 HEAD、标签指向符合预期，不检查工作树是否干净，不代表已编译或可以发布。
+- `verify` 核对声明、来源、分支、提交、间接锁和多余记录，再检查缓存。失败返回非零。仅缓存不可用时 `lockVerified` 仍可为真，`cacheVerified` 为假。缓存核验检查目录、入口、依赖、Git 来源与分离的 HEAD，工作树完整性和编译结果需另行验证。
 - [`PlayerPaths()`](../src/tools/OptionalPackages.wang) 从目录中筛出 25 个本地包。对应行的 `playerCandidate` 为真。只有保留模块实际导入的库才计入编译清单。`playerBlock` 记录已知 WBC 阻塞，空值只表示没有登记阻塞。实际构建仍需核对 `wbcComplete`、`blocked` 和真实方法表。
 
 ## 工具链与插件下载
@@ -75,7 +76,7 @@ tiled = { path = "../../../packages/wang-tiled" }
 ui = { path = "../../../packages/ui-presets" }
 ```
 
-`lockCandidate` 是整个候选 Wang v2 锁的文本，供审查。路径包按 Wang 格式只记录别名，路径来自项目声明，不固定本地文件内容。Git 包记录来源、`selector`、标签和完整提交。`lockOrder` 按 Wang 的直接别名字典序遍历，父项后立即访问子项，重复项只记录一次。例如 `camera,input,inventory,tween` 的顺序为 `camera,wjson,input,inventory,tween`。显式请求已间接锁定的 `wjson` 只补直接声明。冲突不输出候选。以上命令不写任何项目文件。
+`lockCandidate` 是整个候选 Wang v2 锁的文本，供审查。路径包按 Wang 格式只记录别名，路径来自项目声明，不固定本地文件内容。Git 包记录来源、`selector`、分支名和完整提交。`lockOrder` 按 Wang 的直接别名字典序遍历，父项后立即访问子项，重复项只记录一次。例如 `camera,input,inventory,tween` 的顺序为 `camera,wjson,input,inventory,tween`。显式请求已间接锁定的 `wjson` 只补直接声明。冲突不输出候选。以上命令不写任何项目文件。
 
 单独请求 `srp` 时，项目声明只出现 `srp`，锁顺序为 `srp,rendergraph`。计划器会核对 SRP 自己的 `rendergraph` 路径是否为 `../BlackEngine-RenderGraph`。若项目另有直接 `import rendergraph;`，请同时请求两个别名。相同规则适用于 `vfx_graph` 与 `vfx`。以单个父包为根跑 `package-graph --portable` 无法包含同级目录，不能当作跨包源代码不可解析的证据。
 
@@ -83,11 +84,11 @@ ui = { path = "../../../packages/ui-presets" }
 
 ```powershell
 $env:WANG_HOME = (Resolve-Path examples/ChronoArena/build/wang-home).Path
-pwsh -NoProfile -File ./tools/be.ps1 package verify examples/ChronoArena
-pwsh -NoProfile -File ./tools/be.ps1 package verify packages/asset-library/examples/field-guide
+wang run src/tools/PackageInspect.wang -- verify examples/ChronoArena
+wang run src/tools/PackageInspect.wang -- verify packages/asset-library/examples/field-guide
 ```
 
-仅支持这里列出的别名、项目已有的单行 `[package]` 与 `[dependencies]` 写法、双引号字面量、内联 `git + tag` 或 `path` 以及版本 2 锁。依赖路径按项目目录解析。未收录的第三方别名或扩展 TOML 语法会得到诊断。单文件上限 256 KiB。实际命令见 [PackageInspect.wang](../src/tools/PackageInspect.wang)，规则及回归见 [OptionalPackages.wang](../src/tools/OptionalPackages.wang) 和[定向测试](../tests/OptionalPackages.test.wang)。
+仅支持这里列出的别名、项目已有的单行 `[package]` 与 `[dependencies]` 写法、双引号字面量、内联 `git + branch` 或 `path` 以及版本 2 锁。依赖路径按项目目录解析。未收录的第三方别名或扩展 TOML 语法会得到诊断。单文件上限 256 KiB。实际命令见 [PackageInspect.wang](../src/tools/PackageInspect.wang)，规则及回归见 [OptionalPackages.wang](../src/tools/OptionalPackages.wang) 和[定向测试](../tests/OptionalPackages.test.wang)。
 
 ## 可复验的离线小项目
 

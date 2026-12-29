@@ -1,29 +1,47 @@
-// Detached project version control. The window owns input and preview state;
-// the same guarded Git commands are used by the CLI and this owner.
+// Explicit project actions only. The worker speaks the same provider-neutral
+// protocol as the native CLI. A status request never fetches remote data.
 import "Host.wang" as host;
 import gui;
-import "Local.wang" as language;
 import "CodeBuffer.wang" as buffer;
+import "CodeMetrics.wang" as metrics;
 import "Pointer.wang" as pointer;
+import "Chrome.wang" as chrome;
+import "VersionChanges.wang" as changes;
+import "GameControls.wang" as locale;
 @Version("1")
 
-const BG:int64=0x151b24;
-const PANEL:int64=0x202936;
-const CTA:int64=0x385b82;
-const TEXT:int64=0xe2e9f2;
-const DIM:int64=0xa1aebc;
+const BG:int64=0x12161e;
+const RAIL:int64=0x191f2a;
+const PANEL:int64=0x1e2633;
+const FIELD:int64=0x10151d;
+const LINE:int64=0x303947;
+const ACTIVE:int64=0x203e5c;
+const HOVER:int64=0x293544;
+const CTA:int64=0x2468ac;
+const TEXT:int64=0xe4ebf5;
+const DIM:int64=0x9aaabd;
+const MUTE:int64=0x77869d;
+const BLUE:int64=0x8cc8ff;
+const GREEN:int64=0x68dbb2;
+const RED:int64=0xff9195;
+const GOLD:int64=0xf8c475;
+const FILE_TOP:int64=188;
+const FILE_H:int64=49;
+const DIFF_TOP:int64=162;
+const BOTTOM:int64=32;
+const ROW:int64=24;
 
-fn Field(obj:json,key:string)->string{
-    if(Json.Type(obj)!="object"){return "";}
-    const value=Json.Get(obj,key);
-    if(Json.Type(value)!="string"){return "";}
-    return Json.AsString(value);
-}
-fn At(obj:json,i:int32)->json{return Json.Get(obj,"["+ToString(i)+"]");}
-fn ArraySize(obj:json)->int32{if(Json.Type(obj)!="array"){return 0;}return Json.Len(obj);}
+fn Field(obj:json,key:string)->string{return changes.Field(obj,key);}
+fn At(obj:json,i:int32)->json{return changes.At(obj,i);}
+fn ArraySize(obj:json)->int32{return changes.Size(obj);}
+fn SideWidth(width:int64)->int64{return Math.Imin(440,Math.Imax(264,width*26/100));}
+fn FileRows(height:int64)->int32{return Math.Imax(1,(height-FILE_TOP-132-BOTTOM)/FILE_H) as int32;}
+fn DiffRows(height:int64)->int32{return Math.Imax(1,(height-DIFF_TOP-BOTTOM-10)/ROW) as int32;}
+fn MergeRows(height:int64)->int32{return Math.Imax(1,(height-DIFF_TOP-BOTTOM-56)/ROW) as int32;}
+fn HistoryRows(height:int64)->int32{return Math.Imax(1,(height-154)/68) as int32;}
 fn TextLines(text:string)->List<string>{
     const lines:List<string> = List.New();
-    for line in text.Split("\n"){lines.Push(line);}
+    for line in text.Replace("\r\n","\n").Split("\n"){lines.Push(line);}
     return lines;
 }
 
@@ -39,8 +57,10 @@ pub fn ResolveHunk(result:buffer.Buffer,at:int32,ours:bool)->bool{
     for row in first+1..result.lines.Len(){
         const line=result.lines.Get(row);
         if(line.StartsWith("<<<<<<< ")){return false;}
-        if(line.StartsWith("||||||| ")){base=row;}
-        if(line=="======="){middle=row;}
+        if(line.StartsWith("||||||| ")){
+            if(base>=0 || middle>=0){return false;}base=row;
+        }
+        if(line=="======="){if(middle>=0){return false;}middle=row;}
         if(line.StartsWith(">>>>>>> ")){end=row;break;}
     }
     if(middle<0 || end<=middle || at>end){return false;}
@@ -58,212 +78,464 @@ pub fn ResolveHunk(result:buffer.Buffer,at:int32,ours:bool)->bool{
     return result.Insert(text);
 }
 
+pub fn Arguments(root:string,row:json)->List<string>{
+    const action=Field(row,"action");const args:List<string> = ["vcs"];
+    const provider=Field(row,"provider");
+    if(action!="status" && action!="init" && provider!=""){
+        // A changed checkout cannot redirect a confirmed action to a new provider.
+        args.Push("--provider");args.Push(provider);
+    }
+    args.Push(action);args.Push(root);
+    if(action=="init"){args.Push(Field(row,"provider"));}
+    if(action=="stage" || action=="unstage" || action=="diff" || action=="preview" || action=="resolve"){
+        args.Push(Field(row,"path"));
+    }
+    if(action=="diff"){args.Push(Field(row,"scope"));}
+    if(action=="merge"){args.Push(Field(row,"ref"));}
+    if(action=="commit"){args.Push(Field(row,"message"));}
+    if(action=="commit" || action=="merge"){
+        const token=Field(row,"snapshot");if(token!=""){args.Push(token);}
+    }
+    if(action=="resolve"){
+        args.Push(Field(row,"choice"));args.Push(Field(row,"token"));
+        if(Field(row,"choice")=="result"){args.Push(Field(row,"resultFile"));}
+    }
+    return args;
+}
+pub fn ResultFile(project:string,relative:string,token:string)->string{
+    if(token.Len()!=64 || relative!=".git/blackengine-result-"+token+".tmp"){return "";}
+    for ch in token.AsBytes(){if((ch<48 || ch>57) && (ch<97 || ch>102)){return "";}}
+    const root=project.Replace("\\","/");
+    if((!root.StartsWith("/") && (root.Len()<4 || root.Substr(1,2)!=":/")) || root.Contains("/../") || root.EndsWith("/..")){return "";}
+    return root+"/"+relative;
+}
 fn Worker(engine:string,root:string,request:string,reply:Channel<string>){
     const row=Json.Parse(request);
-    const action=Field(row,"action");
-    const args:List<string> = ["git",action,root];
-    if(action=="Stage" || action=="Diff" || action=="Preview" || action=="Resolve"){args.Push(Field(row,"Path"));}
-    if(action=="Merge"){args.Push(Field(row,"Ref"));}
-    if(action=="Commit"){args.Push(Field(row,"Message"));}
-    if(action=="Resolve"){
-        args.Push(Field(row,"Choice"));args.Push(Field(row,"Expected"));
-        if(Json.Has(row,"ResultPath")){args.Push(Field(row,"ResultPath"));}
+    const file=Field(row,"resultFile");
+    const source=Field(row,"content");
+    if(file!="" && !changes.Flag(Sys.FsWriteTextNewAtomic(file,source),"ok")){
+        reply.TrySend(r#"{"code":1,"stderr":"Cannot create an exclusive merge result in the project."}"#);
+        return;
     }
-    const output=Sys.Exec(host.NativeTool(engine,root),args,engine);
+    const output=Sys.Exec(host.NativeTool(engine,root),Arguments(root,row),engine);
+    if(file!=""){
+        // Only this disposable worker may delete its own, unmodified scratch file.
+        const result=Sys.FsReadText(file);
+        if(changes.Flag(result,"ok") && Field(result,"value")==source){
+            Sys.FsGrant("delete");Sys.FsRemove(file);
+        }
+    }
     reply.TrySend(Json.Stringify(output));
 }
-
-class Job {worker:Task; reply:Channel<string>; action:string; temp:string;}
-
+class Job {worker:Task;reply:Channel<string>;action:string;}
+fn HasMarkers(text:string)->bool{
+    return text.StartsWith("<<<<<<< ") || text.Contains("\n<<<<<<< ") || text.Contains("\n>>>>>>> ") || text.Contains("\n=======\n");
+}
+fn Clean(text:string,limit:int32)->string{
+    const value=text.Replace("\r"," ").Replace("\n"," ").Replace("\t"," ");
+    if(value.Len()>limit){return value.Substr(0,limit);}
+    return value;
+}
 pub class View {
-    project:string;engine:string;
-    status:string;path:string;focus:string;message:string;mergeRef:string;confirm:string;
-    report:json; preview:json; selections:json;
-    picked:Map<string,string>;
-    result:buffer.Buffer; original:List<string>; incoming:List<string>;
-    offset:int32; fileOffset:int32; side:string; jobs:List<Job>;
+    project:string;engine:string;zh:bool;tw:bool;
+    repo:changes.Snapshot;patch:changes.Patch;scope:string;
+    focus:string;message:string;mergeRef:string;replace:bool;
+    confirm:string;resume:string;closing:bool;
+    history:bool;commits:json;revision:int32;historyOffset:int32;
+    status:string;error:string;lastAction:string;providerIndex:int32;branchOffset:int32;
+    preview:json;selections:json;picked:Map<string,string>;side:string;
+    result:buffer.Buffer;original:List<string>;incoming:List<string>;offset:int32;
+    jobs:List<Job>;widths:metrics.Widths;fileRows:int32;page:int32;patchRows:int32;logRows:int32;
 
+    fn T(cn:string,tw:string,en:string)->string{
+        if(self.zh){if(self.tw){return tw;}return cn;}return en;
+    }
+    pub fn Language(zh:bool){self.zh=zh;}
+    pub fn Size(w:int64,h:int64){
+        self.fileRows=FileRows(h);self.page=MergeRows(h);self.patchRows=DiffRows(h);self.logRows=HistoryRows(h);
+        self.repo.Scroll(0,self.fileRows);self.patch.Scroll(0,self.patchRows);
+        self.patch.Pan(0,Math.Imax(8,(w-SideWidth(w)-152)/12) as int32);
+        self.ScrollLog(0);self.ScrollMerge(0);
+    }
     pub fn Busy()->bool{return self.jobs.Len()>0;}
-
+    pub fn Deletes(side:string)->bool{
+        if(side!="ours" && side!="theirs"){return false;}
+        const present=Json.Get(self.preview,side+"Exists");
+        return Json.Type(present)=="bool" && !Json.AsBool(present);
+    }
+    pub fn Dirty()->bool{
+        return self.scope=="conflict" && Field(self.preview,"token")!="" &&
+            (self.result.Dirty() || self.picked.Len()>0 || self.side!="result");
+    }
     pub fn Open(engine:string,project:string)->bool{
         if(self.Busy()){return false;}
-        self.engine=engine;self.project=project;self.path="";self.confirm="";
-        self.preview=Json.Object();self.report=Json.Object();self.focus="";
-        self.picked.Clear();
-        return self.Start("Status","","");
+        if(project!=self.project){self.message="";self.mergeRef="";}
+        self.lastAction="";self.engine=engine;self.project=project;self.tw=locale.SystemLocale()=="zh-TW";self.confirm="";self.focus="";self.replace=false;
+        self.resume="";self.closing=false;self.history=false;self.providerIndex=0;
+        self.repo=changes.New();self.commits=Json.Array();self.ResetPreview();
+        return self.Start("status");
     }
-
-    fn Start(action:string,choice:string,temp:string)->bool{
-        if(self.Busy() || self.project=="" || self.engine==""){return false;}
-        const row=Json.Object();
-        Json.Put(row,"action",Json.FromString(action));
-        Json.Put(row,"Path",Json.FromString(self.path));
-        Json.Put(row,"Message",Json.FromString(self.message.Trim()));
-        Json.Put(row,"Ref",Json.FromString(self.mergeRef.Trim()));
-        if(choice!=""){
-            Json.Put(row,"Choice",Json.FromString(choice));
-            Json.Put(row,"Expected",Json.FromString(Field(self.preview,"token")));
-        }
-        if(temp!=""){Json.Put(row,"ResultPath",Json.FromString(self.project+"/"+temp));}
-        const reply:Channel<string> = Channel.Create(1);
-        const task=Task.Launch(Worker,self.engine,self.project,Json.Stringify(row),reply);
-        self.jobs.Push(new Job{worker:task,reply:reply,action:action,temp:temp});
-        self.status=action+" …";
+    pub fn RequestClose()->bool{
+        if(self.Busy()){return false;}
+        if(self.Dirty()){self.confirm="leave";self.resume="";return false;}
         return true;
     }
-
+    fn ResetPreview(){
+        self.patch.Clear();self.preview=Json.Object();self.selections=Json.Object();
+        self.result=buffer.New("","");self.side="result";self.offset=0;self.picked.Clear();
+        self.original.Clear();self.incoming.Clear();self.scope="";
+        if(self.focus=="result"){self.focus="";}
+    }
+    pub fn Enabled(action:string)->bool{
+        if(self.Busy() || !self.repo.Can(action,self.scope)){return false;}
+        if(self.Dirty() && (action=="fetch" || action=="commit" || action=="merge" || action=="push")){return false;}
+        if(action=="commit"){return self.message.Trim()!="";}
+        if(action=="resolve"){
+            if(Field(self.preview,"token")==""){return false;}
+            if(self.side=="ours" || self.side=="theirs"){return true;}
+            const kind=Field(self.preview,"kind");
+            if(kind=="text"){return !HasMarkers(self.result.text);}
+            if(kind=="excel" && Field(self.preview,"mergeError")==""){
+                const rows=Json.Get(self.preview,"cells");
+                for i in 0..ArraySize(rows){
+                    const row=At(rows,i as int32);
+                    if(Field(row,"choice")=="conflict" && !self.picked.Has(Field(row,"id"))){return false;}
+                }
+                return true;
+            }
+            return false;
+        }
+        return true;
+    }
+    fn Start(action:string)->bool{
+        if(!self.Enabled(action) || self.project=="" || self.engine==""){return false;}
+        if(action=="merge" && self.mergeRef.Trim()==""){return false;}
+        const row=Json.Object();
+        Json.Put(row,"action",Json.FromString(action));
+        Json.Put(row,"path",Json.FromString(self.repo.Path()));Json.Put(row,"scope",Json.FromString(self.scope));
+        Json.Put(row,"message",Json.FromString(self.message.Trim()));Json.Put(row,"ref",Json.FromString(self.mergeRef.Trim()));
+        Json.Put(row,"snapshot",Json.FromString(self.repo.token));
+        if(action=="init"){Json.Put(row,"provider",Json.FromString(self.repo.providers.Get(self.providerIndex)));}
+        else{Json.Put(row,"provider",Json.FromString(self.repo.provider));}
+        if(action=="resolve"){
+            const token=Field(self.preview,"token");
+            Json.Put(row,"choice",Json.FromString(self.side));Json.Put(row,"token",Json.FromString(token));
+            if(self.side=="result"){
+                const data=self.result.Encoded();
+                var body=data;
+                if(Field(self.preview,"kind")=="excel"){body=Json.Stringify(self.selections);}
+                if(body.AsBytes().Len()>262144){self.error=self.T("合并内容过大","合併內容過大","Merge result exceeds 256 KiB");return false;}
+                const path=ResultFile(self.project,Field(self.preview,"resultFile"),token);
+                if(path=="" || !host.PlainDirectory(self.project.Replace("\\","/")+"/.git")){self.error="Invalid merge destination";return false;}
+                Json.Put(row,"resultFile",Json.FromString(path));
+                Json.Put(row,"content",Json.FromString(body));
+            }
+        }
+        const reply:Channel<string> = Channel.Create(1);
+        const task=Task.Launch(Worker,self.engine,self.project,Json.Stringify(row),reply);
+        self.jobs.Push(new Job{worker:task,reply:reply,action:action});
+        self.error="";self.status=action;self.confirm="";
+        return true;
+    }
+    // Kept separate from process execution so stale snapshots, binary diffs
+    // and confirmation state can be exercised without a repository.
+    pub fn Accept(action:string,output:json)->string{
+        self.status="";
+        if(!changes.Flag(output,"ok")){
+            self.error=Field(output,"error").Trim();
+            if(self.error==""){self.error=self.T("操作失败，请刷新重试","操作失敗，請重新整理","Operation failed. Refresh and try again.");}
+            if(action=="status"){self.repo.ready=false;}
+            return "";
+        }
+        self.error="";
+        if(action=="status"){
+            self.repo.Load(output,self.fileRows);self.providerIndex=0;
+            if(self.history && self.repo.Supports("history")){return "history";}
+            self.history=false;const prefer=self.scope;self.ResetPreview();
+            if(self.repo.Path()!=""){
+                self.scope=self.repo.Scope(prefer);
+                if(self.scope=="conflict"){return "preview";}
+                return "diff";
+            }
+            return "";
+        }
+        if(action=="diff"){
+            if(Field(output,"path")==self.repo.Path() && Field(output,"scope")==self.scope){self.patch.Load(output);}
+            return "";
+        }
+        if(action=="history"){
+            self.commits=Json.Get(output,"commits");self.historyOffset=0;self.revision=0;return "";
+        }
+        if(action=="preview"){
+            if(Field(output,"path")!=self.repo.Path() || self.scope!="conflict"){return "";}
+            self.original=TextLines(Field(output,"ours"));self.incoming=TextLines(Field(output,"theirs"));
+            self.result=buffer.New(self.repo.Path(),Field(output,"result"));
+            self.offset=0;self.side="result";self.selections=Json.Object();self.picked.Clear();
+            if(Field(output,"mergeError")!=""){self.error=Field(output,"mergeError");}
+            self.preview=Json.Parse(Json.Stringify(output));return "";
+        }
+        if(action=="commit"){self.message="";}
+        if(action=="merge"){self.mergeRef="";}
+        if(action=="resolve"){self.ResetPreview();}
+        self.lastAction=action;self.focus="";self.replace=false;
+        return "status";
+    }
     pub fn Poll()->bool{
         if(!self.Busy()){return false;}
         const job=self.jobs.Get(0);
         if(!job.worker.IsDone()){return false;}
-        const ready=job.worker.Join();
-        var raw="";
+        const ready=job.worker.Join();var raw="";
         if(ready && job.reply.Len()>0){raw=job.reply.Receive();}
-        job.reply.Close();
-        const action=job.action;
-        if(job.temp!=""){Sys.FsRemove(job.temp);}
-        self.jobs.Clear();
-        if(raw==""){self.status="Git worker did not return a result";return true;}
-        const process=Json.Parse(raw);
-        const code=Json.AsI64(Json.Get(process,"code"));
-        const output=Json.Parse(Field(process,"stdout"));
-        if(code!=0 || Json.Type(output)!="object" || Json.Type(Json.Get(output,"ok"))!="bool" || !Json.AsBool(Json.Get(output,"ok"))){
-            self.status=Field(process,"stderr").Trim();
-            if(self.status==""){self.status=Field(output,"error");}
-            if(self.status==""){self.status="Git command failed";}
-            return true;
+        job.reply.Close();const action=job.action;self.jobs.Clear();
+        var reply=Json.Object();
+        if(raw!=""){
+            const process=Json.Parse(raw);
+            const code=Json.Get(process,"code");const body=Field(process,"stdout").Trim();
+            if(body.StartsWith("\{") && body.EndsWith("}")){reply=Json.Parse(body);}
+            if(Json.Type(code)!="int" || Json.AsI64(code)!=0){
+                var error=Field(reply,"error");
+                if(error==""){error=Field(process,"stderr").Trim();}
+                reply=Json.Object();Json.Put(reply,"error",Json.FromString(error));
+            }
         }
-        self.status=action+" ✓";
-        if(action=="Status"){self.report=output;return true;}
-        if(action=="Preview"){
-            self.original=TextLines(Field(output,"ours"));
-            self.incoming=TextLines(Field(output,"theirs"));
-            self.result=buffer.New(self.path,Field(output,"result"));
-            self.offset=0;self.side="result";self.selections=Json.Object();
-            self.picked.Clear();
-            if(Field(output,"mergeError")!=""){self.status=Field(output,"mergeError");}
-            self.preview=output;
-            return true;
-        }
-        if(action=="Resolve"){self.preview=Json.Object();self.path="";}
-        if(action=="Commit"){self.message="";}
-        self.Start("Status","","");
+        const next=self.Accept(action,reply);
+        if(next!=""){self.Start(next);}
         return true;
     }
-
-    fn Apply()->bool{
-        const token=Field(self.preview,"token");
-        if(token==""){return self.Start("Stage","","");}
-        if(self.side!="result"){return self.Start("Resolve",self.side,"");}
-        const kind=Field(self.preview,"kind");
-        var content="";
-        if(kind=="text"){content=self.result.Encoded();}
-        else if(kind=="excel" && Field(self.preview,"mergeError")==""){content=Json.Stringify(self.selections);}
-        else{self.status="Select the mine or incoming version";return false;}
-        const temp=".git/blackengine-result-"+token+".tmp";
-        if(!Json.AsBool(Json.Get(Sys.FsWriteTextAtomic(temp,content),"ok"))){self.status="Could not stage merge result for Git";return false;}
-        return self.Start("Resolve","result",temp);
+    fn Show(scope:string){
+        self.ResetPreview();self.scope=self.repo.Scope(scope);self.focus="files";
+        if(self.scope=="conflict"){self.Start("preview");}
+        else if(self.scope!=""){self.Start("diff");}
     }
-
-    fn FileAt(index:int32){
-        const paths=Json.Get(self.report,"paths");
-        if(index<0 || index>=ArraySize(paths)){return;}
-        self.path=Field(At(paths,index),"path");
-        self.preview=Json.Object();self.focus="";
-        const conflicts=Json.Get(self.report,"conflicts");
-        for i in 0..ArraySize(conflicts){
-            if(Json.AsString(At(conflicts,i))==self.path){self.Start("Preview","","");return;}
+    fn ScrollLog(delta:int64){
+        self.historyOffset=Math.Imax(0,Math.Imin(self.historyOffset+delta,ArraySize(self.commits)-self.logRows)) as int32;
+    }
+    fn ScrollMerge(delta:int64){
+        var lines=Math.Imax(self.result.lines.Len(),Math.Imax(self.original.Len(),self.incoming.Len()));
+        if(Field(self.preview,"kind")=="excel"){lines=ArraySize(Json.Get(self.preview,"cells"));}
+        self.offset=Math.Imax(0,Math.Imin(self.offset+delta,lines-self.page)) as int32;
+    }
+    fn ChangeFilter(category:string,query:string){
+        self.repo.Filter(category,query,self.fileRows);
+        if(self.repo.Path()==""){self.ResetPreview();}
+        else if((category=="staged" || category=="working") && category!=self.scope){self.Show(category);}
+    }
+    fn Dialog(id:string){
+        if(id=="cancel"){self.confirm="";self.resume="";self.focus="";self.replace=false;return;}
+        if(id=="ref" && self.confirm=="merge"){self.focus="ref";return;}
+        if(self.confirm=="merge" && id.StartsWith("branch:")){
+            const index=ParseI32(id.Substr(7,id.Len()-7));
+            if(index>=0 && index<self.repo.branches.Len()){
+                self.mergeRef=self.repo.branches.Get(index);self.focus="ref";self.replace=true;
+            }
+            return;
+        }
+        if(id!="confirm"){return;}
+        const action=self.confirm;
+        if(action=="merge" && self.mergeRef.Trim()==""){return;}
+        self.confirm="";self.focus="";self.replace=false;
+        if(action=="discard" || action=="leave"){
+            self.ResetPreview();
+            if(action=="leave"){self.closing=true;return;}
+            const next=self.resume;self.resume="";
+            if(next!="refresh"){self.repo.Deselect();}
+            self.Command(next);return;
+        }
+        self.Start(action);
+    }
+    pub fn Command(id:string){
+        if(self.Busy()){return;}
+        if(self.confirm!=""){self.Dialog(id);return;}
+        if(id=="file:"+ToString(self.repo.selected) && self.scope=="conflict" && !self.history){return;}
+        if(self.Dirty() && (id=="refresh" || id=="history" || id=="search" || id=="clear" ||
+            id.StartsWith("filter:") || id.StartsWith("file:"))){
+            self.resume=id;self.confirm="discard";return;
+        }
+        self.focus="";self.replace=false;
+        if(id=="refresh"){self.Start("status");return;}
+        if(id=="history" && self.Enabled(id)){self.history=true;self.Start(id);return;}
+        if(id=="changes"){self.history=false;return;}
+        if(id=="message" || id=="search"){self.focus=id;return;}
+        if(id=="clear"){self.ChangeFilter(self.repo.category,"");return;}
+        if(id.StartsWith("filter:")){self.ChangeFilter(id.Substr(7,id.Len()-7),self.repo.query);return;}
+        if(id.StartsWith("file:")){
+            const index=ParseI32(id.Substr(5,id.Len()-5));
+            if(index==self.repo.selected && self.scope=="conflict" && !self.history){return;}
+            if(self.repo.Select(index,self.fileRows)){self.history=false;self.Show(self.repo.category);}
+            return;
+        }
+        if(id.StartsWith("revision:")){
+            const n=ParseI32(id.Substr(9,id.Len()-9));
+            if(n>=0 && n<ArraySize(self.commits)){self.revision=n;}
+            return;
+        }
+        if(id=="copy" && self.history && ArraySize(self.commits)>self.revision){
+            if(gui.copy(Field(At(self.commits,self.revision),"id"))){self.lastAction="copy";}
+            return;
+        }
+        if(id=="working" || id=="staged"){
+            if(self.repo.Can("diff",id) && self.scope!=id){self.Show(id);}
+            return;
+        }
+        if(id=="next" || id=="prev"){self.patch.Jump(id=="next",self.patchRows);return;}
+        if(id=="stage" || id=="unstage"){self.Start(id);return;}
+        if(id=="provider" && self.repo.providers.Len()>1){self.providerIndex=(self.providerIndex+1)%self.repo.providers.Len();return;}
+        if(id=="commit" || id=="merge" || id=="push" || id=="resolve" || id=="init" || id=="fetch"){
+            if(self.Enabled(id)){self.confirm=id;if(id=="merge"){self.focus="ref";self.branchOffset=0;}}
+            return;
+        }
+        if(self.scope!="conflict" || Field(self.preview,"token")==""){return;}
+        if(id=="ours" || id=="theirs" || id=="result"){self.side=id;return;}
+        if(id=="hunk-ours" || id=="hunk-theirs"){
+            if(ResolveHunk(self.result,self.result.Row(self.result.caret),id=="hunk-ours")){
+                self.error="";self.side="result";self.focus="result";self.ScrollMerge(0);
+            }else{self.error=self.T("先在结果中选择冲突块","先在結果中選擇衝突區塊","Select a conflict block in the result first.");}
+            return;
+        }
+        if(id.StartsWith("cell:")){
+            const parts=id.Split(":");
+            if(parts.Len()!=3){return;}
+            const rows=Json.Get(self.preview,"cells");const i=ParseI32(parts.Get(2));const choice=parts.Get(1);
+            if(i>=0 && i<ArraySize(rows) && (choice=="ours" || choice=="theirs")){
+                const key=Field(At(rows,i),"id");self.picked.Set(key,choice);
+                Json.Put(self.selections,key,Json.FromString(choice));self.side="result";
+            }
         }
     }
-
-    pub fn Input(v:gui.Ui){
+    fn MergeClick(v:gui.Ui){
+        if(Field(self.preview,"kind")!="text" || self.scope!="conflict"){return;}
+        self.side="result";self.focus="result";
+        const left=SideWidth(v.width)+1;const width=(v.width-left)/3;
+        const row=Math.Imin(self.result.lines.Len()-1,Math.Imax(0,self.offset+(v.host.y-DIFF_TOP)/ROW)) as int32;
+        const line=self.result.lines.Get(row);
+        var x=left+width+52;var i:int32=0;
+        while(i<line.Len()){
+            const step=(self.widths.Advance(line.Substr(i,1))+32)/64;
+            if(v.host.x<x+step/2){break;}
+            x+=step;i+=1;
+        }
+        self.result.Move(self.result.starts.Get(row)+i,false);
+    }
+    fn EditorKey(key:int64,ctrl:bool,shift:bool,text:string){
+        var action="";
+        if(ctrl){
+            if(key==65){action="all";}else if(key==90){action="undo";if(shift){action="redo";}}
+            else if(key==89){action="redo";}
+            else if(key==86){self.result.Insert(gui.paste().Replace("\r\n","\n"));}
+            else if((key==67 || key==88) && self.result.Selection()!=""){
+                if(gui.copy(self.result.Selection()) && key==88){self.result.Insert("");}
+            }
+        }else if(key==8){action="backspace";}else if(key==46){action="delete";}
+        else if(key==13){action="enter";}else if(key==37){action="left";}
+        else if(key==38){action="up";}else if(key==39){action="right";}else if(key==40){action="down";}
+        else if(key==36){action="home";}else if(key==35){action="end";}
+        else if(key==33){action="pageUp";}else if(key==34){action="pageDown";}
+        else if(text!=""){self.result.Insert(text);}
+        if(action!=""){self.result.Edit(action,shift,self.page);}
+        const at=self.result.Row(self.result.caret);
+        if(at<self.offset){self.offset=at;}
+        if(at>=self.offset+self.page){self.offset=at-self.page+1;}
+        self.ScrollMerge(0);
+    }
+    fn EditField(key:int64,ctrl:bool,text:string){
+        var old=self.message;var limit:int32=1000;
+        if(self.focus=="ref"){old=self.mergeRef;limit=255;}
+        if(self.focus=="search"){old=self.repo.query;limit=160;}
+        if(ctrl && key==65){self.replace=true;return;}
+        var next=old;
+        if(ctrl && (key==67 || key==88)){
+            if(old!="" && gui.copy(old) && key==88){next="";}else{return;}
+        }else if((key==8 || key==46) && self.replace){next="";}
+        else if(key==8 && old!=""){next=old.Substr(0,old.Len()-1);}
+        else if((ctrl && key==86) || (!ctrl && text!="" && key!=13 && key!=9)){
+            var input=text;if(ctrl){input=gui.paste();}
+            if(self.replace){next="";}
+            next=Clean(next+input,limit);
+        }else{return;}
+        self.replace=false;
+        if(self.focus=="search"){self.ChangeFilter(self.repo.category,next);}
+        else if(self.focus=="ref"){self.mergeRef=next;}else{self.message=next;}
+    }
+    pub fn Key(key:int64,ctrl:bool,shift:bool,text:string){
         if(self.Busy()){return;}
-        if(v.wheel!=0){
-            if(v.target.StartsWith("git:file")){self.fileOffset=Math.Imax(0,self.fileOffset-v.wheel*3) as int32;}
-            else{self.offset=Math.Imax(0,self.offset-v.wheel*3) as int32;}
+        if(key==27){
+            if(self.confirm!=""){self.Dialog("cancel");return;}
+            if(self.focus=="search" && self.repo.query!=""){self.ChangeFilter(self.repo.category,"");}
+            self.focus="";self.replace=false;return;
+        }
+        if(self.confirm!=""){
+            if(key==9){if(self.focus=="confirm"){self.focus="";}else{self.focus="confirm";}return;}
+            if(key==13 && !ctrl && self.focus=="confirm"){self.Dialog("confirm");return;}
+            if(self.focus=="ref"){self.EditField(key,ctrl,text);}return;
+        }
+        if(self.focus=="result"){self.EditorKey(key,ctrl,shift,text);return;}
+        if(ctrl && key==70){self.Command("search");return;}
+        if(ctrl && key==13){self.Command("commit");return;}
+        if(key==116){self.Command("refresh");return;}
+        if(key==9){
+            if(self.focus=="message"){self.focus="files";}else{self.focus="message";}
+            self.replace=false;return;
+        }
+        if(self.focus=="search" && (key==13 || key==40)){
+            if(self.repo.visible.Len()>0){self.Command("file:0");}return;
+        }
+        if(self.focus=="message" || self.focus=="search"){
+            self.EditField(key,ctrl,text);return;
+        }
+        if(ctrl){return;}
+        if(key==38 || key==40){
+            if(self.history){
+                const n=ArraySize(self.commits);if(n<1){return;}
+                if(key==38){self.revision=Math.Imax(0,self.revision-1) as int32;}
+                else{self.revision=Math.Imin(n-1,self.revision+1) as int32;}
+                if(self.revision<self.historyOffset){self.historyOffset=self.revision;}
+                if(self.revision>=self.historyOffset+self.logRows){self.historyOffset=self.revision-self.logRows+1;}
+            }else{
+                var target=self.repo.selected+1;
+                if(key==38){target=Math.Imax(0,self.repo.selected-1) as int32;}
+                if(target!=self.repo.selected && target<self.repo.visible.Len()){self.Command("file:"+ToString(target));}
+            }
+            return;
+        }
+        if(self.history){return;}
+        if(key==32){
+            if(self.scope=="working"){self.Command("stage");}
+            else if(self.scope=="staged"){self.Command("unstage");}
+        }else if(key==33 || key==34){
+            var move:int64=1;if(key==33){move= -1;}
+            if(self.scope=="conflict"){self.ScrollMerge(move*self.page);}else{self.patch.Scroll(move*self.patchRows,self.patchRows);}
+        }else if(key==37){self.Command("prev");}else if(key==39){self.Command("next");}
+    }
+    pub fn Input(v:gui.Ui){
+        if(self.Busy() || v.width<720 || v.height<400){return;}
+        self.Size(v.width,v.height);
+        if(v.wheel!=0 && self.confirm=="merge"){
+            self.branchOffset=Math.Imax(0,Math.Imin(self.branchOffset-v.wheel*2,self.repo.branches.Len()-4)) as int32;
+        }
+        if(v.wheel!=0 && self.confirm==""){
+            if(v.host.x<SideWidth(v.width)){self.repo.Scroll(-v.wheel*3,self.fileRows);}
+            else if(self.history){self.ScrollLog(-v.wheel*2);}
+            else if(self.scope=="conflict"){self.ScrollMerge(-v.wheel*3);}
+            else if(pointer.Pressed(v,16)){self.patch.Pan(-v.wheel*5,8);}
+            else{self.patch.Scroll(-v.wheel*3,self.patchRows);}
         }
         if(v.key==513){
-            const id=v.target;
-            if(id.StartsWith("git:file:")){self.FileAt(ParseI32(id.Substr(9,id.Len()-9)));return;}
-            if(id=="git:refresh"){self.Start("Status","","");return;}
-            if(id=="git:fetch"){self.Start("Fetch","","");return;}
-            if(id=="git:commit" && self.message.Trim()!=""){self.Start("Commit","","");return;}
-            if(id=="git:merge" && self.mergeRef.Trim()!=""){self.Start("Merge","","");return;}
-            if(id=="git:push"){
-                if(self.confirm=="push"){self.confirm="";self.Start("Push","","");}
-                else{self.confirm="push";}
-                return;
-            }
-            self.confirm="";
-            if(id=="git:apply"){self.Apply();return;}
-            if(id=="git:ours"){self.side="ours";return;}
-            if(id=="git:theirs"){self.side="theirs";return;}
-            if(id=="git:edit"){
-                self.side="result";self.focus="result";
-                const row=Math.Imin(self.result.lines.Len()-1,Math.Imax(0,self.offset+(v.host.y-144)/20)) as int32;
-                self.result.Select(self.result.starts.Get(row),self.result.starts.Get(row));
-                return;
-            }
-            if(id=="git:hunk-ours" || id=="git:hunk-theirs"){
-                if(!ResolveHunk(self.result,self.result.Row(self.result.caret),id=="git:hunk-ours")){
-                    self.status="Select a conflict in the result first";
-                }else{self.status="Conflict block updated";self.side="result";}
-                return;
-            }
-            if(id=="git:message" || id=="git:ref"){self.focus=id;return;}
-            if(id.StartsWith("git:cell:")){
-                const parts=id.Split(":");
-                if(parts.Len()==4){
-                    const rows=Json.Get(self.preview,"cells");const i=ParseI32(parts.Get(3));
-                    if(i>=0 && i<ArraySize(rows)){
-                        const key=Field(At(rows,i),"id");const choice=parts.Get(2);
-                        self.picked.Set(key,choice);
-                        Json.Put(self.selections,key,Json.FromString(choice));
-                        self.side="result";
-                    }
-                }
-                return;
-            }
+            if(v.target=="git:edit" && self.confirm==""){self.MergeClick(v);return;}
+            if(v.target.StartsWith("git:")){self.Command(v.target.Substr(4,v.target.Len()-4));}
+            else if(self.confirm==""){self.focus="";self.replace=false;}
+            return;
         }
-        if(self.focus=="result" && Field(self.preview,"kind")=="text"){
-            if(v.ctrl && v.key==65){self.result.Edit("all",false,1);}
-            else if(v.key==8){self.result.Edit("backspace",false,1);}
-            else if(v.key==46){self.result.Edit("delete",false,1);}
-            else if(v.key==13){self.result.Edit("enter",false,1);}
-            else if(v.key==37){self.result.Edit("left",pointer.Pressed(v,16),1);}
-            else if(v.key==38){self.result.Edit("up",pointer.Pressed(v,16),1);}
-            else if(v.key==39){self.result.Edit("right",pointer.Pressed(v,16),1);}
-            else if(v.key==40){self.result.Edit("down",pointer.Pressed(v,16),1);}
-            else if(v.text!="" && !v.ctrl){self.result.Insert(v.text);}
-        }else if(self.focus=="git:message" || self.focus=="git:ref"){
-            var text=self.message;
-            if(self.focus=="git:ref"){text=self.mergeRef;}
-            if(v.key==8 && text!=""){text=text.Substr(0,text.Len()-1);}
-            else if(v.text!="" && !v.ctrl && text.Len()<1000){text+=v.text;}
-            if(self.focus=="git:ref"){self.mergeRef=text;}else{self.message=text;}
-        }
+        if(v.key>0 && v.key<512 || v.text!=""){self.Key(v.key,v.ctrl,pointer.Pressed(v,16),v.text);}
     }
 }
-
 pub fn New()->View{
-    return new View{project:"",engine:"",status:"",path:"",focus:"",message:"",mergeRef:"",confirm:"",
-        report:Json.Object(),preview:Json.Object(),selections:Json.Object(),picked:Map.New(),result:buffer.New("", ""),
-        original:List.New(),incoming:List.New(),offset:0,fileOffset:0,side:"result",jobs:List.New()};
+    return new View{project:"",engine:"",zh:false,tw:false,repo:changes.New(),patch:changes.Empty(),scope:"",
+        focus:"",message:"",mergeRef:"",replace:false,confirm:"",resume:"",closing:false,history:false,
+        commits:Json.Array(),revision:0,historyOffset:0,status:"",error:"",lastAction:"",providerIndex:0,branchOffset:0,
+        preview:Json.Object(),selections:Json.Object(),picked:Map.New(),side:"result",result:buffer.New("",""),
+        original:List.New(),incoming:List.New(),offset:0,jobs:List.New(),widths:metrics.New(),
+        fileRows:10,page:20,patchRows:20,logRows:10};
 }
-
-fn Pane(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,title:string){
-    gui.box(v,x,y,w,h,PANEL);
-    gui.label(v,x+10,y+4,w-20,title,TEXT,PANEL);
-}
-
-fn Lines(v:gui.Ui,lines:List<string>,first:int32,x:int64,y:int64,w:int64,count:int32){
-    for line in 0..count{
-        const at=first+line;
-        if(at>=lines.Len()){break;}
-        gui.label(v,x+6,y+line*20,w-12,ToString(at+1)+"  "+lines.Get(at),TEXT,PANEL);
-    }
-}
-
 fn Wave(v:gui.Ui,track:json,x:int64,y:int64,w:int64,height:int64){
     if(Json.Type(track)!="object"){return;}
     const channels=Json.Get(track,"peaks");
@@ -281,98 +553,539 @@ fn Wave(v:gui.Ui,track:json,x:int64,y:int64,w:int64,height:int64){
     }
 }
 
-pub fn Draw(s:View,v:gui.Ui,zh:bool){
-    gui.begin(v);
-    gui.box(v,0,0,v.width,v.height,BG);
-    if(v.width<720 || v.height<400){gui.label(v,16,16,v.width-32,language.Pick(zh,"请扩大 Git 窗口","Enlarge the Git window"),TEXT,BG);gui.present(v);return;}
-    const sidebar:int64=200;
-    const start=sidebar+14;const width=(v.width-start-22)/3;
-    const top:int64=111;const height=v.height-top-56;
-    gui.button(v,"git:refresh",14,10,126,language.Pick(zh,"刷新","Refresh"),TEXT,CTA);
-    gui.button(v,"git:fetch",147,10,104,language.Pick(zh,"获取","Fetch"),TEXT,CTA);
-    gui.button(v,"git:push",258,10,136,language.Pick(zh,"推送","Push"),TEXT,CTA);
-    if(s.confirm=="push"){gui.label(v,408,10,v.width-426,language.Pick(zh,"再次点击推送以确认","Click Push again to confirm"),0xffcb84,BG);}
-    const input=(v.width-70)/2;
-    var msg=language.Pick(zh,"提交说明","Commit message");
-    var ref=language.Pick(zh,"合并分支或提交","Branch or commit to merge");
-    if(s.message!=""){msg=s.message;}
-    if(s.mergeRef!=""){ref=s.mergeRef;}
-    gui.button(v,"git:message",14,50,input-104,msg,TEXT,PANEL);
-    gui.button(v,"git:commit",input-82,50,94,language.Pick(zh,"提交","Commit"),TEXT,CTA);
-    gui.button(v,"git:ref",input+25,50,input-104,ref,TEXT,PANEL);
-    gui.button(v,"git:merge",input*2-71,50,94,language.Pick(zh,"合并","Merge"),TEXT,CTA);
-    gui.label(v,14,88,v.width-28,s.project,TEXT,BG);
-    const files=Json.Get(s.report,"paths");const count=(height/24) as int32;
-    Pane(v,10,top,sidebar-8,height,language.Pick(zh,"文件","Files"));
-    gui.hit(v,"git:files",10,top,sidebar-8,height);
-    for index in 0..count-1{
-        const at=s.fileOffset+index;
-        if(at>=ArraySize(files)){break;}
-        const row=At(files,at);const path=Field(row,"path");
-        var bg=PANEL;if(path==s.path){bg=CTA;}
-        gui.button(v,"git:file:"+ToString(at),14,top+28+index*24,sidebar-16,Field(row,"state")+" "+path,TEXT,bg);
+fn Label(v:gui.Ui,x:int64,y:int64,w:int64,h:int64,value:string,ink:int64,bg:int64){
+    if(w<4 || value==""){return;}
+    gui.label_sized(v,x,y,Math.Imin(w,2048),h,value,ink,bg);
+}
+fn Width(s:View,value:string,height:int64)->int64{
+    var total:int64=0;
+    for i in 0..value.Len(){total+=s.widths.Advance(value.Substr(i as int32,1));}
+    return (total*height+768)/1536;
+}
+fn Center(s:View,v:gui.Ui,x:int64,y:int64,w:int64,h:int64,value:string,ink:int64,bg:int64){
+    const pad=Math.Imax(0,(w-Width(s,value,h))/2-3);
+    Label(v,x+pad,y,w-pad,h,value,ink,bg);
+}
+fn Button(s:View,v:gui.Ui,id:string,x:int64,y:int64,w:int64,title:string,active:bool,primary:bool,under:int64){
+    const enabled=active && !s.Busy();var fill:int64=0x2b3544;var ink=TEXT;
+    if(primary){fill=CTA;}
+    if(!enabled){fill=PANEL;ink=MUTE;}
+    else if(chrome.Over(v,x,y,w,32)){
+        fill=0x3c4a60;if(primary){fill=0x2d7fd2;}
     }
-    const mid=start+width+4;const right=mid+width+4;
-    Pane(v,start,top,width,height,language.Pick(zh,"我的","Mine"));
-    Pane(v,mid,top,width,height,language.Pick(zh,"结果","Result"));
-    Pane(v,right,top,width,height,language.Pick(zh,"传入","Incoming"));
-    gui.hit(v,"git:panes",start,top,width*3+8,height);
+    chrome.Fill(v,x,y,w,32,6,fill,under,false);
+    Center(s,v,x+2,y+6,w-4,20,title,ink,fill);
+    if(enabled){gui.hit(v,"git:"+id,x,y,w,32);}
+}
+fn Entry(s:View,v:gui.Ui,id:string,x:int64,y:int64,w:int64,value:string,hint:string,under:int64){
+    const focus=s.focus==id;
+    var border=LINE;if(focus){border=BLUE;}
+    chrome.Fill(v,x,y,w,34,6,border,under,false);
+    chrome.Fill(v,x+1,y+1,w-2,32,5,FIELD,border,false);
+    var shown=value;var ink=TEXT;var fill=FIELD;
+    if(value==""){shown=hint;ink=MUTE;}
+    else if(focus && s.replace){fill=ACTIVE;gui.box(v,x+5,y+5,w-10,24,fill);}
+    var caret:int64=0;
+    if(focus && value!=""){
+        var start=value.Len();
+        while(start>0){
+            const advance=(s.widths.Advance(value.Substr(start-1,1))*20+768)/1536;
+            if(caret+advance>w-25){break;}
+            caret+=advance;start-=1;
+        }
+        shown=value.Substr(start,value.Len()-start);
+    }
+    Label(v,x+8,y+7,w-15,20,shown,ink,fill);
+    if(focus && !s.replace){gui.box(v,x+10+caret,y+8,1,18,BLUE);}
+    gui.hit(v,"git:"+id,x,y,w,34);
+}
+fn Scrollbar(v:gui.Ui,x:int64,y:int64,h:int64,total:int32,first:int32,rows:int32){
+    if(total<=rows || rows<=0 || h<=20){return;}
+    const size=Math.Imax(14,h*rows/total);
+    gui.box(v,x,y+(h-size)*first/(total-rows),3,size,0x55677c);
+}
+fn Branch(v:gui.Ui,x:int64,y:int64,ink:int64,under:int64){
+    gui.box(v,x+3,y+4,2,19,ink);
+    gui.line(v,x+3,y+17,x+16,y+11,ink);gui.line(v,x+3,y+18,x+16,y+12,ink);
+    gui.box(v,x+15,y+6,2,6,ink);
+    for k in 0..3{
+        var a=x;var b=y;
+        if(k==1){b+=19;}else if(k==2){a+=12;b+=1;}
+        chrome.Fill(v,a,b,8,8,4,ink,under,false);chrome.Fill(v,a+2,b+2,4,4,2,under,ink,false);
+    }
+}
+fn Header(s:View,v:gui.Ui){
+    gui.box(v,0,0,v.width,60,RAIL);gui.box(v,0,59,v.width,1,LINE);
+    Branch(v,20,16,BLUE,RAIL);
+    Label(v,52,17,162,24,s.T("版本控制","版本控制","Version control"),TEXT,RAIL);
+    var right=v.width-16;
+    for action in ["refresh","push","fetch","merge"]{
+        if(action!="refresh" && !s.repo.Supports(action)){continue;}
+        var title=s.T("刷新","重新整理","Refresh");
+        if(action=="merge"){title=s.T("合并…","合併…","Merge…");}
+        else if(action=="push"){title=s.T("推送…","推送…","Push…");}
+        else if(action=="fetch"){title=s.T("获取…","擷取…","Fetch…");}
+        const w=Math.Imax(72,Width(s,title,20)+28);
+        right-=w;
+        var on=!s.Busy();if(action!="refresh"){on=s.Enabled(action);}
+        Button(s,v,action,right,13,w,title,on,false,RAIL);
+        right-=8;
+    }
+    if(!s.repo.initialized){return;}
+    var x:int64=204;
+    gui.box(v,x,17,1,25,LINE);x+=15;
+    if(right-x>150){
+        const size=Math.Imin(125,Width(s,s.repo.name,19)+22);
+        chrome.Fill(v,x,16,size,26,6,0x283747,RAIL,false);
+        Center(s,v,x,19,size,19,s.repo.name,BLUE,0x283747);x+=size+12;
+    }
+    const branch=s.repo.branch;const w=Math.Imin(right-x-6,Math.Imin(340,16+Width(s,branch,22)));
+    Label(v,x,18,w,22,branch,TEXT,RAIL);x+=w+8;
+    if(s.repo.head!="" && right-x>=98){
+        Label(v,x,20,90,18,changes.Short(s.repo.head),DIM,RAIL);x+=95;
+    }
+    if(s.repo.upstream!="" && right-x>140){
+        var info=s.repo.upstream;
+        if(s.repo.ahead>0 || s.repo.behind>0){info+="     ↑ "+ToString(s.repo.ahead)+"    ↓ "+ToString(s.repo.behind);}
+        Label(v,x,20,right-x-4,18,info,DIM,RAIL);
+    }
+}
+fn Category(s:View,category:string)->string{
+    if(category=="staged"){return s.T("已暂存","已暫存","Staged");}
+    if(category=="working"){return s.T("未暂存","未暫存","Unstaged");}
+    if(category=="conflicts"){return s.T("冲突","衝突","Conflicts");}
+    return s.T("全部","全部","All");
+}
+fn Badge(s:View,v:gui.Ui,x:int64,y:int64,item:changes.Change,bg:int64){
+    var ink=GOLD;var fill:int64=0x423525;var mark=item.state.Trim();
+    if(item.conflict){ink=RED;fill=0x502a34;mark="!";}
+    else if(item.modified && item.staged){ink=BLUE;fill=0x213f5f;mark="±";}
+    else if(mark.Contains("D")){ink=RED;fill=0x502a34;mark="D";}
+    else if(mark=="??" || mark=="A"){ink=GREEN;fill=0x1d423e;mark="+";}
+    chrome.Fill(v,x,y,26,26,6,fill,bg,false);
+    Center(s,v,x+1,y+2,24,21,mark,ink,fill);
+}
+fn Sidebar(s:View,v:gui.Ui,w:int64){
+    gui.box(v,0,60,w,v.height-60-BOTTOM,RAIL);gui.box(v,w,60,1,v.height-60-BOTTOM,LINE);
+    const span=(w-24)/2;
+    var x:int64=12;
+    for tab in ["changes","history"]{
+        if(tab=="history" && !s.repo.Supports("history")){continue;}
+        var name=s.T("改动","變更","Changes")+"  "+ToString(s.repo.files.Len());
+        if(tab=="history"){name=s.T("历史","歷程","History");}
+        var color=DIM;
+        if((tab=="history")==s.history){color=BLUE;gui.box(v,x,101,span,2,BLUE);}
+        Center(s,v,x,70,span,22,name,color,RAIL);gui.hit(v,"git:"+tab,x,61,span,42);
+        x+=span;
+    }
+    Entry(s,v,"search",12,110,w-24,s.repo.query,s.T("筛选文件    Ctrl+F","篩選檔案    Ctrl+F","Filter files    Ctrl+F"),RAIL);
+    if(s.repo.query!=""){
+        gui.box(v,w-46,113,30,28,FIELD);
+        Center(s,v,w-46,116,30,20,"×",DIM,FIELD);gui.hit(v,"git:clear",w-46,111,32,32);
+    }
+    var count:int64=3;if(s.repo.conflicts>0 || s.repo.category=="conflicts"){count=4;}
+    const room=w-24;var slot=room/count;x=12;
+    for key in ["all","working","staged","conflicts"]{
+        if(key=="conflicts" && count<4){continue;}
+        var label=Category(s,key);
+        if(slot<80 && !s.zh){if(key=="conflicts"){label="! "+ToString(s.repo.conflicts);}else if(key=="working"){label="Edits";}}
+        if(slot>=107 || (s.zh && slot>=78)){label+=" "+ToString(s.repo.CountFor(key));}
+        var fill=RAIL;var ink=DIM;
+        if(key=="conflicts"){ink=RED;}
+        if(s.repo.category==key){fill=ACTIVE;ink=TEXT;}
+        else if(chrome.Over(v,x,150,slot,27)){fill=HOVER;}
+        chrome.Fill(v,x,150,slot-2,27,5,fill,RAIL,false);Center(s,v,x+1,154,slot-4,18,label,ink,fill);
+        gui.hit(v,"git:filter:"+key,x,150,slot-2,27);x+=slot;
+    }
+    gui.box(v,0,FILE_TOP-3,w,1,LINE);
+    const total=s.repo.visible.Len();
+    if(total==0){
+        var notice=s.T("没有匹配的文件","沒有符合的檔案","No matching files");
+        if(s.repo.files.Len()==0){notice=s.T("工作区干净","工作區乾淨","Working tree clean");}
+        Center(s,v,14,FILE_TOP+15,w-28,20,notice,DIM,RAIL);
+    }
+    for i in 0..s.fileRows{
+        const n=s.repo.first+i;if(n>=total){break;}
+        const item=s.repo.files.Get(s.repo.visible.Get(n));
+        const y=FILE_TOP+i*FILE_H;
+        var bg=RAIL;
+        if(n==s.repo.selected && !s.history){bg=ACTIVE;gui.box(v,0,y,3,FILE_H-1,BLUE);}
+        else if(chrome.Over(v,0,y,w,FILE_H)){bg=HOVER;}
+        gui.box(v,3,y,w-4,FILE_H-1,bg);
+        Badge(s,v,14,y+11,item,bg);
+        var sub=item.parent;if(sub==""){sub="/";}
+        Label(v,50,y+3,w-92,21,item.file,TEXT,bg);
+        Label(v,50,y+25,w-61,17,sub,DIM,bg);
+        if(item.staged){gui.draw_icon(v,w-35,y+9,20,"check",GREEN);}
+        if(item.modified){chrome.Fill(v,w-26,y+28,6,6,3,GOLD,bg,false);}
+        gui.hit(v,"git:file:"+ToString(n),0,y,w-4,FILE_H-1);
+    }
+    Scrollbar(v,w-4,FILE_TOP,s.fileRows*FILE_H,total,s.repo.first,s.fileRows);
+    const bottom=v.height-BOTTOM-124;
+    gui.box(v,0,bottom,w,1,LINE);
+    var note=ToString(s.repo.staged)+s.T(" 个文件已暂存"," 個檔案已暫存"," staged");
+    var ink=GREEN;
+    if(s.repo.conflicts>0){note=ToString(s.repo.conflicts)+s.T(" 个冲突待解决"," 個衝突待解決"," unresolved conflicts");ink=RED;}
+    else if(s.repo.merging){note=s.T("正在合并","正在合併","Merge in progress");ink=GOLD;}
+    else if(s.repo.staged==0){note=s.T("选择文件并暂存改动","選擇檔案並暫存變更","Stage files to commit");ink=DIM;}
+    Label(v,12,bottom+6,w-24,19,note,ink,RAIL);
+    Entry(s,v,"message",12,bottom+32,w-24,s.message,s.T("提交说明","提交訊息","Commit message"),RAIL);
+    var label=s.T("提交…","提交…","Commit…");
+    if(w>=295){label+="      Ctrl+Enter";}
+    Button(s,v,"commit",12,bottom+78,w-24,label,s.Enabled("commit"),true,RAIL);
+}
+fn Info(s:View,v:gui.Ui,x:int64,y:int64,w:int64,title:string,body:string,ink:int64){
+    Center(s,v,x+6,y,w-12,24,title,ink,BG);
+    Center(s,v,x+6,y+36,w-12,20,body,DIM,BG);
+}
+fn TopFile(s:View,v:gui.Ui,x:int64,w:int64){
+    const file=s.repo.Path();var available=w-40;
+    if(s.scope!="conflict"){
+        var action="stage";var title=s.T("暂存文件","暫存檔案","Stage file");
+        if(s.scope=="staged"){action="unstage";title=s.T("取消暂存","取消暫存","Unstage file");}
+        if(s.repo.Supports(action)){
+            const width=Math.Imax(112,Width(s,title,20)+30);
+            Button(s,v,action,v.width-16-width,76,width,title,s.Enabled(action),true,BG);
+            available-=width+12;
+        }
+    }
+    Label(v,x+16,67,available,23,changes.Leaf(file),TEXT,BG);
+    Label(v,x+16,93,available,17,file,DIM,BG);
+    gui.box(v,x,DIFF_TOP-1,w,1,LINE);
+}
+fn PatchBar(s:View,v:gui.Ui,x:int64,w:int64){
+    var start=x+14;
+    for scope in ["working","staged"]{
+        if(!s.repo.Can("diff",scope)){continue;}
+        const label=Category(s,scope);
+        const span=Math.Imax(84,Width(s,label,20)+20);
+        var fill=BG;var ink=DIM;
+        if(scope==s.scope){fill=ACTIVE;ink=BLUE;}
+        chrome.Fill(v,start,121,span,30,6,fill,BG,false);
+        Center(s,v,start,126,span,20,label,ink,fill);
+        gui.hit(v,"git:"+scope,start,121,span,30);
+        start+=span+6;
+    }
+    if(s.patch.ready && !s.patch.binary){
+        const next=v.width-92;
+        var stats=start+10;
+        if(s.patch.hunks.Len()>1){
+            Button(s,v,"prev",next,120,34,"↑",true,false,BG);
+            Button(s,v,"next",next+40,120,34,"↓",true,false,BG);
+        }
+        if(stats+112<next || s.patch.hunks.Len()<=1){
+            Label(v,stats,126,64,20,"+"+ToString(s.patch.added),GREEN,BG);
+            Label(v,stats+64,126,64,20,"−"+ToString(s.patch.removed),RED,BG);
+        }
+        if(s.patch.truncated && w>=570){Label(v,stats+128,126,160,20,s.T("部分差异","部分差異","Partial diff"),GOLD,BG);}
+    }
+}
+fn Diff(s:View,v:gui.Ui,x:int64,w:int64){
+    PatchBar(s,v,x,w);
+    if(!s.patch.ready || s.patch.binary || s.patch.lines.Len()==0){
+        var title=s.T("没有文本差异","沒有文字差異","No text changes");var body="";
+        if(!s.patch.ready && s.Busy()){title=s.T("读取差异…","讀取差異…","Loading diff…");}
+        if(!s.patch.ready && !s.Busy()){title=s.T("无法预览差异","無法預覽差異","No diff available");}
+        if(s.patch.binary){title=s.T("二进制文件","二進位檔案","Binary file");body=s.T("只能预览文本改动","僅能預覽文字變更","Only text changes can be previewed.");}
+        Info(s,v,x,v.height/2-26,w,title,body,DIM);return;
+    }
+    for i in 0..s.patchRows{
+        const n=s.patch.first+i;if(n>=s.patch.lines.Len()){break;}
+        const line=s.patch.lines.Get(n);
+        const y=DIFF_TOP+ROW*i;
+        var fill=BG;var ink=TEXT;var mark="";
+        if(line.kind=="add"){fill=0x15362f;ink=0xa8efd1;mark="+";}
+        else if(line.kind=="del"){fill=0x40232d;ink=0xffb2b9;mark="−";}
+        else if(line.kind=="hunk"){
+            fill=0x1d3048;ink=BLUE;
+            if(s.patch.atHunk>=0 && s.patch.hunks.Get(s.patch.atHunk)==n){fill=0x28507c;ink=TEXT;}
+        }
+        else if(line.kind=="meta"){ink=DIM;}
+        if(fill!=BG){gui.box(v,x,y,w-4,ROW,fill);}
+        if(line.left>=0){Label(v,x+6,y+3,45,18,ToString(line.left),DIM,fill);}
+        if(line.right>=0){Label(v,x+55,y+3,45,18,ToString(line.right),DIM,fill);}
+        if(mark!=""){Label(v,x+108,y+2,20,20,mark,ink,fill);}
+        var text=line.text;
+        if(s.patch.column>0 && line.kind!="hunk"){
+            const first=Math.Imin(s.patch.column,text.Len()) as int32;
+            text=text.Substr(first,text.Len()-first);
+        }
+        Label(v,x+130,y+1,w-149,22,Clean(text,640),ink,fill);
+    }
+    gui.box(v,x+102,DIFF_TOP,1,s.patchRows*ROW,LINE);
+    Scrollbar(v,v.width-5,DIFF_TOP,s.patchRows*ROW,s.patch.lines.Len(),s.patch.first,s.patchRows);
+}
+
+fn CommitLog(s:View,v:gui.Ui,x:int64,w:int64){
+    const count=ArraySize(s.commits);
+    Label(v,x+18,76,w-214,23,s.T("最近提交","最新提交","Recent commits")+"     "+ToString(count),TEXT,BG);
+    if(count>0){
+        Button(s,v,"copy",v.width-158,72,142,s.T("复制提交 ID","複製提交 ID","Copy commit ID"),true,false,BG);
+    }
+    gui.box(v,x,116,w,1,LINE);
+    for i in 0..s.logRows{
+        const n=s.historyOffset+i;if(n>=count){break;}
+        const entry=At(s.commits,n);const top=118+i*68;
+        var bg=BG;if(n==s.revision){bg=ACTIVE;}else if(chrome.Over(v,x,top,w,66)){bg=HOVER;}
+        gui.box(v,x,top,w-5,67,bg);
+        gui.box(v,x+26,top,2,68,LINE);
+        chrome.Fill(v,x+20,top+14,14,14,7,BLUE,bg,false);
+        chrome.Fill(v,x+23,top+17,8,8,4,bg,BLUE,false);
+        Label(v,x+44,top+9,w-164,22,Field(entry,"subject"),TEXT,bg);
+        Label(v,v.width-102,top+10,93,20,changes.Short(Field(entry,"id")),BLUE,bg);
+        const date=Field(entry,"date").Replace("T"," ");
+        Label(v,x+44,top+36,w-64,18,Field(entry,"author")+"      "+date.Substr(0,Math.Imin(16,date.Len()) as int32),DIM,bg);
+        gui.hit(v,"git:revision:"+ToString(n),x,top,w-6,67);
+    }
+    Scrollbar(v,v.width-5,118,s.logRows*68,count,s.historyOffset,s.logRows);
+}
+fn MergeLines(s:View,v:gui.Ui,lines:List<string>,x:int64,w:int64,editing:bool){
+    const cursor=s.result.Row(s.result.caret);
+    for i in 0..s.page{
+        const index=s.offset+i;if(index>=lines.Len()){break;}
+        const line=lines.Get(index);const y=DIFF_TOP+ROW*i;
+        var fill=BG;var color=TEXT;
+        if(line.StartsWith("<<<<<<< ") || line.StartsWith(">>>>>>> ") || line=="=======" || line.StartsWith("||||||| ")){
+            fill=0x422e23;color=GOLD;
+        }
+        if(editing && cursor==index){fill=ACTIVE;}
+        if(fill!=BG){gui.box(v,x,y,w-1,ROW,fill);}
+        Label(v,x+6,y+3,38,18,ToString(index+1),DIM,fill);
+        const content=line.Replace("\t","    ");
+        var first:int32=0;var caret:int64=0;
+        if(editing && cursor==index){
+            const column=(s.result.caret-s.result.starts.Get(index)) as int32;
+            const left=line.Substr(0,column).Replace("\t","    ");first=left.Len();
+            while(first>0){
+                const step=(s.widths.Advance(left.Substr(first-1,1))+32)/64;
+                if(caret+step>w-68){break;}
+                caret+=step;first-=1;
+            }
+        }
+        Label(v,x+48,y,w-52,24,Clean(content.Substr(first,content.Len()-first),512),color,fill);
+        if(editing && cursor==index && s.focus=="result"){gui.box(v,x+52+caret,y+2,1,20,BLUE);}
+    }
+}
+fn Conflict(s:View,v:gui.Ui,x:int64,w:int64){
     const kind=Field(s.preview,"kind");
-    const content=top+33;
-    const rows=((height-37)/20) as int32;
+    if(kind==""){
+        var title=s.T("读取冲突…","讀取衝突…","Loading conflict…");
+        if(!s.Busy()){title=s.T("无法预览冲突","無法預覽衝突","Conflict preview unavailable");}
+        Info(s,v,x,v.height/2,w,title,"",DIM);return;
+    }
+    const width=w/3;const mid=x+width;const right=mid+width;
+    const y=DIFF_TOP;const h=s.page*ROW;
+    gui.box(v,mid-1,y,1,h,LINE);gui.box(v,right-1,y,1,h,LINE);
+    for i in 0..3{
+        var id="ours";var name=s.T("我的","我的","Mine");
+        if(i==1){id="result";name=s.T("结果","結果","Result");}
+        else if(i==2){id="theirs";name=s.T("传入","傳入","Incoming");}
+        const left=x+width*i;
+        var ink=DIM;if(id==s.side){ink=BLUE;gui.box(v,left+2,y-3,width-4,2,BLUE);}
+        if(s.Deletes(id)){name+=s.T(" · 删除"," · 刪除"," · Delete");ink=RED;}
+        Center(s,v,left+4,y-35,width-8,22,name,ink,BG);
+        gui.hit(v,"git:"+id,left+2,y-37,width-4,36);
+    }
     if(kind=="text"){
-        Lines(v,s.original,s.offset,start,content,width,rows);
-        Lines(v,s.incoming,s.offset,right,content,width,rows);
-        if(s.side=="ours"){Lines(v,s.original,s.offset,mid,content,width,rows);}
-        else if(s.side=="theirs"){Lines(v,s.incoming,s.offset,mid,content,width,rows);}
-        else{Lines(v,s.result.lines,s.offset,mid,content,width,rows);}
-        gui.hit(v,"git:edit",mid,content,width,height-41);
+        MergeLines(s,v,s.original,x,width,false);MergeLines(s,v,s.incoming,right,width,false);
+        if(s.side=="ours"){MergeLines(s,v,s.original,mid,width,false);}
+        else if(s.side=="theirs"){MergeLines(s,v,s.incoming,mid,width,false);}
+        else{MergeLines(s,v,s.result.lines,mid,width,true);}
+        gui.hit(v,"git:edit",mid,y,width,h);
     }else if(kind=="audio"){
         const tracks=Json.Get(s.preview,"tracks");
-        Wave(v,Json.Get(tracks,"2"),start+10,content,width-20,height-43);
-        Wave(v,Json.Get(tracks,"3"),right+10,content,width-20,height-43);
-        if(s.side=="ours"){Wave(v,Json.Get(tracks,"2"),mid+10,content,width-20,height-43);}
-        if(s.side=="theirs"){Wave(v,Json.Get(tracks,"3"),mid+10,content,width-20,height-43);}
+        Wave(v,Json.Get(tracks,"2"),x+10,y,width-20,h);
+        Wave(v,Json.Get(tracks,"3"),right+10,y,width-20,h);
+        if(s.side=="ours"){Wave(v,Json.Get(tracks,"2"),mid+10,y,width-20,h);}
+        if(s.side=="theirs"){Wave(v,Json.Get(tracks,"3"),mid+10,y,width-20,h);}
     }else if(kind=="art"){
         const images=Json.Get(s.preview,"images");const a=Field(images,"2");const b=Field(images,"3");
-        if(a!=""){gui.picture(v,a,start+4,content,width-8,height-43);}
-        if(b!=""){gui.picture(v,b,right+4,content,width-8,height-43);}
-        if(s.side=="ours" && a!=""){gui.picture(v,a,mid+4,content,width-8,height-43);}
-        if(s.side=="theirs" && b!=""){gui.picture(v,b,mid+4,content,width-8,height-43);}
+        if(a!=""){gui.picture(v,a,x+4,y,width-8,h);}
+        if(b!=""){gui.picture(v,b,right+4,y,width-8,h);}
+        if(s.side=="ours" && a!=""){gui.picture(v,a,mid+4,y,width-8,h);}
+        if(s.side=="theirs" && b!=""){gui.picture(v,b,mid+4,y,width-8,h);}
     }else if(kind=="excel"){
         const cells=Json.Get(s.preview,"cells");
-        for line in 0..rows{
-            const index=s.offset+line;if(index>=ArraySize(cells)){break;}
-            const row=At(cells,index);const y=content+line*20;const key=Field(row,"sheet")+"!"+Field(row,"cell")+"  ";
+        for i in 0..s.page{
+            const index=s.offset+i;if(index>=ArraySize(cells)){break;}
+            const row=At(cells,index);const top=y+i*ROW;const key=Field(row,"sheet")+"!"+Field(row,"cell")+"  ";
             var value=Field(row,"result");const cellId=Field(row,"id");
-            var pick="";if(s.picked.Has(cellId)){pick=s.picked.Get(cellId);}
-            if(pick!=""){value=Field(row,pick);}
-            else if(Field(row,"choice")=="conflict"){value=language.Pick(zh,"选择单元格版本","Choose cell version");}
+            if(s.picked.Has(cellId)){value=Field(row,s.picked.Get(cellId));}
+            else if(Field(row,"choice")=="conflict"){value=s.T("选择单元格版本","選擇儲存格版本","Choose cell version");}
             if(s.side!="result"){value=Field(row,s.side);}
-            gui.button(v,"git:cell:ours:"+ToString(index),start+3,y,width-6,key+Field(row,"ours"),TEXT,PANEL);
-            gui.label(v,mid+6,y,width-12,key+value,TEXT,PANEL);
-            gui.button(v,"git:cell:theirs:"+ToString(index),right+3,y,width-6,key+Field(row,"theirs"),TEXT,PANEL);
+            gui.button_sized(v,"git:cell:ours:"+ToString(index),x+3,top,width-6,ROW,key+Field(row,"ours"),TEXT,PANEL);
+            Label(v,mid+6,top+2,width-12,20,key+value,TEXT,BG);
+            gui.button_sized(v,"git:cell:theirs:"+ToString(index),right+3,top,width-6,ROW,key+Field(row,"theirs"),TEXT,PANEL);
         }
-    }else if(kind!=""){
+    }else{
         const stages=Json.Get(s.preview,"stages");
-        const ours=Field(Json.Get(stages,"2"),"blob");const theirs=Field(Json.Get(stages,"3"),"blob");
-        gui.label(v,start+9,content,width-18,ours,TEXT,PANEL);
-        gui.label(v,right+9,content,width-18,theirs,TEXT,PANEL);
-        if(s.side=="ours"){gui.label(v,mid+9,content,width-18,ours,TEXT,PANEL);}
-        if(s.side=="theirs"){gui.label(v,mid+9,content,width-18,theirs,TEXT,PANEL);}
+        Label(v,x+9,y+4,width-18,19,Field(Json.Get(stages,"2"),"blob"),TEXT,BG);
+        Label(v,right+9,y+4,width-18,19,Field(Json.Get(stages,"3"),"blob"),TEXT,BG);
+        if(s.side=="result"){Center(s,v,mid+4,y+12,width-8,18,s.T("选择一个版本","選擇一個版本","Choose a version"),GOLD,BG);}
+        else{
+            var label=s.T("使用我的","使用我的","Use mine");
+            if(s.side=="theirs"){label=s.T("使用传入","使用傳入","Use incoming");}
+            Center(s,v,mid+4,y+12,width-8,20,label,BLUE,BG);
+        }
     }
-    const bottom=v.height-46;
-    if(kind!=""){
-        gui.button(v,"git:ours",start,bottom,110,language.Pick(zh,"选择我的","Use mine"),TEXT,CTA);
-        gui.button(v,"git:theirs",right,bottom,120,language.Pick(zh,"选择传入","Use incoming"),TEXT,CTA);
+    const bottom=v.height-BOTTOM-44;
+    if(kind=="text"){
+        const each=Math.Imin(140,(w-194)/2);
+        Button(s,v,"hunk-ours",x+12,bottom,each,s.T("本段用我的","本段用我的","Use mine"),true,false,BG);
+        Button(s,v,"hunk-theirs",x+20+each,bottom,each,s.T("本段用传入","本段用傳入","Use incoming"),true,false,BG);
+        if(w>=850 && !s.Enabled("resolve")){
+            Label(v,x+327,bottom+6,w-515,19,s.T("解决所有标记再暂存","解決所有標記再暫存","Resolve all conflict markers first"),GOLD,BG);
+        }
     }
-    if(s.path!=""){gui.button(v,"git:apply",mid,bottom,132,language.Pick(zh,"暂存结果","Stage result"),TEXT,CTA);}
-    if(kind=="text" && right-mid>=378){
-        gui.button(v,"git:hunk-ours",mid+140,bottom,108,language.Pick(zh,"本段我的","Mine hunk"),TEXT,CTA);
-        gui.button(v,"git:hunk-theirs",mid+256,bottom,116,language.Pick(zh,"本段传入","Their hunk"),TEXT,CTA);
+    var submit=s.T("暂存结果…","暫存結果…","Stage result…");
+    if(s.Deletes(s.side)){submit=s.T("删除并暂存…","刪除並暫存…","Stage deletion…");}
+    Button(s,v,"resolve",v.width-164,bottom,148,submit,s.Enabled("resolve"),true,BG);
+}
+fn Notice(s:View,v:gui.Ui,x:int64,w:int64){
+    const y=v.height/2-78;
+    if(!s.repo.ready){
+        var state=s.T("正在读取项目…","正在讀取專案…","Reading repository…");
+        if(!s.Busy()){state=s.T("无法获取仓库状态","無法讀取儲存庫狀態","Cannot read repository");}
+        Info(s,v,x,y,w,state,s.project,DIM);
+        if(!s.Busy()){Button(s,v,"refresh",x+(w-128)/2,y+88,128,s.T("重试","重試","Retry"),true,true,BG);}
+        return;
     }
-    var summary=s.status;
-    if(summary.Contains("\n")){summary=summary.Split("\n").Get(0);}
-    gui.label(v,12,v.height-22,v.width-24,summary,DIM,BG);
+    if(!s.repo.initialized){
+        Info(s,v,x,y,w,s.T("此项目尚未启用版本控制","專案尚未啟用版本控制","Version control is not set up"),s.project,TEXT);
+        if(s.Enabled("init")){
+            const cx=x+(w-204)/2;
+            const provider=s.repo.providers.Get(s.providerIndex);
+            Button(s,v,"init",cx,y+85,204,s.T("初始化","初始化","Initialize")+"  "+provider+"…",true,true,BG);
+            if(s.repo.providers.Len()>1){Button(s,v,"provider",cx,y+132,204,s.T("切换提供方","切換提供者","Switch provider"),true,false,BG);}
+        }
+        return;
+    }
+    if(s.repo.files.Len()==0){
+        Info(s,v,x,y,w,s.T("没有待提交的改动","沒有待提交的變更","Working tree clean"),s.repo.branch+"   "+changes.Short(s.repo.head),GREEN);
+    }else{
+        Info(s,v,x,y,w,s.T("选择文件以检查改动","選擇檔案以檢查變更","Select a file to review changes"),
+            s.T("可按方向键选择，按空格键切换暂存状态","按方向鍵選擇，按空白鍵切換暫存狀態","Use the arrow keys to select a file. Space toggles staging."),TEXT);
+    }
+    if(s.repo.Supports("history")){
+        Button(s,v,"history",x+(w-170)/2,y+87,170,s.T("查看提交历史","檢視提交歷程","View history"),!s.Busy(),false,BG);
+    }
+}
+fn Caption(s:View,id:string)->string{
+    if(id=="status"){return s.T("刷新","重新整理","Refresh");}
+    if(id=="diff"){return s.T("差异","差異","Diff");}
+    if(id=="history"){return s.T("历史","歷程","History");}
+    if(id=="preview"){return s.T("冲突预览","衝突預覽","Conflict preview");}
+    if(id=="commit"){return s.T("提交","提交","Commit");}
+    if(id=="fetch"){return s.T("获取","擷取","Fetch");}
+    if(id=="merge"){return s.T("合并","合併","Merge");}
+    if(id=="push"){return s.T("推送","推送","Push");}
+    if(id=="init"){return s.T("初始化仓库","初始化儲存庫","Initialize repository");}
+    if(id=="stage"){return s.T("暂存文件","暫存檔案","Stage file");}
+    if(id=="unstage"){return s.T("取消暂存","取消暫存","Unstage file");}
+    if(id=="resolve" && s.Deletes(s.side)){return s.T("删除并暂存","刪除並暫存","Delete and stage");}
+    if(id=="resolve"){return s.T("写入并暂存","寫入並暫存","Write and stage");}
+    if(id=="discard" || id=="leave"){return s.T("放弃编辑","放棄編輯","Discard edits");}
+    if(id=="copy"){return s.T("已复制提交 ID","已複製提交 ID","Copied commit ID");}
+    return "";
+}
+fn Footer(s:View,v:gui.Ui){
+    const y=v.height-BOTTOM;
+    gui.box(v,0,y,v.width,BOTTOM,RAIL);gui.box(v,0,y,v.width,1,LINE);
+    var message=s.project;var ink=DIM;
+    if(s.lastAction!=""){message=Caption(s,s.lastAction)+"   ✓       "+message;}
+    if(s.Busy()){message=Caption(s,s.status)+" …";ink=BLUE;}
+    else if(s.error!=""){message=s.error.Split("\n").Get(0);ink=RED;}
+    else if(s.repo.skipped>0){
+        message=ToString(s.repo.skipped)+s.T(" 个文件名不受支持，提交已禁用"," 個檔名不支援，提交已停用"," unsupported file names. Commit disabled.");ink=GOLD;
+    }
+    var hints="F5   "+s.T("刷新","重新整理","Refresh");
+    if(s.patch.ready){hints="↑ ↓   "+s.T("文件","檔案","Files")+"       ← →   "+s.T("差异块","差異區塊","Hunks")+"       "+hints;}
+    const room=Width(s,hints,18)+32;
+    Label(v,12,y+7,v.width-room-12,18,message,ink,RAIL);
+    Label(v,v.width-room+12,y+7,room-18,18,hints,DIM,RAIL);
+}
+fn Dialog(s:View,v:gui.Ui){
+    const id=s.confirm;const w=Math.Imin(560,v.width-64);var h:int64=225;
+    if(id=="merge" && s.repo.branches.Len()>0){h+=Math.Imin(4,s.repo.branches.Len())*32;}
+    const x=(v.width-w)/2;const y=(v.height-h)/2;
+    gui.alpha_box(v,0,0,v.width,v.height,0x05080d,154);
+    gui.hit(v,"git:modal",0,0,v.width,v.height);
+    chrome.Fill(v,x-1,y-1,w+2,h+2,12,LINE,BG,false);
+    chrome.Fill(v,x,y,w,h,11,PANEL,LINE,false);
+    var title="";var body=s.repo.branch;var detail="";var ink=TEXT;
+    if(id=="commit"){
+        title=s.T("确认提交暂存区内容","確認提交暫存區內容","Commit staged changes?");
+        body=ToString(s.repo.staged)+s.T(" 个文件   ·   "," 個檔案   ·   "," files on   ")+s.repo.branch;
+        detail=s.message;ink=GREEN;
+    }else if(id=="merge"){
+        title=s.T("合并到当前分支","合併到目前分支","Merge into the current branch?");
+        body=s.T("目标分支   ","目標分支   ","Destination   ")+s.repo.branch;ink=GOLD;
+    }else if(id=="push"){
+        title=s.T("将本地提交推送到远端？","推送本機提交到遠端？","Push commits to the remote?");
+        body=s.repo.branch;if(s.repo.upstream!=""){body+="    →    "+s.repo.upstream;}
+        detail=s.T("此操作会更改远端仓库。","此操作會變更遠端儲存庫。","This updates the remote repository.");ink=GOLD;
+    }else if(id=="fetch"){
+        title=s.T("从远端获取更新？","從遠端擷取更新？","Fetch remote updates?");
+        detail=s.T("将连接远端并更新跟踪引用。","將連線遠端並更新追蹤參照。","This contacts the remote and updates tracking refs.");
+    }else if(id=="init"){
+        title=s.T("为项目启用版本控制？","為專案啟用版本控制？","Initialize version control?");
+        body=s.project;detail=s.repo.providers.Get(s.providerIndex);
+    }else if(id=="resolve"){
+        title=s.T("写入并暂存冲突解决结果？","寫入並暫存衝突解決結果？","Write and stage the resolution?");
+        body=s.repo.Path();ink=GOLD;
+        detail=s.T("用编辑结果替换当前工作文件。","以編輯結果取代工作檔案。","The edited result will replace the working file.");
+        if(s.side=="ours"){detail=s.T("用我的版本替换当前工作文件。","以我的版本取代工作檔案。","My version will replace the working file.");}
+        if(s.side=="theirs"){detail=s.T("用传入版本替换当前工作文件。","以傳入版本取代工作檔案。","The incoming version will replace the working file.");}
+        if(s.Deletes(s.side)){
+            title=s.T("删除这个文件并暂存？","刪除此檔案並暫存？","Delete this file and stage its removal?");
+            detail=s.T("所选版本已删除此文件。确认后工作区文件也将删除。","所選版本已刪除此檔案。確認後也會刪除工作檔案。","This side removed the file. Confirming deletes it from disk.");ink=RED;
+        }
+    }else{
+        title=s.T("放弃未暂存的冲突编辑？","放棄未暫存的衝突編輯？","Discard unsaved merge edits?");
+        body=s.repo.Path();detail=s.T("不会修改磁盘文件。","不會修改磁碟檔案。","The file on disk will stay unchanged.");ink=RED;
+    }
+    Label(v,x+24,y+20,w-48,24,title,ink,PANEL);
+    Label(v,x+24,y+61,w-48,21,body,TEXT,PANEL);
+    if(id=="merge"){
+        Entry(s,v,"ref",x+24,y+99,w-48,s.mergeRef,s.T("输入分支名或提交 ID","輸入分支名稱或提交 ID","Branch name or commit ID"),PANEL);
+        for i in 0..4{
+            const n=s.branchOffset+i;if(n>=s.repo.branches.Len()){break;}
+            const top=y+140+i*32;const name=s.repo.branches.Get(n);
+            var fill=PANEL;if(name==s.mergeRef){fill=ACTIVE;}else if(chrome.Over(v,x+25,top,w-50,30)){fill=HOVER;}
+            chrome.Fill(v,x+24,top,w-48,30,4,fill,PANEL,false);
+            Label(v,x+32,top+5,w-66,20,name,TEXT,fill);
+            gui.hit(v,"git:branch:"+ToString(n),x+24,top,w-48,30);
+        }
+        Scrollbar(v,x+w-22,y+140,126,s.repo.branches.Len(),s.branchOffset,4);
+    }
+    else{Label(v,x+24,y+100,w-48,20,detail,DIM,PANEL);}
+    const width=Math.Imax(120,Width(s,Caption(s,id),20)+24);
+    Button(s,v,"cancel",x+w-width-154,y+h-54,120,s.T("取消","取消","Cancel"),true,false,PANEL);
+    Button(s,v,"confirm",x+w-width-24,y+h-54,width,Caption(s,id),id!="merge" || s.mergeRef.Trim()!="",true,PANEL);
+    if(s.focus=="confirm"){gui.box(v,x+w-width-22,y+h-20,width-4,2,BLUE);}
+}
+pub fn Draw(s:View,v:gui.Ui,zh:bool){
+    gui.begin(v);s.widths.Measure(v);s.Size(v.width,v.height);
+    s.Language(zh);
+    gui.box(v,0,0,v.width,v.height,BG);
+    if(v.width<720 || v.height<400){
+        gui.label(v,16,16,v.width-32,s.T("请扩大版本控制窗口","請放大版本控制視窗","Enlarge the version control window"),TEXT,BG);
+        gui.present(v);return;
+    }
+    Header(s,v);
+    const side=SideWidth(v.width);const x=side+1;const w=v.width-x;
+    if(!s.repo.ready || !s.repo.initialized){Notice(s,v,0,v.width);}
+    else{
+        Sidebar(s,v,side);
+        if(s.history){CommitLog(s,v,x,w);}
+        else if(s.repo.Path()==""){Notice(s,v,x,w);}
+        else{
+            TopFile(s,v,x,w);
+            if(s.scope=="conflict"){Conflict(s,v,x,w);}
+            else{Diff(s,v,x,w);}
+        }
+    }
+    Footer(s,v);
+    if(s.confirm!=""){Dialog(s,v);}
     gui.present(v);
 }

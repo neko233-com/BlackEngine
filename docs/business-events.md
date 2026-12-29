@@ -11,32 +11,32 @@ import "../business/Events.wang" as events;
 @Version("1")
 
 fn main() {
-    const b=events.bus(16,128,4);
-    Assert(events.subscribe(b,0,5,10)>0);
-    Assert(events.subscribe(b,0,9,11)>0);
-    const ticket=events.publish(b,0,25,"Income");
+    const b=events.Bus(16,128,4);
+    Assert(events.Subscribe(b,0,5,10)>0);
+    Assert(events.Subscribe(b,0,9,11)>0);
+    const ticket=events.Publish(b,0,25,"Income");
     Assert(ticket>0);
     var balance:int64=0;
-    while events.next(b,ticket) {
-        const call=events.current(b);
+    while (events.Next(b,ticket)) {
+        const call=events.Current(b);
         var code:int64=0;
-        if call.route==10 {balance+=call.value;}
-        else if call.route==11 {Io.Println(call.text);}
+        if (call.route==10) {balance+=call.value;}
+        else if (call.route==11) {Io.Println(call.text);}
         else {code=404;}
-        events.report(b,ticket,code);
+        events.Report(b,ticket,code);
     }
-    AssertEq(events.finish(b,ticket),2);
+    AssertEq(events.Finish(b,ticket),2);
     AssertEq(balance,25);
-    events.remove_owner(b,9);
-    events.dispose(b);
+    events.RemoveOwner(b,9);
+    events.Dispose(b);
 }
 ```
 
-- `bus(channels, capacity, depth)` 预分配频道、订阅槽和每层快照。频道从 0 开始，最多 65536 个。最多 65535 个订阅、64 层嵌套，`capacity × depth` 不超过 131072。参数非法时 `closed=true`。大文本由调用方控制大小。
-- 订阅者 `owner` 和路由 `route` 为正整数。允许重复订阅，每次返回独立的代际句柄。句柄只在所属总线内使用。用 `unsubscribe` 撤销一个句柄，`remove_owner` 按拥有者分桶撤销，`clear_channel` 清空一个频道。分桶冲突会增加查找开销。
-- `subscribe` 和 `publish` 失败返回 0 并增加 `rejected`。发布按订阅顺序复制目标频道的路由数据，开销随该频道的监听数增长。后续退订、清空或复用槽位会影响新发布，包括嵌套发布。外层快照继续原顺序，业务对象需存活至本轮派发完成。
-- 按后进先出顺序完成嵌套派发。仅在 `next` 成功后读取 `current`，不要修改或长期保存这个复用对象。每次调用 `report` 上报 0 表示成功，非零表示业务失败。遗漏上报按 -1 记录。失败不阻断后续路由，但模块无法捕获 `Panic` 或恢复进程错误。
-- `finish` 返回成功派发次数，提前结束或票据无效返回 -1。观察 `delivered`、`failed`、`last_error`、`last_handle`、`last_owner` 和 `last_route`。最终 `dispose` 会使所有活动票据和句柄失效。
+- `Bus(channels, capacity, depth)` 预分配频道、订阅槽和每层快照。频道从 0 开始，最多 65536 个。最多 65535 个订阅、64 层嵌套，`capacity × depth` 不超过 131072。参数非法时 `closed=true`。大文本由调用方控制大小。
+- 订阅者 `owner` 和路由 `route` 为正整数。允许重复订阅，每次返回独立的代际句柄。句柄只在所属总线内使用。用 `Unsubscribe` 撤销一个句柄，`RemoveOwner` 按拥有者分桶撤销，`ClearChannel` 清空一个频道。分桶冲突会增加查找开销。
+- `Subscribe` 和 `Publish` 失败返回 0 并增加 `rejected`。发布按订阅顺序复制目标频道的路由数据，开销随该频道的监听数增长。后续退订、清空或复用槽位会影响新发布，包括嵌套发布。外层快照继续原顺序，业务对象需存活至本轮派发完成。
+- 按后进先出顺序完成嵌套派发。仅在 `Next` 成功后读取 `Current`，不要修改或长期保存这个复用对象。每次调用 `Report` 上报 0 表示成功，非零表示业务失败。遗漏上报按 -1 记录。失败不阻断后续路由，但模块无法捕获 `Panic` 或恢复进程错误。
+- `Finish` 返回成功派发次数，提前结束或票据无效返回 -1。观察 `delivered`、`failed`、`last_error`、`last_handle`、`last_owner` 和 `last_route`。最终 `Dispose` 会使所有活动票据和句柄失效。
 
 ## 验收与基准
 

@@ -4,9 +4,29 @@
 
 保持整个目录结构，直接打开 `bootstrap/<target>/bin/Editor`，Windows 使用 `Editor.exe`。目标目录名例如 `macos-arm64`、`windows-x64`、`linux-x64`。直接启动预编译程序无需 PowerShell、Git、Wang 或本机编译器，图形窗口仍依赖[系统图形环境](desktop-runtime.md)。
 
-首次打开 Editor 时，会在用户主目录的 `BlackEngine/Projects/Untitled` 创建一个只有地面的空白场景。再次启动会复用带 `.blackengine-starter` 标记的有效工程。打开项目不执行项目代码。普通启动会在后台检查并按需获取 Wang。使用 `BLACKENGINE_OFFLINE=1` 禁止联网。启动检查和截图模式不触发自动下载。
+无参数启动先进入项目中心。可以选择最近的工程，打开工程目录、`project.toml` 或 `blackengine.project.json`，也可以新建 2D 或 3D 工程。打开项目不执行项目代码。使用 `BLACKENGINE_OFFLINE=1` 禁止联网。启动检查和截图模式不触发自动下载。
+
+## macOS Apple Silicon 安装
+
+打开 DMG，把 BlackEngine 拖到 Applications。也可以使用 [install.sh](../install.sh) 安装到当前用户的 Applications 目录，见[离线安装和校验](install.md)。预览版使用本地 ad hoc 签名，未做 Apple 公证。保留应用包中文件的相对位置，打开工程不会更改应用内容。
+
+## Windows x64 安装与打开工程
+
+MSI 为当前账户安装到 `%LOCALAPPDATA%\Programs\BlackEngine`。从开始菜单选择 **BlackEngine Studio** 打开项目中心。右键单个 `project.toml` 或 `blackengine.project.json`，选择 **Open project in BlackEngine** 直接进入对应工程。Windows 11 上该入口可能位于“显示更多选项”中。普通 TOML 和 JSON 文档的默认应用保持不变。便携 ZIP 可直接运行 `bootstrap\windows-x64\bin\Editor.exe`，不会注册右键菜单。
+
+从可信发布渠道取得 [install.ps1](../install.ps1)、MSI 和匹配的 `SHA256SUMS.txt` 后，把三者放在同一目录。以下命令中的文件名为预览版示例，请替换为实际下载的版本。
+
+```powershell
+$msi = '.\blackengine-0.4.14-preview.1-windows-x64-Full.msi'
+.\install.ps1 -Package $msi -VerifyOnly
+.\install.ps1 -Package $msi
+```
+
+不传 `-Package` 时，脚本从 GitHub 获取最新稳定版，预览版需显式提供本地安装包。关闭运行中的编辑器后再升级。安装器沿用原有升级标识，拒绝降级。卸载可在 Windows 的“已安装的应用”中完成。
 
 ## 下载中心
+
+使用 `--bundled-wang` 的安装包内置经校验的编译器和宿主库，下载中心只读显示这两个文件的状态。以下安装、卸载和自动准备编译器的说明适用于独立下载工具链的发行版。
 
 在「文件 → 下载中心」或「窗口 → 下载中心」查看组件状态。可以在一个下载运行期间继续安装其他组件，关闭面板后任务仍在后台执行。重装和卸载需再次点击确认。只处理 BE 私有目录中带对应管理回执的组件，保留系统软件、外部安装、工程和签名密钥。手动卸载 Wang 后不会在下次启动自动安装，显式编译时会重新准备。
 
@@ -110,7 +130,7 @@ Full 只附带示例索引和校验清单。可运行 `./be template init demo3d
 
 ## 制包方选择组件
 
-只生成 Full。源码仓库通过 [tools/be.wang](../tools/be.wang) 编译原生应用，并在新目录内按[文件清单](../tools/source/full.txt)组装。工程、示例、编译器和移动 SDK 不进入发行包。原生播放器从固定的 Wang 入口解析相对导入。字体在 `bootstrap/<目标>/bin/fonts` 各保存一份，GUI 源包只包含源码和清单。
+只生成 Full。源码仓库通过 [tools/be.wang](../tools/be.wang) 编译原生应用，并在新目录内按[文件清单](../tools/source/full.txt)组装。用户工程、游戏示例和移动 SDK 不进入发行包。正式打包默认单独下载已发布 Wang。选择 `--bundled-wang` 时，打包器核对发行锁中的编译器与宿主库摘要，将两者一起内置。仅预览版可使用独立锁定的源码快照，包内清单会标明来源。原生播放器从固定的 Wang 入口解析相对导入。字体在 `bootstrap/<目标>/bin/fonts` 各保存一份，GUI 源包只包含源码和清单。
 
 在仓库根目录将 `WANG_EXE` 设置为与 [发行锁](../editor/wang-release.json) 匹配的编译器，准备同级 Wang 仓库的许可和 WangFetch 源码。制包不编译或复制桌面 Embed SDK。Windows 的 MSI 发布机还需要 WiX 5。
 
@@ -123,6 +143,14 @@ Full 只附带示例索引和校验清单。可运行 `./be template init demo3d
 ```
 
 `plan` 可跨平台查看。制包和验收使用对应原生宿主。输出目录应在仓库内且尚不存在。打包后重新解压核对每个文件，再生成 SHA256SUMS.txt。Windows 同时生成 MSI 并解包核对。
+
+### Windows 制包和验收
+
+[Windows desktop artifacts](../.github/workflows/windows-desktop.yml) 仅在原生 Windows x64 运行。默认从[发行锁](../editor/wang-release.json)获取 Wang 稳定版，并核验发布标签、MSI、编译器和宿主库。选择 `bundled_wang=true` 会把这套官方工具链装入 `bootstrap/windows-x64/toolchain/`。
+
+引擎预览版需要尚未发布的语言功能时，可选择 `snapshot_preview=true`。该模式按 [wang-main.lock](../tools/source/wang-main.lock) 的完整提交构建编译器与宿主库，记录 SHA-256 和实际体积，并强制内置。两种模式均可省略 `sdk`。若提供，必须与所选模式锁定的完整提交一致。
+
+两条流程均生成 ZIP、MSI、安装脚本和摘要清单。工作流只上传构建产物，不创建公开 Release。选择 `verify_install=true` 会在一次性运行器上执行安装、文件摘要、项目中心、快捷方式、右键菜单、修复与卸载检查。跨平台的 `be msi-plan --target windows-x64` 仅生成 WiX 配置，不能作为 Windows 安装成功的证据。
 
 ## 在临时安装目录验收 Full
 

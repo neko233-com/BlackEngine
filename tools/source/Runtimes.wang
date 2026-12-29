@@ -3,22 +3,67 @@
 import os;
 import "Host.wang" as h;
 @Version("1")
+fn Members(id:string)->List<string>{
+    if(id=="android"){return ["arm64-v8a/libwang_embed.so","x86_64/libwang_embed.so"];}
+    if(id=="ios"){return ["aarch64-apple-ios/libwang_embed.a","aarch64-apple-ios-sim/libwang_embed.a"];}
+    if(id=="web"){return ["wang_embed.wasm","wang_wasm.wasm"];}
+    return ["wang_embed.dll","wang_embed.dll.lib","wang_embed.h"];
+}
+fn Artifact(row:json)->bool{
+    const bytes=Json.Get(row,"bytes");
+    return h.Hex(h.Str(row,"sha256"),64) && Json.Type(bytes)=="int" &&
+        Json.AsI64(bytes)>0 && Json.AsI64(bytes)<=268435456;
+}
+// Check the entire inventory even when an online install will fetch one or
+// both official SDKs later. Dots in filename keys are JSON path separators.
+pub fn ValidLock(lock:json,pin:json)->bool{
+    const version=h.Str(pin,"version");
+    if(h.Str(lock,"format")!="be.platform-runtime/1" || h.Str(pin,"schema")!="be.editor-wang-release/1" ||
+       !h.SourceVersion("wang "+version) ||
+       h.Str(pin,"tag")!="v"+version || !h.Hex(h.Str(pin,"commit"),40) ||
+       !h.Hex(h.Str(pin,"headerSha256"),64) || !h.Hex(h.Str(pin,"webHeaderSha256"),64) ||
+       Json.Stringify(Json.Get(lock,"abi"))!="2" || Json.Stringify(Json.Get(pin,"abi"))!="2"){return false;}
+    for field in ["version","commit","headerSha256"]{if(h.Str(lock,field)!=h.Str(pin,field)){return false;}}
+    const modules=Json.Get(lock,"modules");
+    if(Json.Type(modules)!="object" || Json.Keys(modules).Len()!=4){return false;}
+    const digests=Json.Get(pin,"archives");
+    if(Json.Type(digests)!="object" || Json.Keys(digests).Len()!=2){return false;}
+    const archives=Json.Parse(Json.Stringify(digests).Replace(".","_"));
+    for id in ["android","ios","web","windows-embed"]{
+        const module=Json.Get(modules,id);
+        var file="blackengine-"+id+"-wang-"+version+".zip";
+        if(id=="web"){file="wang-web-embed-sdk-"+version+"-wasm32-unknown-unknown.zip";}
+        if(id=="windows-embed"){file="wang-embed-sdk-"+version+"-x86_64-pc-windows-msvc.zip";}
+        if(!h.Relative(file) || file.Contains("/") || h.Str(module,"file")!=file || !Artifact(module)){return false;}
+        if(id=="web" || id=="windows-embed"){
+            var named=false;
+            for key in Json.Keys(digests){if(key==file){named=true;}}
+            if(!named || h.Str(archives,file.Replace(".","_"))!=h.Str(module,"sha256")){return false;}
+        }
+        const entries=Json.Get(module,"entries");
+        if(Json.Type(entries)!="object"){return false;}
+        const names=Members(id);const keys=Json.Keys(entries);
+        if(keys.Len()!=names.Len()){return false;}
+        const flat=Json.Parse(Json.Stringify(entries).Replace(".","_"));
+        for name in keys{
+            if(!h.Has(names,name) || !Artifact(Json.Get(flat,name.Replace(".","_")))){return false;}
+        }
+    }
+    return true;
+}
 pub fn Collect(mirror:string,out:string,work:string)->string{
     const lock=Json.Parse(h.Read("platforms/runtime.lock.json"));const pin=h.Release();
-    for field in ["version","commit","headerSha256"]{h.Need(h.Str(lock,field)==h.Str(pin,field),"Platform version mismatch");}
+    h.Need(ValidLock(lock,pin),"Invalid Wang runtime or SDK lock");
     var sums="";
-    const archives=Json.Parse(Json.Stringify(Json.Get(pin,"archives")).Replace(".","_"));
     for id in ["android","ios","web","windows-embed"]{
         const module=Json.Get(lock,"modules."+id);
         const file=h.Str(module,"file");const hash=h.Str(module,"sha256");
         const official=id=="web" || id=="windows-embed";
-        h.Need(h.Hex(hash,64) && h.Relative(file) && !file.Contains("/"),"Invalid archive record for "+id);
         if(official){
-            h.Need(h.Str(archives,file.Replace(".","_"))==hash,"SDK differs from Wang release: "+id);
             // Online installs use Wang directly. Only copy vendor archives when
             // the caller explicitly supplied them for an offline mirror.
             if(!h.Exists(mirror+"/"+file)){continue;}
-        }else{h.Need(file=="blackengine-"+id+"-wang-"+h.Str(pin,"version")+".zip","Invalid platform archive name");}
+        }
         const path=out+"/"+file;h.Copy(mirror+"/"+file,path);
         h.Need(h.Bytes(path)==Json.AsI64(Json.Get(module,"bytes")) && h.Digest(path)==hash,"Platform ZIP verification failed: "+file);
         const dir=work+"/"+id;h.Fresh(dir);
@@ -28,16 +73,15 @@ pub fn Collect(mirror:string,out:string,work:string)->string{
         const index=Json.Parse(Json.Stringify(entries).Replace(".","_"));
         if(official){
             const meta=Json.Parse(h.Read(dir+"/manifest.json"));
-            var expected="wasm32-unknown-unknown";if(id=="windows-embed"){expected="x86_64-pc-windows-msvc";}
-            h.Need(h.Str(meta,"target")==expected && h.Str(meta,"source")==h.Str(pin,"commit") &&
+            var expected="wasm32-unknown-unknown";var format="wang-web-embed-sdk/1";
+            if(id=="windows-embed"){expected="x86_64-pc-windows-msvc";format="wang-embed-sdk/1";}
+            h.Need(h.Str(meta,"format")==format && h.Str(meta,"target")==expected && h.Str(meta,"source")==h.Str(pin,"commit") &&
                 h.Str(meta,"version")==h.Str(pin,"version") && Json.AsI64(Json.Get(meta,"abi_version"))==2,"Unexpected SDK manifest");
             if(id=="web"){
-                h.Need(h.Digest(dir+"/wang_embed.h")==h.Str(pin,"headerSha256") &&
+                h.Need(Json.AsI64(Json.Get(meta,"scratch_version"))==1 && h.Digest(dir+"/wang_embed.h")==h.Str(pin,"headerSha256") &&
                     h.Digest(dir+"/wang_embed_web.h")==h.Str(pin,"webHeaderSha256"),"Unexpected Web SDK headers");
             }
         }
-        var expectedKeys:int32=2;if(id=="windows-embed"){expectedKeys=3;}
-        h.Need(keys.Len()==expectedKeys,"Unexpected SDK inventory");
         for name in keys{
             // The compiler supplies the Web gameplay VM during installation.
             if(id=="web" && name=="wang_wasm.wasm"){continue;}

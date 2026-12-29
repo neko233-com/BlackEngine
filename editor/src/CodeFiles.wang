@@ -1,5 +1,6 @@
 // Only existing project scripts, reviewed web/document paths and BEUI files.
 // Opening a document never compiles or executes it.
+import jsonwire;
 import "EditorGuide.wang" as tours;
 import "PreviewRegistry.wang" as previews;
 import "Toolbar.wang" as toolbar;
@@ -86,28 +87,82 @@ pub fn Save(root:string,b:code.Buffer,trusted:bool)->string{
     return status;
 }
 
-// Turn only local compiler spans into navigation. Diagnostics are arbitrary
-// process output and never grant file or command access by themselves.
-pub class Location {path:string;line:int64;column:int64;}
+// Wang diagnostic coordinates are 1-based Unicode scalars. The final
+// position is exclusive. Never turn a process message into a path outside
+// the same Editor/ boundary used by the extension manager.
+pub class Location {
+    path:string;line:int64;column:int64;endLine:int64;endColumn:int64;message:string;
+}
 fn Positive(token:string)->int64{
     if(token=="" || token.Len()>8){return 0;}
     for i in 0..token.Len(){if(!"0123456789".Contains(token.Substr(i as int32,1))){return 0;}}
     return ParseI64(token);
 }
+fn FieldNumber(record:json,key:string)->int64{
+    const value=Json.Get(record,key);
+    if(Json.Type(value)!="int"){return 0;}
+    const n=Json.AsI64(value);
+    if(n<1 || n>99999999){return 0;}
+    return n;
+}
+fn FieldText(record:json,key:string)->string{
+    const value=Json.Get(record,key);
+    if(Json.Type(value)=="string"){return Json.AsString(value);}
+    return "";
+}
+fn Relative(prefix:string,raw:string)->string{
+    var path=raw.Replace("\\","/");
+    if(path.StartsWith(prefix)){path=path.Substr(prefix.Len(),path.Len()-prefix.Len());}
+    if(path.StartsWith("./")){path=path.Substr(2,path.Len()-2);}
+    if(path.StartsWith("Editor/") && path.ToLower().EndsWith(".wang") && Supports(path)){return path;}
+    return "";
+}
+fn Carets(marker:string,column:int64)->int64{
+    const text=marker.Trim();
+    if(!text.StartsWith("| ") || column>=text.Len()){return 1;}
+    const token=text.Substr(2,text.Len()-2);
+    const underline=token.Trim();
+    if(underline=="" || token.Len()-underline.Len()!=column-1){return 1;}
+    for c in underline.AsBytes(){if(c!=94){return 1;}}
+    return underline.Len();
+}
 pub fn Locate(root:string,diagnostic:string)->Location{
-    const prefix=root.Replace("\\","/")+"/";
+    var prefix=root.Replace("\\","/");
+    if(!prefix.EndsWith("/")){prefix+="/";}
     const lines=diagnostic.Replace("\r","").Split("\n");
     for i in 0..lines.Len(){
-        const line=lines.Get(i as int32).Trim();
-        if(!line.StartsWith("--> ")){continue;}
-        var text=line.Substr(4,line.Len()-4).Replace("\\","/");
-        if(text.StartsWith(prefix)){text=text.Substr(prefix.Len(),text.Len()-prefix.Len());}
-        const parts=text.Split(":");
-        if(parts.Len()!=3){continue;}
-        const path=parts.Get(0);const row=Positive(parts.Get(1));const column=Positive(parts.Get(2));
-        if(row>0 && column>0 && path.StartsWith("Editor/") && path.ToLower().EndsWith(".wang") && Supports(path)){
-            return new Location{path:path,line:row,column:column};
+        const at=i as int32;
+        const line=lines.Get(at).Trim();
+        var path="";var row:int64=0;var column:int64=0;
+        var endRow:int64=0;var endColumn:int64=0;var message="";
+        if(line.StartsWith("--> ")){
+            const text=line.Substr(4,line.Len()-4);
+            const parts=text.Split(":");
+            if(parts.Len()<3){continue;}
+            const ln=parts.Get(parts.Len()-2);const col=parts.Get(parts.Len()-1);
+            path=Relative(prefix,text.Substr(0,text.Len()-ln.Len()-col.Len()-2));
+            row=Positive(ln);column=Positive(col);
+            endRow=row;endColumn=column+1;
+            if(at+3<lines.Len() && lines.Get(at+1).Trim()=="|" && lines.Get(at+2).Trim().StartsWith(ToString(row)+" |")){
+                endColumn=column+Carets(lines.Get(at+3),column);
+            }
+            if(at>0){
+                const prior=lines.Get(at-1).Trim();
+                if(prior.StartsWith("error:") || prior.StartsWith("warning:")){message=prior;}
+            }
+        }else if(line.StartsWith("\{") && line.EndsWith("\}") && line.Contains("\"file\"")){
+            const raw=line.AsBytes();
+            if(!jsonwire.scan_unique_keys_window(raw,0,raw.Len(),65536,8,1024,64).ok){continue;}
+            const record=Json.Parse(line);
+            path=Relative(prefix,FieldText(record,"file"));
+            row=FieldNumber(record,"line");column=FieldNumber(record,"column");
+            endRow=FieldNumber(record,"end_line");endColumn=FieldNumber(record,"end_column");
+            message=FieldText(record,"message").Replace("\n"," ").Replace("\r"," ");
         }
+        if(path=="" || row==0 || column==0){continue;}
+        if(endRow<row || endColumn<=0 || (endRow==row && endColumn<=column)){endRow=row;endColumn=column+1;}
+        if(message.Len()>180){message=message.Substr(0,179)+"…";}
+        return new Location{path:path,line:row,column:column,endLine:endRow,endColumn:endColumn,message:message};
     }
-    return new Location{path:"",line:0,column:0};
+    return new Location{path:"",line:0,column:0,endLine:0,endColumn:0,message:""};
 }

@@ -4,6 +4,16 @@ The checkout CLI is `tools/be.wang`. Use `be impact`, `be test`, `be unit`, `be 
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 
+### 内置 UI、分层设计稿与字体
+
+- `CanvasAsset.Decode(text)` 保留 V1 和 V2 原有列数。V2 可追加第 10 到 13 列锚点、图层名、显隐和文字样式。`Asset.names/styles/kinds` 与行号一一对应。`Label` 由宿主用 `UiDocument.Sync()` 发布，`CanvasSystem.BindImage` 接受 image 与 text 节点。
+- `Typography.New()` 创建字体表。宿主用 `Register(alias,font)` 注册可信字库，用 `Define(name,spec)` 和 `Scale(percent)` 配置样式与字号。`UiDocument.Open(text,book)` 和 `Attach(asset,book)` 持有画布和字体。用 `Find(name)`、`Id(uid)` 定位。屏幕用 `Draw(image)`，场景用 `Project(frame)`。可选的 `Pin(frame,x,y,w,h,depth)` 在指定视口内等比居中。多块面板共用同一世界帧时，宿主分配各自不同的 `panel.id`。
+- `UiProfile.Template(asset)` 输出 be.ui/1 JSON。`UiProfile.Configure(document,bytes,language)` 在新文档上验证全部图层后绑定语言、样式、按钮动作和字段。空字符串表示成功。更新用 `Document.Write(field,value)` 和 `Language(code)`。
+- `LayoutGroup.New(sys,layer,parent,mode)` 支持 horizontal、vertical 和 grid。`Navigation.New(sys)` 管理页面和模态栈，调用 `CanvasSystem.SetInputRoot(id)` 限制输入，−1 解除限制。`InScope(id)` 使用已解算层级。`CollectionView.New(sys,layer,parent,rt,columns,rowHeight,gap)` 的 Source 必须实现 Count、Key、Index、Label 和 Icon。Key 在当前视图内唯一，Index 为其逆映射。
+- `Sprite2D.Png(bytes)` 和 `Rgba(w,h,bytes)` 创建图集。`Actor(atlas)` 使用整数刻度，`Attach` 绑定画布，`Sync` 发布姿态，`Pick` 依据裁剪和像素透明度选取。
+- `PsdReader.Read(bytes)` 与 `PsdCanvas.Convert(document,folder)` 只处理内存。显式调用 `CanvasImport.Import(input,destination)` 才发布。编辑器用 `CanvasImport.New().Start(root,source,folder)` 和 `Finish()` 异步执行。`Host.NewPrivateDirectory`、`ExclusiveBlob`、`PublishDirectory`、`RemoveStageEntry` 只用于校验后的私有暂存与无覆盖发布。
+- `CanvasDraft.Details(d,name,shown,style)` 是一次编辑事务。`CanvasModels.BindCached(a,root,fonts)` 使用会话级字体缓存。`CanvasRecipe.Inspect(d)` 与 `Patch(text,bytes)` 复用设计器的选中、锚点与分支操作。[CLI 工作流](canvas-assets.md)只写新文件，输入文件不变。
+
 ### Windows 编辑器与预览
 
 - 通过 `StudioNew`、`ViewNew`、`TreeNew`、`RegistryNew`、`PanelNew` 和 `TargetsNew` 创建工作区及其共享存储。保持这些工厂和模块级函数签名。控件、节点和命令查询返回实时句柄，调用方不要替换底层集合。移除扩展时旧命令的 owner 归零。
@@ -16,7 +26,18 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - 保留已有的模块级函数签名。可变容器由所属对象的方法写入。使用 `PlayerOpenSized`、`WorldNew`、`NewPlayer`、`StackNew` 等工厂初始化内部存储。直接写对象字面量的调用方需改用对应工厂。不要直接替换工厂持有的共享容器。对象内部布局有变动，使用旧编译产物的项目需要重建。
 - 帧同步在提交时复制输入和快照值。场景热更新把路径、预制体和版本作为一条记录替换。皮肤优先级调整使用原地交换，保留用户覆盖层。已有场景和存档的磁盘格式不变。
 - `be test OfficialLibraries SharedLibraries` 在独立目录中使用 `tests/wang.toml` 和仓库内的库源码。发布包自身的 `wang.toml` 与 `wang.lock` 仍决定其独立构建时的依赖。`be test SceneFormat` 会为本次测试生成配对的 BE2 和 BEM3 数据。
-- 图形示例统一使用与编辑器相同的 wang-gui 固定版本。首次使用可运行 `pwsh -NoProfile -File ./tools/prepare-gui.ps1`。VFX 及 Shader2D 分别通过 `tools/test-vfx-render.ps1 -Gpu` 和 `tools/test-shader2d.ps1 -RequireGpu` 读取渲染结果。
+- 开发环境使用全局 Wang，显式 `WANG_EXE` 优先。源码和模板直接使用 `const`、`var` 和 PascalCase 注解。编辑器、示例、可选包和新建工程共用一份 GUI 来源、版本与提交。运行 `be update-gui` 查询官方稳定 Release 并核验标签和兼容性。离线使用 `be prepare-gui --offline` 和 `be gui check`。
+- 源码版 `be editor build` 输出 `build/source-editor/`。CLI 在启动时核对工具清单。安装版使用固定哈希的发行工具链，或显式预览包中的 `wang.delivery=bundled`。后者核对程序、宿主库、运行时清单和完整安装清单，不依赖用户的 PATH 或项目配置。
+- `--startup-check` 返回 `mode=project-hub`、空项目路径和 `created=false`。 `ProjectLocator.Resolve` 支持目录、`project.toml` 和 `blackengine.project.json`。新建引擎工程的 TOML 在 `[project]` 下以 `manifest` 指向同目录 JSON。打开时只校验数据。历史最多保存 32 个去重项目，移除历史不会删除文件。
+- `Vcs.Registry` 通过 `Vcs.Provider` 识别项目和可执行操作。原生 CLI 用 `be vcs providers`、`be vcs status PROJECT` 和 `be vcs --provider git ACTION PROJECT`，旧 `be git` 入口仍可使用。差异、暂存和提交区分工作区与索引，合并冲突在应用前检查版本。
+- 2D UI 画布支持同级多选、整组拖动、复制、六向对齐和等间距分布。G 切换边缘和中心吸附，Shift 锁定主方向，Ctrl 临时关闭吸附。组操作是单个撤销步骤。场景视图 `Navigation.ZoomAt` 保持指针锚点，`FrameAll` 取景全部对象，F 和 Shift+F 按选择边界取景。
+- 代码窗口使用当前 Wang 词法和增量高亮，支持 Ctrl+Space 片段与 Ctrl+G 行列定位。`CodeFiles.Location` 增加 endLine、endColumn 和 message。仅允许跳转到工程 Editor/ 内受支持的脚本。
+- `DesktopEffects.Bind(entry,features)`、`NativeBuild.BindConsole` 和 `WebExport.BindParticles` 在引擎模板中生成现行语法。macOS、Android 和 iOS 的 `project_create` 返回 `NativePlayerSession`，用 `session.game` 访问游戏对象。帧、精灵和 Live2D 数据通过独立所有权输出，已有宿主接口的函数名和参数数目不变。Windows 和 Linux 保留直接会话。
+- 画布的 `CanvasRouteKey(sys,token)` 接收单次按键，方向键移动焦点，Tab 和 Shift+Tab 循环遍历，Home 和 End 跳至两端，Enter 和 Space 激活，Escape 清除焦点。`CanvasFocused(sys)` 无焦点时返回 -1。指针按下和释放须落在同一目标上。滚动视图的 `SvKey(sv,token,line)` 返回是否处理按键。
+- `CanvasSystem.EnableScroll(id)` 启用子树滚动和裁剪，`ScrollAt(x,y,dx,dy)` 根据命中层级分发滚轮。`CancelPress()` 取消手势，`BuildMarks()` 复用焦点框与滚动条几何。Game 视图中的 ScrollRect 自动启用。日期弹窗支持方向键按日和按周移动。
+- `TilemapDrawCamera(tm,b,view,port)` 将世界区域映射到屏幕视口。`TilemapPickCamera(tm,view,port,sx,sy,hit)` 在相同的像素边界上由上向下拾取，复用调用方的 `TileHit`。未命中时层号与格子坐标均为 -1。
+- `CameraBrain.boom.AddBox(a,b)` 登记世界空间障碍并返回索引。更新 `boxes` 中的边界或 `enabled` 控制动态遮挡。镜头混合后应用 `radius` 留白和 `return_speed` 复位速度，瞬移后可调用 `boom.Reset()`。
+- 调用 `brain.BindScene(world)` 和 `brain.Track(cameraId,entityId)` 跟随稳定实体，`brain.FrameTarget(cameraId,aspect,fill)` 按角色部件进行透视取景。用 `brain.Advance(dt)` 更新 `brain.out`，`blend_style="orbit"` 使用环绕过渡。组件调用 `TrackScene` 并随注册表推进，从 `RenderCamera()` 读取镜头。
 
 - demo3d 模板的 `Session.SetFirstTargetPosition(x, z)` 接收世界坐标，只更新尚未拾取的第一个目标。双人示例先限制移动范围，再调用该方法。没有目标、已拾取或重开时不叠加移动。
 ### 桌面发行与编译器
@@ -199,7 +220,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 - [Actions](input-actions.md) exposes `RouterPush(r: ActionRouter, name: string) -> int32`. The router constructs the map. Read the live map through `r.maps.Get(slot)`. `MapBind(m: ActionMap, action: string, b: Binding) -> int32` copies a binding. `MapSetBindingScale(m: ActionMap, action: string, slot: int32, scale: float64) -> bool` updates that copy.
 - `MapSetAxis` 将非有限值置为零。非有限倍率或死区的配置操作保留动作表。`MapBind` 和 `MapSetBindingScale` 分别返回 `-1` 与 `false`。向量动作的边沿由过滤后的向量决定。
 - [FixedTick](fixed-tick.md) keeps `InterpolatorNew(from: Snapshot, to: Snapshot, mode: int64) -> Interpolator` and takes independent snapshots. `InterpolatePair(from: Snapshot, to: Snapshot, mode: int64, alphaQ: int64) -> InterpolatedState` borrows current endpoints for a single sample.
-- The Editor and macOS Player use wang-gui v0.6.0. ChronoArena and standalone packages keep their own version locks. Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`. [wang-gui v0.6.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.6.0)
+- The Editor, macOS Player, examples and packages use the same locked [wang-gui](https://github.com/neko233-com/wang-gui/releases) revision. Use checked dock and cache indices, `tracks_append` and `replay(window,cache,id)`.
 
 Status labels are mandatory on every capability claim:
 `[implemented]` (runs on this machine, command in the report) · `[partial]` (runs with a named limit) ·
@@ -880,23 +901,28 @@ pub fn gltf_load_glb(glb_hex: string) -> scene.Mesh                 // GLB 2.0 c
 ### 4.13 `game/Tilemap.wang`
 
 ```wang
-pub class Tileset { tile_w: int64; tile_h: int64; colors: List<int64>; }
-pub class TilemapLayer { name: string; w: int64; h: int64; cells: List<int64>; origin_x: float64; origin_y: float64; visible: bool; }
-pub class Tilemap { tileset: Tileset; layers: List<TilemapLayer>; }
-pub fn tileset_new(tile_w: int64, tile_h: int64) -> Tileset
-pub fn tileset_add(ts: Tileset, color: int64) -> int64
-pub fn tileset_color(ts: Tileset, id: int64) -> int64
-pub fn layer_new(name: string, w: int64, h: int64) -> TilemapLayer
-pub fn tilemap_new(ts: Tileset) -> Tilemap
-pub fn tilemap_add_layer(tm: Tilemap, layer: TilemapLayer) -> int64
-pub fn layer_in_bounds(layer: TilemapLayer, x: int64, y: int64) -> bool
-pub fn layer_set(layer: TilemapLayer, x: int64, y: int64, id: int64) -> bool
-pub fn layer_get(layer: TilemapLayer, x: int64, y: int64) -> int64
-pub fn layer_fill(layer: TilemapLayer, id: int64)
-pub fn world_to_cell_x(layer: TilemapLayer, ts: Tileset, wx: float64) -> int64
-pub fn world_to_cell_y(layer: TilemapLayer, ts: Tileset, wy: float64) -> int64
-pub fn tilemap_draw_view(tm: Tilemap, b: BatchBuilder, view: Rect) -> int64
+pub fn TilesetNew(tile_w: int64, tile_h: int64) -> Tileset
+pub fn TilesetAdd(ts: Tileset, color: int64) -> int64
+pub fn TilesetAddRgba(ts: Tileset, w: int64, h: int64, pixels: bytes) -> int64
+pub fn TilesetAnimate(ts: Tileset, id: int64, frames: List<int64>, holds: List<int64>) -> bool
+pub fn TilesetFrame(ts: Tileset, id: int64, tick: int64) -> int64
+pub fn TilesetColor(ts: Tileset, id: int64) -> int64
+pub fn LayerNew(name: string, w: int64, h: int64) -> TilemapLayer
+pub fn LayerScroll(layer: TilemapLayer, xRate: float64, yRate: float64, repeatX: bool, repeatY: bool) -> bool
+pub fn TilemapNew(ts: Tileset) -> Tilemap
+pub fn TilemapAddLayer(tm: Tilemap, layer: TilemapLayer) -> int64
+pub fn LayerInBounds(layer: TilemapLayer, x: int64, y: int64) -> bool
+pub fn LayerSet(layer: TilemapLayer, x: int64, y: int64, id: int64) -> bool
+pub fn LayerGet(layer: TilemapLayer, x: int64, y: int64) -> int64
+pub fn LayerFill(layer: TilemapLayer, id: int64)
+pub fn WorldToCellX(layer: TilemapLayer, ts: Tileset, wx: float64) -> int64
+pub fn WorldToCellY(layer: TilemapLayer, ts: Tileset, wy: float64) -> int64
+pub fn TilemapDrawView(tm: Tilemap, b: BatchBuilder, view: Rect) -> int64
+pub fn TilemapDrawCamera(tm: Tilemap, b: BatchBuilder, view: Rect, port: Rect) -> int64
+pub fn TilemapPickCamera(tm: Tilemap, view: Rect, port: Rect, sx: float64, sy: float64, hit: TileHit) -> bool
 ```
+
+Use the factories to initialize all storage. `Tilemap.tick` selects a frame from the caller's fixed tick. Rendering and picking use the same clipped, rounded edges. `TileHit` reports the source layer, cell coordinates and authored ID of the top visible texel. The two draw functions return submitted quad counts. For a manually assembled `CanvasSystem.batch`, call `BatchPrepare` and `CanvasCompositeGL.Compositor.DrawPrepared(offscreen)` on the owning GL context. See [Tilemap](tilemap.md).
 
 ### 4.14 `graphics/GpuScene.wang`
 

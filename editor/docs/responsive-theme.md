@@ -25,7 +25,7 @@
 
 ## 预设与扩展
 
-`css.source("unity")` 和 `css.source("admin")` 都提供下列约定，扩展可以复用相同类名。
+`css.Source("unity")` 和 `css.Source("admin")` 都提供下列约定，扩展可以复用相同类名。
 
 | 类名 | 默认样式 |
 | --- | --- |
@@ -56,21 +56,21 @@
 
 ## 自定义宿主
 
-加载主题时调用 `css.parse`，检查候选对象的 `ok`。失败时展示 `error` 并保留原对象。即使错误位于当前不生效的分支，整张候选表也会被拒绝。错误中的块编号按合并后的源码中右花括号顺序计数，注释中的括号不计入。
+加载主题时调用 `css.Parse`，检查候选对象的 `ok`。失败时展示 `error` 并保留原对象。即使错误位于当前不生效的分支，整张候选表也会被拒绝。错误中的块编号按合并后的源码中右花括号顺序计数，注释中的括号不计入。
 
 ```wang
-const candidate=css.parse(css.source("admin")+"\n"+projectCss);
+const candidate=css.Parse(css.Source("admin")+"\n"+projectCss);
 if(candidate.ok){
-    css.viewport(candidate,clientWidth);
+    css.Viewport(candidate,clientWidth);
     board.theme=candidate;
 }
 ```
 
-每个窗口保留自己的 `Sheet` 和可复用的 `Style`。在绘制本帧控件之前设置宽度，初始值为 0。以下示例中 `board.paint` 由 `css.style()` 预先创建。
+每个窗口保留自己的 `Sheet` 和可复用的 `Style`。在绘制本帧控件之前设置宽度，初始值为 0。以下示例中 `board.paint` 由 `css.Style()` 预先创建。
 
 ```wang
-css.viewport(board.theme,clientWidth);
-css.resolve_in(board.theme,board.paint,"review","panel","Revenue","metric",false,false,false,false);
+css.Viewport(board.theme,clientWidth);
+css.ResolveIn(board.theme,board.paint,"review","panel","Revenue","metric",false,false,false,false);
 ```
 
 在同一断点区间内更新宽度只写入宽度字段。跨区间时更新已有规则的生效标记和变量值。两种路径都复用解析时生成的对象，绘制不会重新分词或排序。合并后的源码最长 65535 个字符，整表最多 128 个媒体块、256 个根声明块、64 个变量名和 256 个展开后的控件选择器。所有分支和预设共同计数。
@@ -86,7 +86,7 @@ pwsh -NoProfile -File ./tools/be.ps1 cui styles editor/examples/Styles/Editor ma
 
 默认客户区为 1920×1080，`matrix` 增加 2560×1440 和 3840×2088。HTML 可切换工作区、项目总览、诊断和面板。每帧保存 PNG、绘制命令及 `.hits.tsv` 命中表。图像来自录制宿主和系统字体，桌面字体、焦点和原生窗口仍需另验。
 
-`cui` 输出 JSON。每个运行的 `styles.unity` 与 `styles.admin` 分别给出文件名、版本号、当前内容摘要 `applied`、观测值 `observed` 和错误。预设的摘要为空字符串。退出码 0 表示通过，1 表示断言失败并保留现场，2 表示输入或运行出错。单测可单独执行
+`cui` 输出 JSON。每个运行的 `styles.Unity` 与 `styles.Admin` 分别给出文件名、版本号、当前内容摘要 `applied`、观测值 `observed` 和错误。预设的摘要为空字符串。退出码 0 表示通过，1 表示断言失败并保留现场，2 表示输入或运行出错。单测可单独执行
 
 ```powershell
 . ./scripts/guard.ps1

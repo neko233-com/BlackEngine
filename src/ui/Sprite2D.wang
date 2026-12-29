@@ -1,0 +1,227 @@
+// Shared, immutable RGBA8 atlas pixels and fixed-tick animation. Regions use
+// a top-left origin, with normalized pivots. Rendering and picking both use
+// CanvasSystem's solved full rectangle and inherited scissor.
+import binary;
+import "../core/PngDecode.wang" as png;
+import "Batch.wang" as batch;
+import "Canvas.wang" as canvas;
+import "CanvasSystem.wang" as ui;
+import "Event.wang" as event;
+@Version("1")
+
+class Region {
+    name:string;x:int64;y:int64;w:int64;h:int64;px:float64;py:float64;
+    images:List<bytes>;
+}
+class Sequence {
+    name:string;mode:string;duration:int64;frames:List<int32>;ends:List<int64>;
+    fn Push(frame:int32,ticks:int64){
+        self.duration+=ticks;self.frames.Push(frame);self.ends.Push(self.duration);
+    }
+    fn At(tick:int64)->int32{
+        if(self.mode=="once" && tick>=self.duration){return self.frames.Get(self.frames.Len()-1);}
+        const t=tick%self.duration;
+        var lo:int32=0;var hi=self.ends.Len();
+        while(lo<hi){
+            const mid=(lo+hi)/2;
+            if(t<self.ends.Get(mid)){hi=mid;}else{lo=mid+1;}
+        }
+        return self.frames.Get(lo);
+    }
+}
+class Sheet {
+    pixels:bytes;w:int64;h:int64;area:int64;extracts:int64;
+    regions:List<Region>;clips:List<Sequence>;names:Map<string,int32>;sequences:Map<string,int32>;
+    // A region's four orientations are materialized only on first use, then
+    // shared by every player. Filtering cannot leak from adjacent sprites.
+    fn Cache(index:int32,flip:int32){
+        const r=self.regions.Get(index);
+        while(r.images.Len()<=flip){r.images.Push(Bytes.New(0));}
+        if(r.images.Get(flip).Len()>0){return;}
+        const data=Bytes.New((r.w*r.h*4) as int32);
+        const stride=(r.w*4) as int32;
+        for y in 0..r.h{
+            var row=y;if(flip>=2){row=r.h-y-1;}
+            const start=(((row+r.y)*self.w+r.x)*4) as int32;
+            const out=(y as int32)*stride;
+            if(flip%2==0){Assert(binary.copy(data,out,self.pixels,start,stride));}
+            else{
+                for x in 0..r.w{
+                    const a=start+stride-4-(x as int32)*4;const b=out+(x as int32)*4;
+                    data[b]=self.pixels[a];data[b+1]=self.pixels[a+1];
+                    data[b+2]=self.pixels[a+2];data[b+3]=self.pixels[a+3];
+                }
+            }
+        }
+        r.images.Set(flip,data);self.extracts+=1;
+    }
+}
+pub class Atlas {
+    sheet:Rc<Sheet>;error:string;
+    pub fn Extracts()->int64{return self.sheet.Get().extracts;}
+    fn Fail(reason:string)->bool{self.error=reason;return false;}
+    pub fn Add(name:string,x:int64,y:int64,w:int64,h:int64,pivotX:float64,pivotY:float64)->bool{
+        const s=self.sheet.Get();
+        if(name=="" || name.Trim()!=name || name.Len()>128 || s.names.Has(name) || s.regions.Len()>=4096){
+            return self.Fail("Invalid or duplicate sprite name or frame limit");
+        }
+        if(x<0 || y<0 || w<1 || h<1 || w>s.w || h>s.h || x>s.w-w || y>s.h-h ||
+           !(pivotX>=0.0 && pivotX<=1.0 && pivotY>=0.0 && pivotY<=1.0) || s.area+w*h>16777216){
+            return self.Fail("Invalid sprite rectangle, pivot or atlas budget");
+        }
+        s.names.Set(name,s.regions.Len());
+        s.regions.Push(new Region{name:name,x:x,y:y,w:w,h:h,px:pivotX,py:pivotY,images:List.New()});
+        s.area+=w*h;self.error="";return true;
+    }
+    pub fn Clip(name:string,frames:List<string>,ticks:List<int64>,mode:string)->bool{
+        const s=self.sheet.Get();
+        if(name=="" || name.Trim()!=name || name.Len()>128 || s.sequences.Has(name) || s.clips.Len()>=1024 ||
+           frames.Len()<1 || frames.Len()>4096 || ticks.Len()!=frames.Len() ||
+           (mode!="loop" && mode!="once" && mode!="pingpong")){return self.Fail("Invalid animation definition");}
+        const seq=new Sequence{name:name,mode:mode,duration:0,frames:List.New(),ends:List.New()};
+        for i in 0..frames.Len(){
+            const key=frames.Get(i);const d=ticks.Get(i);
+            if(!s.names.Has(key) || d<1 || d>2147483647){return self.Fail("Unknown sprite or invalid tick duration");}
+            seq.Push(s.names.Get(key),d);
+        }
+        // Do not repeat the first or last frame when reversing direction.
+        if(mode=="pingpong"){
+            var i=frames.Len()-2;
+            while(i>0){seq.Push(seq.frames.Get(i),ticks.Get(i));i-=1;}
+        }
+        s.sequences.Set(name,s.clips.Len());s.clips.Push(seq);self.error="";return true;
+    }
+}
+fn Open(w:int64,h:int64,data:bytes,error:string)->Atlas{
+    return new Atlas{sheet:Rc.New(new Sheet{w:w,h:h,pixels:data,area:0,extracts:0,regions:List.New(),
+        clips:List.New(),names:Map.New(),sequences:Map.New()}),error:error};
+}
+pub fn Rgba(w:int64,h:int64,pixels:bytes)->Atlas{
+    if(w<1 || h<1 || w>4096 || h>4096 || pixels.Len()!=w*h*4){return Open(0,0,Bytes.New(0),"Invalid RGBA8 sheet");}
+    const own=Bytes.New(pixels.Len());Assert(binary.copy(own,0,pixels,0,pixels.Len()));
+    return Open(w,h,own,"");
+}
+pub fn Png(data:bytes)->Atlas{
+    const p=png.Decode(data,16777216);
+    if(!p.ok){return Open(0,0,Bytes.New(0),p.error);}
+    return Open(p.width,p.height,p.data,"");
+}
+
+pub class Player {
+    sheet:Rc<Sheet>;sequence:int32;index:int32;tick:int64;finished:bool;flip:int32;
+    node:int64;sent:int32;orientation:int32;x:int64;y:int64;scale:float64;
+    rt:canvas.RectTransform;image:batch.Picture;
+    pub fn Frame()->string{
+        if(self.index<0){return "";}
+        return self.sheet.Get().regions.Get(self.index).name;
+    }
+    pub fn Show(name:string)->bool{
+        const s=self.sheet.Get();if(!s.names.Has(name)){return false;}
+        self.index=s.names.Get(name);self.sequence= -1;self.tick=0;self.finished=false;return true;
+    }
+    pub fn Play(name:string)->bool{
+        const s=self.sheet.Get();if(!s.sequences.Has(name)){return false;}
+        self.sequence=s.sequences.Get(name);return self.Seek(0);
+    }
+    pub fn Seek(tick:int64)->bool{
+        if(self.sequence<0 || tick<0){return false;}
+        const seq=self.sheet.Get().clips.Get(self.sequence);
+        self.tick=tick;self.index=seq.At(tick);self.finished=seq.mode=="once" && tick>=seq.duration;
+        return true;
+    }
+    pub fn Step(ticks:int64)->bool{
+        if(ticks<0 || ticks>9223372036854775807-self.tick){return false;}
+        return self.Seek(self.tick+ticks);
+    }
+    pub fn Flip(horizontal:bool,vertical:bool){
+        self.flip=0;if(horizontal){self.flip=1;}if(vertical){self.flip+=2;}
+    }
+    pub fn Place(x:int64,y:int64,scale:float64)->bool{
+        if(!(scale>0.0 && scale<=1024.0) || x< -1000000 || y< -1000000 || x>1000000 || y>1000000){return false;}
+        self.x=x;self.y=y;self.scale=scale;return true;
+    }
+    fn UpdateRect()->bool{
+        const r=self.sheet.Get().regions.Get(self.index);
+        const w=Math.Max(1.0,Math.Round((r.w as float64)*self.scale));
+        const h=Math.Max(1.0,Math.Round((r.h as float64)*self.scale));
+        var px=r.px;var py=r.py;
+        if(self.flip%2==1){px=1.0-px;}if(self.flip>=2){py=1.0-py;}
+        const left=(self.x as float64)-px*w;const top=(self.y as float64)-py*h;
+        const a=self.rt.offset_min;const b=self.rt.offset_max;
+        if(self.rt.pivot.x==px && self.rt.pivot.y==py &&
+           a.x==left && a.y==top && b.x==left+w && b.y==top+h){return false;}
+        self.rt.pivot.x=px;self.rt.pivot.y=py;
+        a.x=left;a.y=top;b.x=left+w;b.y=top+h;return true;
+    }
+    fn Sample(){
+        const sheet=self.sheet.Get();sheet.Cache(self.index,self.flip);
+        const r=sheet.regions.Get(self.index);
+        self.image.w=r.w;self.image.h=r.h;self.image.rgba=r.images.Get(self.flip);
+        self.sent=self.index;self.orientation=self.flip;
+    }
+    pub fn Attach(sys:ui.CanvasSystem,layer:int64,parent:int64,anchor:string,x:int64,y:int64,scale:float64)->int64{
+        if(self.node>=0 || self.index<0 || layer<0 || layer>=sys.canvases.Len() ||
+           parent< -1 || parent>=sys.elements.Len() ||
+           (parent>=0 && sys.elements.Get(parent as int32).canvas_id!=layer) ||
+           anchor.Len()!=2 || !canvas.ValidPreset(anchor) || anchor.Contains("S") || !self.Place(x,y,scale)){return -1;}
+        self.rt=canvas.RtPreset(anchor,0,0,1,1);self.UpdateRect();self.Sample();
+        self.node=ui.CanvasAddElement(sys,layer,parent,self.rt,"image",0xffffff,"",false);
+        Assert(sys.BindImage(self.node,self.image));return self.node;
+    }
+    pub fn Bound(sys:ui.CanvasSystem)->bool{
+        if(self.node<0 || self.node>=sys.elements.Len()){return false;}
+        const el=sys.elements.Get(self.node as int32);
+        return el.imageIndex>=0 && sys.pictures.Get(el.imageIndex).owner.Get()==self.image;
+    }
+    // Flush only the final state between simulation ticks. Position-only
+    // movement invalidates layout but leaves the uploaded texture resident.
+    pub fn Sync(sys:ui.CanvasSystem)->bool{
+        if(self.index<0 || !self.Bound(sys)){return false;}
+        if(self.UpdateRect()){
+            const id=sys.elements.Get(self.node as int32).canvas_id;
+            const layer=sys.canvases.Get(id as int32);
+            ui.CanvasSetOrigin(sys,id,layer.origin_x,layer.origin_y);
+        }
+        if(self.index==self.sent && self.flip==self.orientation){return true;}
+        self.Sample();return ui.CanvasInvalidateImage(sys,self.node);
+    }
+    pub fn Hit(sys:ui.CanvasSystem,x:int64,y:int64,threshold:int64)->bool{
+        if(!self.Bound(sys)){return false;}
+        ui.CanvasLayout(sys);return Covers(sys,sys.elements.Get(self.node as int32),x,y,threshold);
+    }
+}
+pub fn Actor(atlas:Atlas)->Player{
+    return new Player{sheet:atlas.sheet.Clone(),sequence: -1,index: -1,tick:0,finished:false,flip:0,node: -1,
+        sent: -1,orientation: -1,x:0,y:0,scale:1.0,rt:canvas.RtFill(),image:new batch.Picture{w:0,h:0,rgba:Bytes.New(0)}};
+}
+
+fn Covers(sys:ui.CanvasSystem,e:ui.CanvasElement,x:int64,y:int64,threshold:int64)->bool{
+    const clip=e.draw_rect;
+    if(threshold<1 || threshold>255 || !sys.InScope(e.id) || !e.eff_visible || clip.w<=0.0 || clip.h<=0.0){return false;}
+    if(e.imageIndex<0){return event.HitRect(x,y,clip.x,clip.y,clip.w,clip.h);}
+    if(x<(Math.Round(clip.x) as int64) || x>=(Math.Round(clip.x+clip.w) as int64) ||
+       y<(Math.Round(clip.y) as int64) || y>=(Math.Round(clip.y+clip.h) as int64)){return false;}
+    const img=sys.pictures.Get(e.imageIndex).owner.Get();const r=e.rect;
+    const w=Math.Round(r.w) as int64;const h=Math.Round(r.h) as int64;
+    const dx=x-(Math.Round(r.x) as int64);const dy=y-(Math.Round(r.y) as int64);
+    if(dx<0 || dy<0 || dx>=w || dy>=h || w>100000000 || h>100000000 ||
+       img.w<1 || img.h<1 || img.w>8192 || img.h>8192 || img.rgba.Len()!=img.w*img.h*4){return false;}
+    // Match Batch's premultiplied bilinear sampling at pixel centers.
+    const u=batch.Sample(dx,img.w,w);const v=batch.Sample(dy,img.h,h);
+    const col=u/256;const right=Math.Imin(img.w-1,col+1);const row=v/256*img.w;
+    const bottom=Math.Imin(img.h-1,v/256+1)*img.w;
+    const a=img.rgba;const fx=u%256;const fy=v%256;
+    const top=a[((row+col)*4+3) as int32]*(256-fx)+a[((row+right)*4+3) as int32]*fx;
+    const low=a[((bottom+col)*4+3) as int32]*(256-fx)+a[((bottom+right)*4+3) as int32]*fx;
+    return (top*(256-fy)+low*fy+32768)/65536>=threshold;
+}
+// Topmost target with transparent image texels passing through to siblings.
+pub fn Pick(sys:ui.CanvasSystem,x:int64,y:int64,threshold:int64)->int64{
+    ui.CanvasLayout(sys);
+    var i=sys.order.Len();
+    while(i>0){
+        i-=1;const e=sys.elements.Get(sys.order.Get(i) as int32);
+        if(e.kind!="group" && e.kind!="SpineView" && e.effect<0 && e.bar<0 && Covers(sys,e,x,y,threshold)){return e.id;}
+    }
+    return -1;
+}

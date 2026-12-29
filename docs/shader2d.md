@@ -23,24 +23,24 @@ import fx;
 @Version("1")
 
 fn example(v:gui.Ui,t:gui.Texture){
-    const s=fx.create(v);
+    const s=fx.Create(v);
     if(s.error!=""){Io.Println(s.error);return;}
-    const o=fx.options();
+    const o=fx.Options();
     o.outline=1;
     o.outlineColor=0xa4ffde;
     o.flash=96;
     gui.begin(v);
-    Assert(fx.draw(v,s,t,o,96,0,32,32,16,24,128,128));
+    Assert(fx.Draw(v,s,t,o,96,0,32,32,16,24,128,128));
     gui.present(v);
-    Assert(fx.release(v,s));
+    Assert(fx.Release(v,s));
 }
 ```
 
-连续绘制时，每个窗口创建一次 s 并复用，另用 `gui.texture_for(v,path)` 加载直通 Alpha 的纹理。只在 `gui.begin(v)` 与 `gui.present(v)` 之间调用 draw，避免嵌套其他网格、着色器和图集批次。退出前用 `fx.release(v,s)` 和 `gui.release_texture_for(v,t)` 释放资源，再关闭窗口。上下文重建后重新创建资源。
+连续绘制时，每个窗口创建一次 s 并复用，另用 `gui.texture_for(v,path)` 加载直通 Alpha 的纹理。只在 `gui.begin(v)` 与 `gui.present(v)` 之间调用 draw，避免嵌套其他网格、着色器和图集批次。退出前用 `fx.Release(v,s)` 和 `gui.release_texture_for(v,t)` 释放资源，再关闭窗口。上下文重建后重新创建资源。
 
 ## 参数与边界
 
-`options()` 返回独立的 Options 实例，字段均为 int64。`valid(o)` 检查范围，不修改参数。
+`Options()` 返回独立的 Options 实例，字段均为 int64。`Valid(o)` 检查范围，不修改参数。
 
 | 字段 | 取值 | 默认值 | 作用 |
 | --- | --- | --- | --- |
@@ -51,7 +51,7 @@ fn example(v:gui.Ui,t:gui.Texture){
 | dissolve | 0 到 255 | 0 | 0 关闭，255 完全消失 |
 | edge、edgeColor | 0 到 255、RGB | 24、0xffb442 | 溶解阈值上方的亮边区间与颜色 |
 
-`draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 使用左上角原点。前四个整数指定图集内的源像素矩形，后四个指定当前 GUI 原点下的目标像素矩形，宽高均须为正。点采样，沿用当前裁剪。越界源矩形、参数错误、已释放或其他窗口的资源返回 false。零透明度和完全溶解返回 true 并跳过提交。
+`Draw(v,s,t,o,sx,sy,sw,sh,x,y,w,h)` 使用左上角原点。前四个整数指定图集内的源像素矩形，后四个指定当前 GUI 原点下的目标像素矩形，宽高均须为正。点采样，沿用当前裁剪。越界源矩形、参数错误、已释放或其他窗口的资源返回 false。零透明度和完全溶解返回 true 并跳过提交。
 
 轮廓只在源矩形内部绘制，不读取相邻图块。素材边缘请留足透明像素，半径 2 时每侧至少留 2 个源像素。半径越大，透明区邻域采样越多。溶解按图块内纹素坐标计算，移动时保持图案。调用方控制动画时间，库不读取墙钟或随机数。
 

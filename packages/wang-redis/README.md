@@ -11,7 +11,7 @@ import it.
 
 `implemented` for the RESP2 core:
 
-- `connect(host, port)` and `connect_url("redis://host:port")`
+- `Connect(host, port)` and `ConnectUrl("redis://host:port")`
 - `PING`, `AUTH`, `SELECT`
 - `GET`, `SET`, `SET ... EX`, `DEL`, `EXISTS`, `INCR`
 - `HSET`, `HGET`
@@ -19,7 +19,7 @@ import it.
 - `PUBLISH`
 - Streaming reply reader for simple strings, errors, integers, bulk strings,
   arrays, and nulls
-- Offline `resp_encode` / `resp_decode` helpers for tests and proxies
+- Offline `RespEncode` / `RespDecode` helpers for tests and proxies
 
 Not implemented: RESP3, cluster redirects, Sentinel, Pub/Sub receive loops,
 transactions, Lua scripts, binary-safe values (Wang currently has no `bytes`
@@ -37,11 +37,11 @@ redis = { git = "https://github.com/neko233-com/wang-redis", tag = "v0.1.0" }
 import redis;
 
 fn main() {
-    const client = redis.connect("127.0.0.1", 6379);
-    io.println(client.ping());
-    client.set("player:1", "Neko");
-    io.println(client.get("player:1"));
-    client.close();
+    const client = redis.Connect("127.0.0.1", 6379);
+    Io.Println(client.Ping());
+    client.Set("player:1", "Neko");
+    Io.Println(client.Get("player:1"));
+    client.Close();
 }
 ```
 

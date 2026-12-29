@@ -3,12 +3,25 @@ on:
   workflow_dispatch:
     inputs:
       sdk:
-        description: Published Wang Embed SDK source commit (full SHA)
-        required: true
+        description: Optional expected Wang commit. Leave blank to use the checked-in lock.
+        required: false
+        default: ''
         type: string
+      bundled_wang:
+        description: Include the verified official Wang compiler and host for offline installation
+        type: boolean
+        default: false
+      snapshot_preview:
+        description: Preview versions only. Build and bundle the source snapshot from wang-main.lock instead of the published MSI.
+        type: boolean
+        default: false
+      verify_install:
+        description: Install with install.ps1, verify the project hub, repair and uninstall on this disposable runner
+        type: boolean
+        default: false
 
 # No publication credentials. The release owner joins these assets with
-# the native Apple Silicon ZIP after native verification.
+# the native Apple Silicon ZIP and DMG after native verification.
 permissions:
   contents: read
 
@@ -16,14 +29,15 @@ jobs:
   package:
     if: github.ref == 'refs/heads/main'
     runs-on: windows-2025
-    timeout-minutes: 60
+    timeout-minutes: 90
+    env:
+      RUST_MIN_STACK: "67108864"
     steps:
-      - name: Verify SDK revision
+      - name: Check the native Windows x64 runner
         shell: bash
-        env:
-          REV: ${{ inputs.sdk }}
         run: |
-          [[ "$REV" =~ ^[a-f0-9]{40}$ ]]
+          set -euo pipefail
+          [[ "$PROCESSOR_ARCHITECTURE" == AMD64 && -z "${PROCESSOR_ARCHITEW6432:-}" ]]
           git config --global core.longpaths true
           git config --global core.autocrlf false
           git config --global core.eol lf
@@ -31,51 +45,204 @@ jobs:
         with:
           path: BlackEngine
           persist-credentials: false
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
-        with:
-          repository: neko233-com/wang-mig
-          ref: ${{ inputs.sdk }}
-          path: wang
-          persist-credentials: false
-      - name: Verify and extract the pinned Wang and WiX toolchains
+      - name: Select the published tag or the explicit preview snapshot
+        id: compiler
         shell: bash
+        env:
+          EXPECTED: ${{ inputs.sdk }}
+          SNAPSHOT: ${{ inputs.snapshot_preview }}
         run: |
           set -euo pipefail
           pin=BlackEngine/editor/wang-release.json
-          jq -e '.schema == "be.editor-wang-release/1" and .tag == ("v" + .version)' "$pin" >/dev/null
-          test "$(git -C wang rev-parse HEAD)" = "$(jq -r .commit "$pin")"
-          archive=$(jq -r '.assets["windows-x64"].archive' "$pin")
-          test "$archive" = "wang-$(jq -r .version "$pin")-x86_64-pc-windows-msvc.msi"
-          tag=$(jq -r .tag "$pin")
-          curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 \
-            "https://github.com/neko233-com/wang-mig/releases/download/$tag/$archive" -o "$archive"
-          echo "$(jq -r '.assets["windows-x64"].archiveSha256' "$pin")  $archive" | sha256sum --check
+          if [[ "$SNAPSHOT" == true ]]; then
+            grep -Eq '^version = "[0-9]+[.][0-9]+[.][0-9]+-preview[.][0-9]+"$' BlackEngine/wang.toml || {
+              echo "::error::Only an engine preview version can bundle a compiler built from a snapshot."
+              exit 1
+            }
+            rev="$(tr -d '\r' < BlackEngine/tools/source/wang-main.lock)"
+            test "$rev" != "$(jq -r .commit "$pin" | tr -d '\r')" || {
+              echo "::error::Use the published Wang package for the release commit."
+              exit 1
+            }
+            ref="$rev"
+          else
+            jq -e --slurpfile platform BlackEngine/platforms/runtime.lock.json '
+              def sha: type == "string" and test("^[a-f0-9]{64}$");
+              .schema == "be.editor-wang-release/1" and
+              (.version | test("^[0-9]+[.][0-9]+[.][0-9]+$")) and .tag == ("v" + .version) and
+              .version == $platform[0].version and .commit == $platform[0].commit and
+              .headerSha256 == $platform[0].headerSha256 and
+              .assets["windows-x64"].archive == ("wang-" + .version + "-x86_64-pc-windows-msvc.msi") and
+              (.assets["windows-x64"] | (.archiveSha256 | sha) and (.compilerSha256 | sha) and (.hostSha256 | sha))
+            ' "$pin" >/dev/null || { echo "::error::Invalid Wang lock or unexpected Windows x64 MSI layout."; exit 1; }
+            rev="$(jq -r .commit "$pin" | tr -d '\r')"
+            tag="$(jq -r .tag "$pin" | tr -d '\r')"
+            [[ "$tag" =~ ^v[0-9]+[.][0-9]+[.][0-9]+$ ]]
+            ref="refs/tags/$tag"
+          fi
+          [[ "$rev" =~ ^[a-f0-9]{40}$ ]]
+          [[ -z "$EXPECTED" || "$EXPECTED" == "$rev" ]] || { echo "::error::Requested Wang commit does not match the selected lock"; exit 1; }
+          echo "Wang source $ref at $rev"
+          echo "revision=$rev" >> "$GITHUB_OUTPUT"
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          repository: neko233-com/wang-mig
+          ref: ${{ steps.compiler.outputs.ref }}
+          path: wang
+          persist-credentials: false
+      - name: Verify the exact source revision
+        shell: bash
+        env:
+          REV: ${{ steps.compiler.outputs.revision }}
+        run: |
+          set -euo pipefail
+          test "$(git -C wang rev-parse HEAD)" = "$REV"
+          test -z "$(git -C wang status --porcelain)"
+      - name: Verify and extract the published Wang toolchain
+        if: ${{ !inputs.snapshot_preview }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          pin=BlackEngine/editor/wang-release.json
+          archive="$(jq -r '.assets["windows-x64"].archive' "$pin" | tr -d '\r')"
+          sha="$(jq -r '.assets["windows-x64"].archiveSha256' "$pin" | tr -d '\r')"
+          tag="$(jq -r .tag "$pin" | tr -d '\r')"
+          base="https://github.com/neko233-com/wang-mig/releases/download/$tag"
+          fetch() { curl --proto '=https' --proto-redir '=https' --fail --location --retry 3 --silent --show-error "$1" -o "$2"; }
+          check_digest() {
+            test "$(sha256sum < "$1" | cut -d' ' -f1)" = "$2" || { echo "::error::Wang archive or payload digest mismatch for $1"; exit 1; }
+          }
+          gh api --hostname github.com "repos/neko233-com/wang-mig/releases/tags/$tag" > release.json
+          unset GH_TOKEN
+          jq -e --arg tag "$tag" --arg name "$archive" --arg base "$base" --arg sha "$sha" '
+            .tag_name == $tag and .draft == false and .prerelease == false and
+            ([.assets[] | select(.name == $name and .state == "uploaded" and .digest == ("sha256:" + $sha)
+              and .browser_download_url == ($base + "/" + $name))] | length == 1)
+          ' release.json >/dev/null || { echo "::error::Expected one published, stable Wang MSI with the locked SHA-256."; exit 1; }
+          fetch "$base/SHA256SUMS" SHA256SUMS
+          awk -v file="$archive" -v expected="$sha" '$2==file {n++; if ($1!=expected) bad=1} END {exit (n!=1 || bad)}' SHA256SUMS
+          fetch "$base/$archive" "$archive"
+          check_digest "$archive" "$sha"
           tools="$(cygpath -u "$RUNNER_TEMP")/wang-release"
+          test ! -e "$tools"
           MSYS2_ARG_CONV_EXCL='*' msiexec.exe /a "$(cygpath -aw "$archive")" /qn "TARGETDIR=$(cygpath -aw "$tools")"
-          mapfile -t compilers < <(find "$tools" -name wang.exe -type f)
-          test "${#compilers[@]}" = 1
+          mapfile -t compilers < <(find "$tools" -iname wang.exe -type f)
+          mapfile -t hosts < <(find "$tools" -iname wang_host.dll -type f)
+          [[ "${#compilers[@]}" == 1 && "${#hosts[@]}" == 1 ]]
           exe="${compilers[0]}"
-          echo "$(jq -r '.assets["windows-x64"].compilerSha256' "$pin")  $exe" | sha256sum --check
-          echo "$(jq -r '.assets["windows-x64"].hostSha256' "$pin")  $(dirname "$exe")/wang_host.dll" | sha256sum --check
-          test "$("$exe" --version)" = "wang $(jq -r .version "$pin")"
-          "$exe" run --help | grep -q -- --editor-entry
-          dotnet tool install wix --version 5.0.2 --tool-path "$RUNNER_TEMP/wix"
+          test "${hosts[0]}" = "$(dirname "$exe")/wang_host.dll"
+          check_digest "$exe" "$(jq -r '.assets["windows-x64"].compilerSha256' "$pin" | tr -d '\r')"
+          check_digest "${hosts[0]}" "$(jq -r '.assets["windows-x64"].hostSha256' "$pin" | tr -d '\r')"
           echo "WANG_EXE=$(cygpath -aw "$exe")" >> "$GITHUB_ENV"
-          echo "WIX_EXE=$RUNNER_TEMP\\wix\\wix.exe" >> "$GITHUB_ENV"
+      - name: Build Windows x64 preview compiler and host from the locked commit
+        if: ${{ inputs.snapshot_preview }}
+        working-directory: wang
+        shell: bash
+        env:
+          REV: ${{ steps.compiler.outputs.revision }}
+        run: |
+          set -euo pipefail
+          rustc +stable -vV | tr -d '\r' | grep -Fx 'host: x86_64-pc-windows-msvc'
+          pwsh -NoProfile -File scripts/build-aot-runtime.ps1
+          cargo +stable build --locked --release -p wang-cli -p wang-host --target x86_64-pc-windows-msvc
+          exe=target/x86_64-pc-windows-msvc/release/wang.exe
+          host="$(dirname "$exe")/wang_host.dll"
+          test -x "$exe" && test -s "$host"
+          echo "BE_WANG_COMMIT=$REV" >> "$GITHUB_ENV"
+          echo "BE_WANG_SHA256=$(sha256sum "$exe" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "BE_WANG_HOST_SHA256=$(sha256sum "$host" | cut -d' ' -f1)" >> "$GITHUB_ENV"
+          echo "WANG_EXE=$(cygpath -aw "$exe")" >> "$GITHUB_ENV"
+      - name: Require native x64 PE files and current Wang syntax
+        shell: bash
+        env:
+          SNAPSHOT: ${{ inputs.snapshot_preview }}
+        run: |
+          set -euo pipefail
+          exe="$(cygpath -u "$WANG_EXE")"
+          host="$(dirname "$exe")/wang_host.dll"
+          # Validate DOS magic, PE signature, AMD64, PE32+ and the DLL bit before execution.
+          check_x64() {
+            local file=$1 expected=$2 offset flags
+            test "$(od -An -tx1 -N2 "$file" | tr -d '[:space:]')" = 4d5a
+            offset=$(od -An -tu4 -j60 -N4 "$file" | tr -d '[:space:]')
+            [[ "$offset" =~ ^[0-9]+$ && "$offset" -ge 64 ]]
+            test "$(od -An -tx1 -j"$offset" -N6 "$file" | tr -d '[:space:]')" = 504500006486
+            test "$(od -An -tx1 -j"$((offset+24))" -N2 "$file" | tr -d '[:space:]')" = 0b02
+            flags=$(od -An -tu2 -j"$((offset+22))" -N2 "$file" | tr -d '[:space:]')
+            (( (flags & 0x2002) == expected ))
+          }
+          check_x64 "$exe" 0x0002
+          check_x64 "$host" 0x2002
+          sha256sum "$exe" "$host"
+          wc -c "$exe" "$host"
+          if [[ "$SNAPSHOT" != true ]]; then
+            version="$(jq -r .version BlackEngine/editor/wang-release.json | tr -d '\r')"
+            test "$("$exe" --version | tr -d '\r')" = "wang $version"
+          fi
+          "$exe" run --help | grep -- --editor-entry
+          "$exe" check BlackEngine/tools/source/Host.wang --ownership || {
+            echo "::error::Wang must accept const, var and PascalCase annotations. Use a compatible verified release or request the locked snapshot preview."
+            exit 1
+          }
+      - name: Install WiX 5
+        shell: bash
+        run: |
+          set -euo pipefail
+          tools="$(cygpath -u "$RUNNER_TEMP")/wix"
+          dotnet tool install wix --version 5.0.2 --tool-path "$tools"
+          test -f "$tools/wix.exe"
+          echo "WIX_EXE=$(cygpath -aw "$tools/wix.exe")" >> "$GITHUB_ENV"
           echo "DOTNET_ROLL_FORWARD=Major" >> "$GITHUB_ENV"
       - name: Check the editor and test both Wang backends
         working-directory: BlackEngine
         shell: cmd
         run: |
           "%WANG_EXE%" run tools/be.wang -- prepare-gui || exit /b 1
+          "%WANG_EXE%" run tools/be.wang -- gui check || exit /b 1
           "%WANG_EXE%" run tools/be.wang -- editor check || exit /b 1
           "%WANG_EXE%" run tools/be.wang -- self-test || exit /b 1
-          "%WANG_EXE%" run tools/be.wang -- unit desktop_targets,installed_startup || exit /b 1
+          "%WANG_EXE%" run tools/be.wang -- unit desktop_targets,installed_startup,project_picker,project_hub || exit /b 1
       - name: Build and verify the native Full ZIP and MSI
         shell: cmd
         working-directory: BlackEngine
+        env:
+          BUNDLED: ${{ inputs.bundled_wang || inputs.snapshot_preview }}
         run: |
-          "%WANG_EXE%" run tools/be.wang -- pack --target windows-x64 --out build/windows-release || exit /b 1
+          set "EXTRA="
+          if /I "%BUNDLED%"=="true" set "EXTRA=--bundled-wang"
+          "%WANG_EXE%" run tools/be.wang -- pack %EXTRA% --target windows-x64 --out build/windows-release || exit /b 1
+      - name: Check both artifacts and the PowerShell installer
+        shell: pwsh
+        working-directory: BlackEngine
+        env:
+          VERIFY_INSTALL: ${{ inputs.verify_install }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $dir = (Resolve-Path -LiteralPath 'build/windows-release').Path
+          $sums = Join-Path $dir 'SHA256SUMS.txt'
+          $msi = @(Get-ChildItem -LiteralPath $dir -File -Filter '*-windows-x64-Full.msi')
+          $zip = @(Get-ChildItem -LiteralPath $dir -File -Filter '*-windows-x64-Full.zip')
+          if ($msi.Count -ne 1 -or $zip.Count -ne 1 -or $msi[0].BaseName -cne $zip[0].BaseName) {
+            throw 'Missing or mismatched Windows x64 artifacts'
+          }
+          $lines = @(Get-Content -LiteralPath $sums)
+          $scripts = @(Get-Item -LiteralPath "$dir/install.ps1","$dir/install.sh")
+          foreach ($item in @($msi[0], $zip[0]) + $scripts) {
+            $sha = (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash.ToLowerInvariant()
+            if ($lines -cnotcontains "$sha  $($item.Name)") { throw "Digest mismatch $($item.Name)" }
+          }
+          foreach ($script in $scripts) {
+            if ((Get-FileHash -LiteralPath $script.FullName).Hash -cne (Get-FileHash -LiteralPath $script.Name).Hash) {
+              throw "Packaged script differs from the checked source: $($script.Name)"
+            }
+          }
+          & "$dir/install.ps1" -Package $msi[0].FullName -Checksums $sums -VerifyOnly
+          if ($env:VERIFY_INSTALL -eq 'true') {
+            & ./tools/test-windows-msi-install.ps1 -Msi $msi[0].FullName -AllowInstall -UseInstallScript
+          }
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: windows-x64-${{ github.sha }}

@@ -10,16 +10,17 @@
 //                  active one, and blends the previous shot into the new one.
 //   Shot           the resolved output (position/look/up/lens) the renderer eats.
 //
-// Memory: classes are heap nodes reused across frames; ticking allocates no
-// lists and no per-frame objects. Damping is the classic critically damped
-// SmoothDamp, so behavior is frame-rate independent and deterministic.
+// The brain reuses its shot storage and scene bounds across ticks.
+// Public shot results are detached snapshots. Damping uses SmoothDamp.
 
 import "../core/Bmath.wang" as bmath;
 import "../core/Scene.wang" as scene;
+import "Occlusion.wang" as occlusion;
+import "CameraScene.wang" as camera_scene;
 
 @Version("1")
 
-// Resolved camera output. Value type: copied, never heap-allocated per frame.
+// A detached vector for snapshot APIs.
 fn VectorCopy(v: bmath.Vec3) -> bmath.Vec3 {
     return bmath.V3(v.x, v.y, v.z);
 }
@@ -58,12 +59,143 @@ pub class Shot {
         self.ortho = s.ortho;
         self.ortho_size = s.ortho_size;
     }
+
+    // The brain's live output owns these vectors. Snapshot remains the API
+    // for callers that retain a previous shot or pass it to a timeline.
+    fn Sample(v: VirtualCamera) {
+        self.position.x = v.pos.x + v.impulse.x;
+        self.position.y = v.pos.y + v.impulse.y;
+        self.position.z = v.pos.z + v.impulse.z;
+        if (v.noise.enabled) {
+            const n = NoiseSample(v.noise, v.noise_time);
+            self.position.x += n.x; self.position.y += n.y; self.position.z += n.z;
+        }
+        self.look.x = v.look.x; self.look.y = v.look.y; self.look.z = v.look.z;
+        self.up.x = 0.0; self.up.y = 1.0; self.up.z = 0.0;
+        self.fov = v.fov; self.near = v.near; self.far = v.far;
+        self.ortho = v.ortho; self.ortho_size = v.ortho_size;
+    }
+
+    fn ScaleDistance(scale: float64) {
+        self.position.x = self.look.x + (self.position.x - self.look.x) * scale;
+        self.position.y = self.look.y + (self.position.y - self.look.y) * scale;
+        self.position.z = self.look.z + (self.position.z - self.look.z) * scale;
+    }
+
+    // Interpolate around the aim instead of through it. Lens, look point
+    // and roll keep their normal interpolation. Degenerate endpoints keep
+    // the linear position because their viewing axis is undefined.
+    fn Orbit(a: Shot, b: Shot, k: float64) {
+        const ax = a.position.x-a.look.x; const ay = a.position.y-a.look.y; const az = a.position.z-a.look.z;
+        const bx = b.position.x-b.look.x; const by = b.position.y-b.look.y; const bz = b.position.z-b.look.z;
+        const ah = Math.Sqrt(ax*ax+az*az); const bh = Math.Sqrt(bx*bx+bz*bz);
+        const da = Math.Sqrt(ah*ah+ay*ay); const db = Math.Sqrt(bh*bh+by*by);
+        if (da <= 1e-6 || db <= 1e-6) { return; }
+        var start = Math.Atan2(ax,az);
+        var end = Math.Atan2(bx,bz);
+        if (ah < da*1e-6) { start = end; }
+        if (bh < db*1e-6) { end = start; }
+        var angle = end-start;
+        if (angle > Math.Pi()) { angle -= 2.0*Math.Pi(); }
+        if (angle <= -Math.Pi()) { angle += 2.0*Math.Pi(); }
+        const yaw = start+angle*k;
+        const pitch = bmath.Lerpf(Math.Atan2(ay,ah),Math.Atan2(by,bh),k);
+        const distance = bmath.Lerpf(da,db,k);
+        const horizontal = Math.Cos(pitch)*distance;
+        self.position.x = self.look.x + Math.Sin(yaw)*horizontal;
+        self.position.y = self.look.y + Math.Sin(pitch)*distance;
+        self.position.z = self.look.z + Math.Cos(yaw)*horizontal;
+        // Opposite up hints can cancel halfway through a top-to-bottom
+        // transition. Use the tangent to the arc for that singular basis.
+        const dot = (self.up.x*Math.Sin(yaw) + self.up.z*Math.Cos(yaw))*Math.Cos(pitch)
+            + self.up.y*Math.Sin(pitch);
+        if (bmath.V3Dot(self.up,self.up) < 1e-12 || Math.Abs(dot) >= 0.999999) {
+            self.up.x = -Math.Sin(yaw)*Math.Sin(pitch);
+            self.up.y = Math.Cos(pitch);
+            self.up.z = -Math.Cos(yaw)*Math.Sin(pitch);
+        }
+    }
+
+    fn Frame(world: camera_scene.CameraScene, slot: int32, aspect: float64, fill: float64) -> bool {
+        if (self.ortho || slot < 0 || fill <= 0.0) { return false; }
+        const x = self.position.x-self.look.x;
+        const y = self.position.y-self.look.y;
+        const z = self.position.z-self.look.z;
+        const length = Math.Sqrt(x*x+y*y+z*z);
+        if (length-length != 0.0) { return false; }
+        // A new mount without an explicit offset faces the scene along -Z.
+        // For a vertical view use a horizontal up hint to avoid a zero basis.
+        if (length > 0.000001 && x*x + z*z < length*length*1e-12) {
+            self.up.y = 0.0; self.up.z = -1.0;
+            if (y < 0.0) { self.up.z = 1.0; }
+        }
+        const fit = world.FitDistance(slot, self.look, self.position, self.up,
+            self.fov, self.near, self.far, aspect, fill);
+        if (fit <= 0.0) {
+            self.up.y = 1.0; self.up.z = 0.0;
+            return false;
+        }
+        if (length <= 0.000001) {
+            self.position.x = self.look.x;
+            self.position.y = self.look.y;
+            self.position.z = self.look.z + fit;
+        } else if (fit != length) { self.ScaleDistance(fit/length); }
+        return true;
+    }
 }
 
 // One scalar critically damped spring step result.
 pub class Damp1 {
     value: float64;
     velocity: float64;
+
+    // Critically damped spring with a third-order approximation of exp(-x).
+    fn Step(current: float64, target: float64, velocity: float64, smooth: float64, dt: float64) {
+        if (dt-dt != 0.0 || dt < 0.0 || (dt == 0.0 && smooth > 0.0)) {
+            self.value = current; self.velocity = velocity; return;
+        }
+        self.value = target; self.velocity = 0.0;
+        const change = current - target;
+        if (smooth <= 0.0 || change == 0.0) { return; }
+        const omega = 2.0 / Math.Max(0.0001, smooth);
+        const x = omega * dt;
+        const x2 = x * x;
+        const exp_term = 1.0 / (1.0 + x + 0.48 * x2 + 0.235 * x2 * x);
+        const temp = (velocity + omega * change) * dt;
+        const out = target + (change + temp) * exp_term;
+        // A moving target can stop or reverse. Do not coast past it.
+        if ((change < 0.0 && out < target) || (change > 0.0 && out > target)) {
+            self.value = out;
+            self.velocity = (velocity - omega * temp) * exp_term;
+        }
+    }
+}
+
+// Output belongs to the spring. Never write into caller-supplied camera
+// vectors, which may be views of a scene entity's transform.
+class Spring3 {
+    axis: Damp1;
+    position: bmath.Vec3;
+    velocity: bmath.Vec3;
+
+    fn Step(p: bmath.Vec3, v: bmath.Vec3, target: bmath.Vec3, offset: bmath.Vec3,
+            damping: bmath.Vec3, width: float64, height: float64, dt: float64) {
+        const x = DeadZoneAxis(p.x, target.x + offset.x, width);
+        const y = DeadZoneAxis(p.y, target.y + offset.y, height);
+        const z = DeadZoneAxis(p.z, target.z + offset.z, width);
+        self.axis.Step(p.x, x, v.x, damping.x, dt);
+        self.position.x = self.axis.value; self.velocity.x = self.axis.velocity;
+        self.axis.Step(p.y, y, v.y, damping.y, dt);
+        self.position.y = self.axis.value; self.velocity.y = self.axis.velocity;
+        self.axis.Step(p.z, z, v.z, damping.z, dt);
+        self.position.z = self.axis.value; self.velocity.z = self.axis.velocity;
+    }
+}
+
+fn Spring() -> Spring3 {
+    return new Spring3 {
+        axis: new Damp1 { value: 0.0, velocity: 0.0 }, position: Zero3(), velocity: Zero3(),
+    };
 }
 
 // Deterministic procedural shake profile. Value noise per axis; no wall clock,
@@ -104,6 +236,8 @@ pub class VirtualCamera {
     look: bmath.Vec3;
     vel_pos: bmath.Vec3;
     vel_look: bmath.Vec3;
+    mount: Rc<Spring3>;
+    aim: Rc<Spring3>;
     // framing
     damping: bmath.Vec3;
     dead_w: float64;
@@ -131,6 +265,19 @@ pub class VirtualCamera {
         self.has_look = true;
     }
 
+    // Reuse target vectors while tracking. Always detach the first samples
+    // from any vectors that were assigned directly by the calling game.
+    fn SampleTarget(p: bmath.Vec3, snap: bool) {
+        if (snap) {
+            self.SetFollow(p);
+            self.SetLookAt(p);
+            self.Snap();
+            return;
+        }
+        self.follow.x = p.x; self.follow.y = p.y; self.follow.z = p.z;
+        self.look_at.x = p.x; self.look_at.y = p.y; self.look_at.z = p.z;
+    }
+
     fn SetOffset(p: bmath.Vec3) {
         self.offset = VectorCopy(p);
     }
@@ -144,8 +291,8 @@ pub class VirtualCamera {
     }
 
     fn SetDeadZone(w: float64, h: float64) {
-        self.dead_w = w;
-        self.dead_h = h;
+        self.dead_w = Math.Max(0.0, w);
+        self.dead_h = Math.Max(0.0, h);
     }
 
     fn SetPriority(p: int64) {
@@ -168,26 +315,19 @@ pub class VirtualCamera {
     }
 
     fn Tick(dt: float64) {
+        if (dt-dt != 0.0 || dt < 0.0) { return; }
         if (self.has_follow) {
-            const goal = bmath.V3Add(self.follow, self.offset);
-            const dx = DeadZoneAxis(self.pos.x, goal.x, self.dead_w);
-            const dy = DeadZoneAxis(self.pos.y, goal.y, self.dead_h);
-            const dz = DeadZoneAxis(self.pos.z, goal.z, self.dead_w);
-            const sx = SmoothDamp(self.pos.x, dx, self.vel_pos.x, self.damping.x, dt);
-            const sy = SmoothDamp(self.pos.y, dy, self.vel_pos.y, self.damping.y, dt);
-            const sz = SmoothDamp(self.pos.z, dz, self.vel_pos.z, self.damping.z, dt);
-            self.pos = bmath.V3(sx.value, sy.value, sz.value);
-            self.vel_pos = bmath.V3(sx.velocity, sy.velocity, sz.velocity);
+            self.mount.Get().Step(self.pos, self.vel_pos, self.follow, self.offset, self.damping, self.dead_w, self.dead_h, dt);
+            self.pos = self.mount.Get().position;
+            self.vel_pos = self.mount.Get().velocity;
         }
         if (self.has_look) {
-            const aim = bmath.V3Add(self.look_at, self.aim_offset);
-            const lx = SmoothDamp(self.look.x, aim.x, self.vel_look.x, self.damping.x, dt);
-            const ly = SmoothDamp(self.look.y, aim.y, self.vel_look.y, self.damping.y, dt);
-            const lz = SmoothDamp(self.look.z, aim.z, self.vel_look.z, self.damping.z, dt);
-            self.look = bmath.V3(lx.value, ly.value, lz.value);
-            self.vel_look = bmath.V3(lx.velocity, ly.velocity, lz.velocity);
+            self.aim.Get().Step(self.look, self.vel_look, self.look_at, self.aim_offset, self.damping, 0.0, 0.0, dt);
+            self.look = self.aim.Get().position;
+            self.vel_look = self.aim.Get().velocity;
         }
-        if (self.impulse_decay > 0.0 && dt > 0.0) {
+        if (self.impulse_decay > 0.0 && dt > 0.0 &&
+            (self.impulse.x != 0.0 || self.impulse.y != 0.0 || self.impulse.z != 0.0)) {
             var k = 1.0 - dt * self.impulse_decay;
             if (k < 0.0) { k = 0.0; }
             self.impulse = bmath.V3Scale(self.impulse, k);
@@ -198,25 +338,186 @@ pub class VirtualCamera {
 
 class CameraBinding {
     owner: Rc<VirtualCamera>;
+    tracking: bool;
+    target: int64;
+    slot: int32;
+    snap: bool;
+    aspect: float64;
+    fill: float64;
+
+    fn Track(id: int64, on: bool) {
+        self.tracking = on;
+        self.target = id;
+        self.slot = -1;
+        self.snap = on;
+        if (!on) { self.fill = 0.0; }
+    }
+
+    fn Frame(aspect: float64, fill: float64) -> bool {
+        if (!self.tracking || self.owner.Get().ortho || aspect-aspect != 0.0 || fill-fill != 0.0 || aspect <= 0.0
+            || !(fill >= 0.0 && fill <= 1.0)) { return false; }
+        self.aspect = aspect;
+        self.fill = fill;
+        return true;
+    }
+
+    // IDs are authoritative. A slot is only an acceleration hint, since
+    // deleting another entity can shift every position in the scene list.
+    fn Available(world: camera_scene.CameraScene) -> bool {
+        if (!self.tracking) { return true; }
+        self.slot = world.Find(self.target, self.slot);
+        if (self.slot < 0) { self.snap = true; return false; }
+        return true;
+    }
+
+    fn Sample(world: camera_scene.CameraScene) -> bool {
+        if (!self.tracking) { return false; }
+        const snap = self.snap;
+        self.owner.Get().SampleTarget(world.owner.Get().entities.Get(self.slot).transform.position, snap);
+        self.snap = false;
+        return snap;
+    }
+}
+
+// World-space bounds owned by the brain. Update the same record for a
+// moving door, or disable it without rebuilding the list each frame.
+pub class CameraObstacle {
+    enabled: bool;
+    a: bmath.Vec3;
+    b: bmath.Vec3;
+
+    fn Entry(start: bmath.Vec3, end: bmath.Vec3, padding: float64) -> float64 {
+        return occlusion.SightEntry(start.x, start.y, start.z, end.x, end.y, end.z,
+            self.a.x, self.a.y, self.a.z, self.b.x, self.b.y, self.b.z, padding);
+    }
+}
+
+pub class CameraBoom {
+    boxes: List<CameraObstacle>;
+    world: camera_scene.CameraScene;
+    radius: float64;         // extra clearance on each box face
+    return_speed: float64;   // world units/second, <= 0 snaps out
+    blocked: bool;
+    recovering: bool;
+    distance: float64;
+
+    fn AddBox(a: bmath.Vec3, b: bmath.Vec3) -> int32 {
+        const index = self.boxes.Len();
+        self.boxes.Push(new CameraObstacle { enabled: true, a: VectorCopy(a), b: VectorCopy(b) });
+        return index;
+    }
+
+    // Use on teleports. A hard camera cut also discards the previous limit.
+    fn Reset() {
+        self.blocked = false;
+        self.recovering = false;
+        self.distance = 0.0;
+        self.world.blocker = -1;
+    }
+
+    fn Resolve(shot: Shot, dt: float64) {
+        self.ResolveFrame(shot, dt, -1);
+    }
+
+    // Correct only the final shot, never the follow springs or authored pose.
+    fn ResolveFrame(shot: Shot, dt: float64, subject: int32) {
+        const eye = shot.position;
+        const aim = shot.look;
+        const dx = eye.x - aim.x;
+        const dy = eye.y - aim.y;
+        const dz = eye.z - aim.z;
+        const length = Math.Sqrt(dx*dx + dy*dy + dz*dz);
+        if (length-length != 0.0 || length <= 0.000001) { self.Reset(); return; }
+        const padding = Math.Max(0.0, self.radius);
+        var nearest = self.world.Nearest(aim, eye, padding, subject);
+        if (nearest < 0.0) { nearest = 2.0; }
+        for box in self.boxes {
+            if (!box.enabled) { continue; }
+            const entry = box.Entry(aim, eye, padding);
+            if (entry >= 0.0 && entry < nearest) {
+                nearest = entry;
+                self.world.blocker = -1;
+            }
+        }
+        self.blocked = nearest <= 1.0;
+        var limit = length;
+        if (self.blocked) {
+            // Leave a gap even at radius zero. For an embedded target there
+            // is no clear segment, but keep a nonzero view direction.
+            limit = Math.Max(0.000001, nearest * length - 0.00001);
+        }
+        if (self.recovering && self.return_speed > 0.0) {
+            limit = Math.Min(limit, self.distance + Math.Max(dt, 0.0) * self.return_speed);
+        }
+        self.distance = limit;
+        self.recovering = limit < length;
+        if (self.recovering) { shot.ScaleDistance(limit / length); }
+    }
 }
 
 pub class CameraBrain {
     vcams: List<CameraBinding>;
+    boom: CameraBoom;
     active_id: int64;
     out: Shot;
     prev: Shot;
     has_out: bool;
     has_prev: bool;
+    framed: bool;
     blend_time: float64;
     blend_elapsed: float64;
-    blend_style: string; // linear | ease_in | ease_out | smooth
+    blend_style: string; // linear | ease_in | ease_out | smooth | orbit
     switches: int64;
 
     fn Add(v: VirtualCamera) {
-        self.vcams.Push(new CameraBinding { owner: Rc.New(v) });
+        self.vcams.Push(Binding(v));
         if (self.active_id < 0) {
             self.active_id = v.id;
         }
+    }
+
+    // Source actors stay owned by their scene. A scene switch drops all
+    // geometric caches and re-acquires tracked actors by stable ID.
+    pub fn BindScene(world: scene.Scene) {
+        self.boom.world.Bind(world);
+        self.boom.Reset();
+        for view in self.vcams {
+            if (view.tracking) { view.Track(view.target, true); }
+        }
+        self.has_prev = false;
+        self.framed = false;
+    }
+
+    pub fn UnbindScene() {
+        self.boom.world.Unbind();
+        self.boom.Reset();
+        for view in self.vcams { view.Track(0, false); }
+        self.framed = false;
+    }
+
+    // A streamed target can be absent at registration time. Its camera
+    // becomes eligible as soon as the entity enters the bound scene.
+    pub fn Track(cameraId: int64, targetId: int64) -> bool {
+        const i = BrainFind(self, cameraId);
+        if (i < 0 || !self.boom.world.bound) { return false; }
+        self.vcams.Get(i as int32).Track(targetId, true);
+        return true;
+    }
+
+    pub fn Untrack(cameraId: int64) -> bool {
+        const i = BrainFind(self, cameraId);
+        if (i < 0) { return false; }
+        self.vcams.Get(i as int32).Track(0, false);
+        return true;
+    }
+
+    // Keep a tracked mesh within the specified fraction of the viewport.
+    // Pass the current width / height, then e.g. 0.8 for 10% margins.
+    // A zero fill restores the authored distance. Collision has priority.
+    pub fn FrameTarget(cameraId: int64, aspect: float64, fill: float64) -> bool {
+        const i = BrainFind(self, cameraId);
+        if (i < 0) { return false; }
+        return self.vcams.Get(i as int32).Frame(aspect, fill);
     }
 
     fn SetActive(id: int64) {
@@ -239,11 +540,17 @@ pub class CameraBrain {
         v.priority = 1;
     }
 
-    fn Tick(dt: float64) -> Shot {
-        if (self.vcams.Len() == 0) {
-            return self.out.Snapshot();
+    // Hot path for the registry and game loops that consume out immediately.
+    pub fn Advance(dt: float64) -> bool {
+        if (dt-dt != 0.0 || dt < 0.0) { return false; }
+        const index = BrainBestIndex(self);
+        if (index < 0) {
+            // Hold the last visible shot without advancing a disabled camera.
+            self.framed = false;
+            return false;
         }
-        const best = BrainBest(self);
+        const view = self.vcams.Get(index);
+        const best = view.owner.Get();
         if (best.id != self.active_id) {
             if (self.has_out) {
                 self.prev.CopyFrom(self.out);
@@ -254,22 +561,33 @@ pub class CameraBrain {
             self.switches += 1;
             if (self.blend_time <= 0.0) {
                 self.has_prev = false;
+                self.boom.Reset();
             }
         }
+        if (view.Sample(self.boom.world) && !self.has_prev) { self.boom.Reset(); }
         VcamTick(best, dt);
-        var result = VcamShot(best);
+        self.out.Sample(best);
+        self.framed = self.out.Frame(self.boom.world, view.slot, view.aspect, view.fill);
         if (self.has_prev && self.blend_elapsed < self.blend_time) {
             self.blend_elapsed += dt;
             if (self.blend_elapsed >= self.blend_time) {
                 self.has_prev = false;
             } else {
                 const t = self.blend_elapsed / self.blend_time;
-                result = ShotLerp(self.prev, result, Ease(self.blend_style, t));
+                self.out.CopyFrom(Blend(self.prev, self.out, self.blend_style, t));
             }
+        } else { self.has_prev = false; }
+        if (self.boom.world.bound || self.boom.boxes.Len() > 0 || self.boom.recovering) {
+            self.boom.ResolveFrame(self.out, dt, view.slot);
         }
-        self.out.CopyFrom(result);
+        if (self.has_prev || self.boom.recovering) { self.framed = false; }
         self.has_out = true;
-        return result;
+        return true;
+    }
+
+    fn Tick(dt: float64) -> Shot {
+        self.Advance(dt);
+        return self.out.Snapshot();
     }
 }
 
@@ -277,32 +595,11 @@ pub class CameraBrain {
 // scalar helpers
 // ---------------------------------------------------------------------------
 
-fn Maxf(a: float64, b: float64) -> float64 {
-    if (a > b) { return a; }
-    return b;
-}
-
-fn Absf(a: float64) -> float64 {
-    if (a < 0.0) { return -a; }
-    return a;
-}
-
-// Critically damped spring (Game Programming Gems 4). No exp() needed: the
-// exponential is approximated by a 3rd-order rational term, stable for any dt.
+// Standalone callers get a fresh result. Camera ticks reuse the same axes.
 pub fn SmoothDamp(current: float64, target: float64, velocity: float64, smooth_time: float64, dt: float64) -> Damp1 {
-    if (smooth_time <= 0.0) {
-        return new Damp1 { value: target, velocity: 0.0 };
-    }
-    const st = Maxf(0.0001, smooth_time);
-    const omega = 2.0 / st;
-    const x = omega * dt;
-    const x2 = x * x;
-    const exp_term = 1.0 / (1.0 + x + 0.48 * x2 + 0.235 * x2 * x);
-    const change = current - target;
-    const temp = (velocity + omega * change) * dt;
-    const new_vel = (velocity - omega * temp) * exp_term;
-    const out = target + (change + temp) * exp_term;
-    return new Damp1 { value: out, velocity: new_vel };
+    const result = new Damp1 { value: current, velocity: velocity };
+    result.Step(current, target, velocity, smooth_time, dt);
+    return result;
 }
 
 // Dead-zone axis: inside the band the camera holds; outside it follows so the
@@ -338,6 +635,8 @@ pub fn VcamNew(id: int64, name: string) -> VirtualCamera {
         look: Zero3(),
         vel_pos: Zero3(),
         vel_look: Zero3(),
+        mount: Rc.New(Spring()),
+        aim: Rc.New(Spring()),
         damping: bmath.V3(0.2, 0.2, 0.2),
         dead_w: 0.0,
         dead_h: 0.0,
@@ -399,19 +698,18 @@ pub fn VcamTick(v: VirtualCamera, dt: float64) {
     v.Tick(dt);
 }
 
+fn EmptyShot() -> Shot {
+    return new Shot {
+        position: Zero3(), look: Zero3(), up: bmath.V3(0.0, 1.0, 0.0),
+        fov: 60.0, near: 0.1, far: 1000.0, ortho: false, ortho_size: 5.0,
+    };
+}
+
 // Resolve the current Shot (position includes impulse + noise, look does not).
 pub fn VcamShot(v: VirtualCamera) -> Shot {
-    const n = NoiseSample(v.noise, v.noise_time);
-    return new Shot {
-        position: bmath.V3Add(bmath.V3Add(v.pos, v.impulse), n),
-        look: VectorCopy(v.look),
-        up: bmath.V3(0.0, 1.0, 0.0),
-        fov: v.fov,
-        near: v.near,
-        far: v.far,
-        ortho: v.ortho,
-        ortho_size: v.ortho_size,
-    };
+    const result = EmptyShot();
+    result.Sample(v);
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -430,6 +728,13 @@ pub fn ShotLerp(a: Shot, b: Shot, t: float64) -> Shot {
         ortho: b.ortho,
         ortho_size: bmath.Lerpf(a.ortho_size, b.ortho_size, k),
     };
+}
+
+fn Blend(a: Shot, b: Shot, style: string, t: float64) -> Shot {
+    const k = Ease(style, t);
+    const mixed = ShotLerp(a, b, k);
+    if (style == "orbit" && k > 0.0 && k < 1.0) { mixed.Orbit(a,b,k); }
+    return mixed;
 }
 
 // Bridge into the software renderer's camera. Ortho shots keep the perspective
@@ -452,16 +757,25 @@ pub fn ShotToCamera(s: Shot) -> scene.Camera {
 pub fn BrainNew() -> CameraBrain {
     return new CameraBrain {
         vcams: List.New(),
+        boom: new CameraBoom {
+            boxes: List.New(), world: camera_scene.New(), radius: 0.15, return_speed: 8.0,
+            blocked: false, recovering: false, distance: 0.0,
+        },
         active_id: -1,
-        out: VcamShot(VcamNew(0, "empty")),
-        prev: VcamShot(VcamNew(0, "empty")),
+        out: EmptyShot(),
+        prev: EmptyShot(),
         has_out: false,
         has_prev: false,
+        framed: false,
         blend_time: 0.5,
         blend_elapsed: 0.0,
         blend_style: "smooth",
         switches: 0,
     };
+}
+
+fn Binding(v: VirtualCamera) -> CameraBinding {
+    return new CameraBinding { owner: Rc.New(v), tracking: false, target: 0, slot: -1, snap: false, aspect: 1.0, fill: 0.0 };
 }
 
 pub fn BrainAdd(b: CameraBrain, v: VirtualCamera) {
@@ -488,15 +802,16 @@ pub fn BrainGet(b: CameraBrain, id: int64) -> VirtualCamera {
 }
 
 // Highest-priority active camera; first one wins ties.
-fn BrainBest(b: CameraBrain) -> VirtualCamera {
-    var best = b.vcams.Get(0 as int32).owner.Get();
-    var i: int64 = 1;
-    while (i < b.vcams.Len()) {
-        const c = b.vcams.Get(i as int32).owner.Get();
-        if (c.active && c.priority > best.priority) {
-            best = c;
+fn BrainBestIndex(b: CameraBrain) -> int32 {
+    var best: int32 = -1;
+    var priority: int64 = 0;
+    for i in 0..b.vcams.Len() {
+        const view = b.vcams.Get(i as int32);
+        const c = view.owner.Get();
+        if (c.active && view.Available(b.boom.world) && (best < 0 || c.priority > priority)) {
+            best = i as int32;
+            priority = c.priority;
         }
-        i += 1;
     }
     return best;
 }
@@ -639,7 +954,7 @@ pub class ClearShot {
             return self.to.Snapshot();
         }
         const k = self.elapsed / self.duration;
-        return ShotLerp(self.from, self.to, Ease(self.style, k));
+        return Blend(self.from, self.to, self.style, k);
     }
 }
 
@@ -680,7 +995,7 @@ pub class StateDrivenCamera {
     has_current: bool;
 
     fn Register(key: string, v: VirtualCamera) {
-        self.cams.Set(key, new CameraBinding { owner: Rc.New(v) });
+        self.cams.Set(key, Binding(v));
     }
 
     fn Select(key: string) {
@@ -781,7 +1096,7 @@ fn TimelineEnsureSorted(t: Timeline) {
 // same shot). Equal timestamps keep insertion order (stable sort).
 pub fn TimelineSample(t: Timeline, time: float64) -> Shot {
     if (t.keys.Len() == 0) {
-        return VcamShot(VcamNew(0, "empty"));
+        return EmptyShot();
     }
     TimelineEnsureSorted(t);
     const n = t.keys.Len();
@@ -797,7 +1112,7 @@ pub fn TimelineSample(t: Timeline, time: float64) -> Shot {
             const span = b.time - a.time;
             var k = 0.0;
             if (span > 0.0) { k = (time - a.time) / span; }
-            return ShotLerp(a.shot, b.shot, Ease(t.style, k));
+            return Blend(a.shot, b.shot, t.style, k);
         }
         i += 1;
     }

@@ -1,0 +1,148 @@
+import "../src/ui/PsdReader.wang" as psd;
+import "../src/ui/PsdCanvas.wang" as convert;
+import "../src/ui/CanvasAsset.wang" as asset;
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/ui/UiDocument.wang" as document;
+import "../src/ui/Typography.wang" as typography;
+import "../src/ui/Batch.wang" as batch;
+import "../src/core/PngDecode.wang" as decode;
+import "../src/core/Image.wang" as image;
+@Version("1")
+
+fn Doc(w:int64,h:int64)->psd.Document{
+    return new psd.Document{error:"",width:w,height:h,layers:List.New()};
+}
+fn Row(id:int64,parent:int32,group:bool,x:int64,y:int64,w:int64,h:int64)->psd.Layer{
+    var data=Bytes.New(0);
+    if(!group && w*h<500){
+        data=Bytes.New((w*h*4) as int32);
+        for i in 0..(data.Len()/4){
+            data[i*4]=255;data[i*4+3]=128;
+        }
+    }
+    return new psd.Layer{id:id,parent:parent,name:"角色 / 徽章",group:group,text:"",style:psd.NewStyle(),masked:false,persistent:false,
+        x:x,y:y,w:w,h:h,visible:true,opacity:255,rgba:data};
+}
+fn Reject(doc:psd.Document,folder:string){
+    const result=convert.Convert(doc,folder);
+    Assert(result.error!="" && result.body=="" && result.files.Len()==0 && result.pngs.Len()==0);
+}
+@Test
+fn GroupsImagePathsAndLosslessAlphaRoundTrip(){
+    const doc=Doc(32,16);
+    doc.layers.Push(Row(84,-1,true,-2,1,22,13));doc.layers.Push(Row(1,0,true,4,5,16,8));
+    const child=Row(5,1,false,7,6,6,4);child.name=" ../角色 / 袖口 🌱  ";child.opacity=128;
+    doc.layers.Push(child);const hidden=Row(76,-1,false,7,6,6,4);hidden.visible=false;hidden.name="   ";doc.layers.Push(hidden);
+    const result=convert.Convert(doc,"Portrait_01");
+    AssertEq(result.error,"");AssertEq(result.files.Len(),2);AssertEq(result.pngs.Len(),2);
+    AssertEq(result.files.Get(0),"layer-5.png");AssertEq(result.files.Get(1),"layer-76.png");
+    AssertEq(result.nextUid,85);
+    const a=asset.Decode(result.body);AssertEq(a.error,"");
+    AssertEq(a.names.Get(2),"../角色 / 袖口 🌱");AssertEq(a.names.Get(3),"");
+    AssertEq(asset.Resolve(a,5),2);AssertEq(a.kinds.Get(1),"RectTransform");
+    const sys=a.panel.sys;const layer=sys.elements.Get(2);
+    AssertEq(layer.parent_id,1);AssertEq(layer.rect.x,7.0);AssertEq(layer.rect.y,6.0);
+    AssertEq(layer.text,"assets/Portrait_01/layer-5.png");Assert(!sys.elements.Get(3).visible);
+    const png=decode.Decode(result.pngs.Get(0),100);Assert(png.ok);
+    AssertEq(png.width,6);AssertEq(png.height,4);
+    for i in 0..child.rgba.Len(){AssertEq(png.data[i],child.rgba[i]);}
+    Assert(sys.BindImage(2,new batch.Picture{w:png.width,h:png.height,rgba:png.data}));
+    const target=image.ImageNew(32,16);AssertEq(ui.CanvasRender(sys,target),1);
+    AssertEq(image.GetPixel(target,7,6),0x800000);AssertEq(image.GetPixel(target,6,6),0);
+}
+@Test
+fn CommonEdgeRoundingRetainsSourcePngResolution(){
+    const doc=Doc(1920,1080);
+    doc.layers.Push(Row(7,-1,true,103,51,100,80));
+    doc.layers.Push(Row(3,0,false,104,55,9,9));doc.layers.Push(Row(4,0,false,113,55,12,9));
+    const result=convert.Convert(doc,"Hud");
+    AssertEq(result.error,"");AssertEq(result.width,768);AssertEq(result.height,432);
+    const a=asset.Decode(result.body);AssertEq(a.error,"");
+    const left=a.panel.sys.elements.Get(1).rect;const right=a.panel.sys.elements.Get(2).rect;
+    AssertEq(left.x,42.0);AssertEq(left.x+left.w,right.x);AssertEq(right.x,45.0);
+    AssertEq(decode.Decode(result.pngs.Get(0),500).width,9);
+    const tall=Doc(1080,1920);tall.layers.Push(Row(1,-1,false,30,30,10,10));
+    const b=convert.Convert(tall,"Hud");AssertEq(b.width,288);AssertEq(b.height,512);
+}
+@Test
+fn OverlayBudgetCountsClippedImagesEvenWhenHidden(){
+    const d=Doc(768,512);d.layers.Push(Row(1,-1,true,0,0,768,512));
+    d.layers.Push(Row(2,0,false,0,0,768,512));d.layers.Push(Row(3,0,false,0,0,768,512));
+    AssertEq(convert.Scale(d),1000000);
+    const image=Row(4,0,false,-384,0,768,512);image.visible=false;d.layers.Push(image);
+    AssertEq(convert.Scale(d),1000000);
+    d.layers.Push(Row(5,-1,false,0,0,768,512));
+    const scale=convert.Scale(d);Assert(scale>0 && scale<1000000 && convert.Fits(d,scale));
+}
+@Test
+fn SafeNamesAndUntrustedDocumentRejection(){
+    const d=Doc(100,100);d.layers.Push(Row(3,-1,false,0,0,20,20));
+    for name in ["","..","x/y","x\\y","./sprites","folder.txt","file:stream","a\nb","COM1","nul","LPT9","foo "]{
+        Reject(d,name);
+    }
+    d.layers.Get(0).name="abc\t0";Reject(d,"Ui");
+    d.layers.Get(0).name="Panel";d.layers.Get(0).parent=0;Reject(d,"Ui");
+    d.layers.Get(0).parent= -1;d.layers.Push(Row(4,0,false,1,2,3,4));Reject(d,"Ui");
+    d.layers.Get(1).parent= -1;d.layers.Get(1).id=3;Reject(d,"Ui");
+    d.layers.Get(1).id=7;d.layers.Get(1).rgba=Bytes.New(2);Reject(d,"Ui");
+    const group=Doc(10,10);group.layers.Push(Row(1,-1,true,0,0,10,10));group.layers.Get(0).opacity=125;Reject(group,"Ui");
+    const large=Doc(50,50);var label="";
+    for i in 0..96{label+="层";}
+    for i in 0..256{const row=Row(i+1,-1,true,0,0,10,10);row.name=label;large.layers.Push(row);}
+    Reject(large,"Ui");large.layers.Push(Row(300,-1,true,0,0,10,10));Reject(large,"Ui");
+}
+@Test
+fn ReorderedHighIdsStayStableAndNeverCollide(){
+    const d=Doc(20,20);
+    d.layers.Push(Row(4294967295,-1,false,1,1,4,4));
+    d.layers.Push(Row(1,-1,false,2,2,4,4));
+    d.layers.Push(Row(2147483647,-1,false,3,3,4,4));
+    const first=convert.Convert(d,"Foo");AssertEq(first.error,"");AssertEq(first.nextUid,4);
+    AssertEq(first.files.Get(0),"layer-3.png");AssertEq(first.files.Get(1),"layer-1.png");
+    AssertEq(first.files.Get(2),"layer-2.png");d.layers.Swap(0,2);
+    const second=convert.Convert(d,"Foo");AssertEq(second.error,"");
+    AssertEq(second.files.Get(0),first.files.Get(2));AssertEq(second.files.Get(2),first.files.Get(0));
+}
+@Test
+fn EditableCjkLabelKeepsScaledLocalBoundsAndNoFlattenedDuplicate(){
+    const doc=Doc(1920,1080);
+    doc.layers.Push(Row(77,-1,true,50,40,720,320));
+    const text=Row(46,0,false,100,75,300,48);
+    text.visible=false;text.name="装备名称";text.text="守夜提灯 · 夜巡隊";
+    text.rgba=Bytes.New(300*48*4);
+    text.rgba[0]=255;text.rgba[3]=0;
+    text.rgba[4]=255;text.rgba[7]=64;
+    text.rgba[9]=204;text.rgba[10]=255;text.rgba[11]=250;
+    text.rgba[13]=102;text.rgba[14]=204;text.rgba[15]=250;
+    doc.layers.Push(text);doc.layers.Push(Row(52,0,false,120,240,18,14));
+    const c=convert.Convert(doc,"Station");AssertEq(c.error,"");
+    AssertEq(c.labels,1);Assert(c.warning.Contains("sans") && c.warning.Contains("effects"));
+    AssertEq(c.files.Len(),1);AssertEq(c.pngs.Len(),1);AssertEq(c.files.Get(0),"layer-52.png");
+    const a=asset.Decode(c.body);AssertEq(a.error,"");
+    AssertEq(asset.Resolve(a,46),1);AssertEq(a.kinds.Get(1),"Label");AssertEq(a.names.Get(1),"装备名称");
+    AssertEq(a.styles.Get(1),"sans,19,left,fit");
+    const e=a.panel.sys.elements.Get(1);Assert(!e.visible);AssertEq(e.parent_id,0);
+    AssertEq(e.color,0x0099e6);AssertEq(e.text,text.text);AssertEq(e.rect.x,40.0);AssertEq(e.rect.y,30.0);
+    AssertEq(e.rect.w,120.0);AssertEq(e.rect.h,19.0);
+    const live=document.Attach(a,typography.New());Assert(live.Text("#46","替换文字"));
+    AssertEq(e.text,"替换文字");AssertEq(text.text,"守夜提灯 · 夜巡隊");
+}
+@Test
+fn TextOnlyCanvasAndInvalidTextAreAtomic(){
+    const doc=Doc(80,60);const label=Row(32,-1,false,4,5,35,12);
+    label.text="开始";doc.layers.Push(label);
+    const c=convert.Convert(doc,"UI");AssertEq(c.error,"");AssertEq(c.files.Len(),0);
+    AssertEq(c.pngs.Len(),0);AssertEq(c.labels,1);AssertEq(c.nextUid,33);
+    AssertEq(asset.Decode(c.body).error,"");
+    doc.layers.Push(Row(33,-1,false,0,0,20,8));
+    label.text="a\nb%0A";
+    const multi=convert.Convert(doc,"UI");AssertEq(multi.error,"");
+    AssertEq(asset.Decode(multi.body).panel.sys.elements.Get(0).text,"a\nb%0A");
+    for invalid in ["a\tb","a\rb"]{
+        label.text=invalid;Reject(doc,"UI");
+    }
+    var long="";for i in 0..1025{long+="字";}
+    label.text=long;Reject(doc,"UI");label.text="OK";label.rgba=Bytes.New(0);Reject(doc,"UI");
+    const group=Doc(100,100);const g=Row(1,-1,true,4,4,48,24);
+    g.text="Invalid";group.layers.Push(g);Reject(group,"UI");
+}

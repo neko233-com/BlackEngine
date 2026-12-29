@@ -12,75 +12,77 @@ reflection, no exception control flow.
 
 ```wang
 import "../src/tools/GameTest.wang" as gt;
+import "../src/game/Arcade2D.wang" as arcade;
+@Version("1")
 
 class MyDispatcher implements gt.CaseDispatcher {
-    fn dispatch(name: string, ctx: gt.CaseCtx) -> void {
-        if name == "player_starts_alive" {
-            const p = spawn_player();
-            gt.assert_true(ctx, p.hp > 0, "player hp");
+    fn Dispatch(name: string, ctx: gt.CaseCtx) -> void {
+        if (name == "player_starts_alive") {
+            const p = arcade.New();
+            gt.AssertTrue(ctx, p.health > 0, "player hp");
             return;
         }
-        if name == "jump_apex" {
-            const y = simulate_jump_apex();
-            gt.assert_eq_f64(ctx, y, 2.25, 1e-6, "jump apex height");
+        if (name == "shot_hits_target") {
+            const hit = arcade.Swept(0, 0, 100, 0, 50, 0, 5);
+            gt.AssertTrue(ctx, hit, "shot crossed the target");
             return;
         }
-        gt.ctx_skip(ctx, "unknown case");
+        gt.CtxSkip(ctx, "unknown case");
     }
 }
 
 fn main() -> void {
-    const suite = gt.suite_new();
-    gt.suite_add(suite, "player_starts_alive");
-    gt.suite_add(suite, "jump_apex");
-    const result = gt.suite_run(suite, new MyDispatcher { });
-    Io.Println(gt.suite_summary(result));
-    if !gt.suite_all_passed(result) {
-        Io.Println(gt.suite_failure_report(result));
+    const suite = gt.SuiteNew();
+    gt.SuiteAdd(suite, "player_starts_alive");
+    gt.SuiteAdd(suite, "shot_hits_target");
+    const result = gt.SuiteRun(suite, new MyDispatcher { });
+    Io.Println(gt.SuiteSummary(result));
+    if (!gt.SuiteAllPassed(result)) {
+        Io.Println(gt.SuiteFailureReport(result));
     }
 }
 ```
 
 ## Cases and dispatch
 
-- `suite_new()` creates an empty suite; `suite_add(suite, name)` registers a
+- `SuiteNew()` creates an empty suite; `SuiteAdd(suite, name)` registers a
   case. Duplicate names are rejected (returns `false`, first registration wins).
-- `suite_find` / `suite_count` inspect registration.
-- `CaseDispatcher` has one method, `dispatch(name, ctx)`. Wang has no function
+- `SuiteFind` / `SuiteCount` inspect registration.
+- `CaseDispatcher` has one method, `Dispatch(name, ctx)`. Wang has no function
   pointers, so a case body cannot be stored in the suite. You implement the
   interface and dispatch on the name with an explicit `if` chain - the same
   pattern as `ToolExecutor` in `src/tools/ToolRegistry.wang`.
-- `suite_run(suite, dispatcher)` runs every registered case in registration
-  order and returns a `SuiteResult`. `suite_run_case(dispatcher, name)` runs a
+- `SuiteRun(suite, dispatcher)` runs every registered case in registration
+  order and returns a `SuiteResult`. `SuiteRunCase(dispatcher, name)` runs a
   single case.
 
 ## Context and assertions
 
-`CaseCtx` is an interface: `fail(msg)`, `skip(reason)`, `failed()`.
-`ctx_new(name)` returns the concrete `CaseState` when you drive a case by hand.
+`CaseCtx` is an interface: `Fail(msg)`, `Skip(reason)`, `Failed()`.
+`CtxNew(name)` returns the concrete `CaseState` when you drive a case by hand.
 
 All assertions return `bool` so a case can early-return:
 
 | Assertion | Checks |
 |---|---|
-| `assert_true(ctx, cond, msg)` | `cond` is true |
-| `assert_eq_i64(ctx, actual, expected, msg)` | exact integer equality |
-| `assert_eq_f64(ctx, actual, expected, epsilon, msg)` | `abs(actual - expected) <= epsilon` |
-| `assert_close_vec3(ctx, actual, expected, epsilon, msg)` | all three components within `epsilon` |
-| `assert_frame_hash(ctx, scene, frame, expected, actual)` | deterministic frame-hash regression |
+| `AssertTrue(ctx, cond, msg)` | `cond` is true |
+| `AssertEqI64(ctx, actual, expected, msg)` | exact integer equality |
+| `AssertEqF64(ctx, actual, expected, epsilon, msg)` | `abs(actual - expected) <= epsilon` |
+| `AssertCloseVec3(ctx, actual, expected, epsilon, msg)` | all three components within `epsilon` |
+| `AssertFrameHash(ctx, scene, frame, expected, actual)` | deterministic frame-hash regression |
 
 A failing assertion appends a message (with expected/actual, diff, epsilon, or
 the actual hash) and returns `false`; it never aborts the case.
 
 ## Frame-hash regression
 
-Rendering and hashing stay in the caller (`image.frame_hash` for images, or a
+Rendering and hashing stay in the caller (`image.FrameHash` for images, or a
 game-level scene hash). The helper only compares and reports:
 
 ```wang
 const img = render_frame(scene, frame_index);
-const actual = image.frame_hash(img);
-gt.assert_frame_hash(ctx, "level_1", frame_index, 4096, actual);
+const actual = image.FrameHash(img);
+gt.AssertFrameHash(ctx, "level_1", frame_index, 4096, actual);
 ```
 
 On mismatch the message contains `scene=<name> frame=<n> expected=<hash>
@@ -92,10 +94,10 @@ actual=<hash>`, so a baseline update is a one-line copy of the actual value.
 `cases`. Each `CaseResult` has `name`, `passed`, `skipped`, `messages` and
 `duration_ms`.
 
-- `result_find(result, name)` returns the case index or `-1`.
-- `result_status(case)` returns `"pass"`, `"fail"` or `"skip"`.
-- `suite_all_passed(result)` is true when nothing failed.
-- `suite_summary(result)` is a one-line counter; `suite_failure_report(result)`
+- `ResultFind(result, name)` returns the case index or `-1`.
+- `ResultStatus(case)` returns `"pass"`, `"fail"` or `"skip"`.
+- `SuiteAllPassed(result)` is true when nothing failed.
+- `SuiteSummary(result)` is a one-line counter; `SuiteFailureReport(result)`
   is a multi-line report of failing cases only.
 
 Durations use the built-in `stopwatch` package. No clock or random source is

@@ -1,5 +1,7 @@
-// BECANVAS1 and BECANVAS2 are inert, tab-delimited UTF-8 restricted to printable ASCII.
-// Text is rendered by CanvasSystem's built-in 5x7 atlas. No path resolution.
+// Inert tab-delimited assets. Legacy text is ASCII. V2 Label and layer
+// names are UTF-8. File access and font registration belong to the host.
+import "RichLabel.wang" as rich;
+import "Typography.wang" as typography;
 import "Canvas.wang" as canvas;
 import "ProgressBar.wang" as progress;
 import "CanvasSystem.wang" as ui;
@@ -7,7 +9,17 @@ import "WorldCanvas.wang" as world;
 import "CanvasEmitter.wang" as fx;
 @Version("1")
 
+// Only extended Label rows escape text, so old literal %0A stays literal.
+pub fn EncodeLabel(value:string)->string{return value.Replace("%","%25").Replace("\n","%0A");}
+pub fn DecodeLabel(value:string)->string{return value.Replace("%0A","\n").Replace("%25","%");}
+pub fn SourceRevision(id:string)->bool{
+    if(id.Len()!=13 || !id.StartsWith("r")){return false;}
+    for i in 1..13{if(!"0123456789abcdef".Contains(id.Substr(i as int32,1))){return false;}}
+    return true;
+}
 pub class Asset {
+    extras:List<string>;
+    names:List<string>;styles:List<string>;kinds:List<string>;
     error:string;panel:world.Surface;nextUid:int64;uids:List<int64>;
     emitters:List<fx.Emitter>;particles:int64;tick:int64;
 
@@ -23,11 +35,24 @@ pub class Asset {
     fn Add(sys:ui.CanvasSystem,line:string)->string {
         // The sentinel preserves a trailing empty label in both Wang backends.
         const fields=(line+"\t!").Split("\t");
-        var preset="";
+        var extra="";var preset="";var name="";var visible=true;var style="";
         if(self.nextUid>0){
-            if(fields.Len()==11){
+            if(fields.Len()==11 || fields.Len()==14 || fields.Len()==15){
                 preset=fields.Get(9);
                 if(!canvas.ValidPreset(preset)){return "invalid RectTransform preset";}
+                if(fields.Len()>=14){
+                    if(fields.Len()==15){
+                        if(fields.Get(0)!="Label"){return "only Label accepts text runs";}
+                        if(fields.Get(13)!="-"){extra=fields.Get(13);}
+                        if(!rich.ValidSpec(extra)){return "invalid type runs or effects";}
+                    }
+                    name=fields.Get(10);
+                    if(name=="-"){name="";}
+                    if(name.Len()>96 || name.Trim()!=name){return "invalid layer name";}
+                    if(fields.Get(11)!="1" && fields.Get(11)!="0"){return "expected visibility 0 or 1";}
+                    visible=fields.Get(11)=="1";
+                    if(fields.Get(12)!="-"){style=fields.Get(12);}
+                }
             }else if(fields.Len()!=10){return "expected nine element columns";}
             const key=Positive(fields.Get(8));
             if(key==0 || key>=self.nextUid || Resolve(self,key)>=0){return "invalid or duplicate element UID";}
@@ -39,7 +64,12 @@ pub class Asset {
         const picture=kind=="Image" && self.nextUid>0;
         const model=kind=="ModelView" && self.nextUid>0;
         const group=(kind=="RectTransform" || kind=="RectMask2D" || kind=="RectMask") && self.nextUid>0;
-        if(!picture && !model && !group && !bar && !particles && kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
+        const labelNode=kind=="Label" && self.nextUid>0;
+        if(!labelNode && !picture && !model && !group && !bar && !particles && kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
+        if(labelNode){
+            if(style==""){style="body";}
+            if(!typography.Token(style) && !typography.Valid(style)){return "invalid type style";}
+        }else if(style!=""){return "only Label accepts a type style";}
         if(parent< -1 || parent>=sys.elements.Len()){return "parent must be -1 or an earlier element";}
         const x=Decimal(fields.Get(2));const y=Decimal(fields.Get(3));
         const w=Decimal(fields.Get(4));const h=Decimal(fields.Get(5));
@@ -48,8 +78,11 @@ pub class Asset {
         if(preset=="" && (w<1 || h<1)){return "element dimensions outside 1..4096";}
         const color=Rgb(fields.Get(6));if(color<0){return "expected six RGB hex digits";}
         var label=fields.Get(7);
-        if(kind=="text"){
-            if(label.Len()<1 || label.Len()>96){return "expected 1..96 printable ASCII characters";}
+        if(labelNode){
+            if(fields.Len()==15){label=DecodeLabel(label);}
+            if(label.Len()>1024){return "label exceeds 1024 characters";}
+        }else if(kind=="text"){
+            if(label.Len()<1 || label.Len()>96 || label.AsBytes().Len()!=label.Len()){return "expected 1..96 printable ASCII characters";}
         }else if(model || picture){
             // Reference only. File access belongs to the host, never the decoder.
             if(label!="-" && (label.Len()>96 || !label.StartsWith("assets/") || label.Contains("..") ||
@@ -75,16 +108,20 @@ pub class Asset {
             if(self.particles+e.source.capacity>1024){return "more than 1024 particles";}
             if(ui.CanvasAddParticles(sys,0,parent,rt,e.source,e.additive)<0){return "invalid emitter binding";}
             self.particles+=e.source.capacity;self.emitters.Push(e);
+        }else if(labelNode){
+            ui.CanvasAddElement(sys,0,parent,rt,"text",color,label,true);
         }else if(picture){
             ui.CanvasAddElement(sys,0,parent,rt,"image",color,label,true);
         }else if(group){
             ui.CanvasAddElement(sys,0,parent,rt,"group",color,"",kind!="RectTransform");
         }else{ui.CanvasAddElement(sys,0,parent,rt,kind,color,label,true);}
+        if(!visible){ui.CanvasSetVisible(sys,sys.elements.Len()-1,false);}
+        self.extras.Push(extra);self.names.Push(name);self.styles.Push(style);self.kinds.Push(kind);
         return "";
     }
 }
 fn Blank(reason:string)->Asset{
-    return new Asset{error:reason,panel:world.Surface(1,1,1),nextUid:0,uids:List.New(),
+    return new Asset{extras:List.New(),names:List.New(),styles:List.New(),kinds:List.New(),error:reason,panel:world.Surface(1,1,1),nextUid:0,uids:List.New(),
         emitters:List.New(),particles:0,tick:0};
 }
 fn Fail(line:int32,reason:string)->Asset {
@@ -149,6 +186,7 @@ pub fn Decode(text:string)->Asset {
     if(text.Len()>32768){return Fail(1,"file exceeds 32768 bytes");}
     const raw=text.AsBytes();
     if(raw.Len()>32768){return Fail(1,"file exceeds 32768 bytes");}
+    const modern=text.StartsWith("BECANVAS2\t");
     var line:int32=1;var i:int32=0;var start:int32=0;
     while(i<raw.Len()){
         if(line>257){return Fail(line,"more than 256 elements");}
@@ -159,8 +197,8 @@ pub fn Decode(text:string)->Asset {
             if(i==start || (i==start+1 && raw[start]==13)){return Fail(line,"empty row");}
             line+=1;start=i+1;
         }else{
-            if(c!=9 && (c<32 || c>126)){return Fail(line,"expected printable ASCII or tab");}
-            if(i-start>=160){return Fail(line,"row too long");}
+            if(c!=9 && (c<32 || c==127 || (!modern && c>126))){return Fail(line,"invalid control or non-ASCII legacy text");}
+            if(!modern && i-start>=160){return Fail(line,"row too long");}
         }
         i+=1;
     }
@@ -171,7 +209,7 @@ pub fn Decode(text:string)->Asset {
     const header=(rows.Get(0)+"\t!").Split("\t");
     var next:int64=0;
     if(header.Get(0)=="BECANVAS2"){
-        if(header.Len()!=7){return Fail(1,"expected BECANVAS2 header with next UID");}
+        if(header.Len()!=7 && !(header.Len()==8 && SourceRevision(header.Get(6)))){return Fail(1,"expected BECANVAS2 header with next UID");}
         next=Positive(header.Get(5));if(next==0){return Fail(1,"invalid next UID");}
     }else if(header.Len()!=6 || header.Get(0)!="BECANVAS1"){return Fail(1,"invalid BECANVAS1 header");}
     const w=Decimal(header.Get(1));const h=Decimal(header.Get(2));

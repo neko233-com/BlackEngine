@@ -119,11 +119,14 @@ try {
             throw 'Agent state escaped the in-memory batch'
         }
         $clock.Restart()
-        $first=& $be editor startup-check | ConvertFrom-Json
+        $start=& $be editor startup-check | ConvertFrom-Json
         $next=& $be editor startup-check | ConvertFrom-Json
         $startMs=$clock.ElapsedMilliseconds
-        if (!$first.ok -or !$first.created -or $next.created -or !$next.ok -or $first.project -cne $next.project -or
-            ![IO.File]::Exists("$private/BlackEngine/Projects/Untitled/assets/main.scene")) { throw 'First run or project reuse failed' }
+        if (!$start.ok -or $start.created -or $next.created -or !$next.ok -or $start.mode -cne 'project-hub' -or
+            $next.mode -cne 'project-hub' -or $start.project -cne '' -or $next.project -cne '' -or
+            [IO.Directory]::Exists("$private/BlackEngine/Projects/Untitled")) { throw 'Unexpected project creation at startup' }
+        $first=& $be new "$private/First game" | ConvertFrom-Json
+        if (!$first.ok -or ![IO.File]::Exists("$($first.project)/assets/main.scene")) {throw 'Explicit project creation failed'}
         $guide="$($first.project)/AGENTS.md"
         if ((Get-FileHash -LiteralPath $guide).Hash -cne (Get-FileHash -LiteralPath "$staged/templates/PROJECT-DESKTOP-AGENTS.md").Hash) {
             throw 'The new project did not receive the installed-project Agent instructions'

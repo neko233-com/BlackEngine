@@ -13,35 +13,35 @@ import "../render/Billboard.wang" as bb;
 ```
 
 ```wang
-const view = bb.view();
-const stats = pipeline.render_stats_new();
-const tree = bb.sprite(atlas, mask);
+const view = bb.View();
+const stats = pipeline.RenderStatsNew();
+const tree = bb.Sprite(atlas, mask);
 tree.position.x = 1.0;
 tree.width = 1.5;
 tree.height = 2.1;
 tree.lock_y = true;
 
 // 每帧只清屏一次。网格和精灵之间保留深度。
-image.clear(dst, 23, 28, 58);
-pipeline.render_scene(sc, cam, dst, stats);
-Assert(bb.prepare(view, cam, dst));
-const written = bb.draw(view, dst, tree);
+image.Clear(dst, 23, 28, 58);
+pipeline.RenderScene(sc, cam, dst, stats);
+Assert(bb.Prepare(view, cam, dst));
+const written = bb.Draw(view, dst, tree);
 Assert(written >= 0);
 ```
 
-同一相机和分辨率下，多个精灵可复用一次 `prepare`。相机姿态、视场角、裁剪面或输出尺寸变化后要重新准备。准备失败返回 `false` 并使旧视图失效。`draw` 返回写入的像素数，完全被遮挡、裁掉或透明时返回 `0`，视图无效、图集越界或遮罩长度错误时返回 `-1`。
+同一相机和分辨率下，多个精灵可复用一次 `Prepare`。相机姿态、视场角、裁剪面或输出尺寸变化后要重新准备。准备失败返回 `false` 并使旧视图失效。`Draw` 返回写入的像素数，完全被遮挡、裁掉或透明时返回 `0`，视图无效、图集越界或遮罩长度错误时返回 `-1`。
 
 ## 正交视图
 
 横版 2D 和斜视 2.5D 可以保留三维场景，把上例中的投影准备改成以下调用。这里的 6.0 是整个画面在世界空间的高度。16∶9 时完整宽度约 10.67。同一个平面沿视线移动时屏幕尺寸不变，倾斜和遮挡仍然影响哪些像素可见。
 
 ```wang
-Assert(pipeline.render_ortho(sc, cam, dst, stats, 6.0));
-Assert(bb.prepare_ortho(view, cam, dst, 6.0));
-Assert(bb.draw(view, dst, tree) >= 0);
+Assert(pipeline.RenderOrtho(sc, cam, dst, stats, 6.0));
+Assert(bb.PrepareOrtho(view, cam, dst, 6.0));
+Assert(bb.Draw(view, dst, tree) >= 0);
 ```
 
-接着可为[空间 UI](world-canvas.md) 调用 `world.begin_ortho(f,cam,6.0)`。网格以正向距离做线性插值，再求倒数写深度。精灵与 UI 在像素中心反求同一深度。正交视图忽略 `fov_deg`。带 `lock_y` 的精灵面向平行视线，俯视时若没有水平朝向则不绘制。
+接着可为[空间 UI](world-canvas.md) 调用 `world.BeginOrtho(f,cam,6.0)`。网格以正向距离做线性插值，再求倒数写深度。精灵与 UI 在像素中心反求同一深度。正交视图忽略 `fov_deg`。带 `lock_y` 的精灵面向平行视线，俯视时若没有水平朝向则不绘制。
 
 ## 坐标与采样
 
@@ -56,7 +56,7 @@ Assert(bb.draw(view, dst, tree) >= 0);
 
 ## 深度与限制
 
-- 先画不透明网格，再画精灵。两者都使用相机前向距离的倒数，值越大越近，等深时保留先画的像素。`image.clear` 将深度重置为 `1.0`，渲染器为恰好一个单位远的表面保留相邻的浮点值以区分空像素。
+- 先画不透明网格，再画精灵。两者都使用相机前向距离的倒数，值越大越近，等深时保留先画的像素。`image.Clear` 将深度重置为 `1.0`，渲染器为恰好一个单位远的表面保留相邻的浮点值以区分空像素。
 - 精灵逐像素求平面交点并检查近、远裁剪面。网格在透视除法前裁掉越界部分，保留交点的纹理坐标、光照和深度。精灵跨过相机所在平面时，候选范围可能扩大到整个画面。
 - 图集与目标图必须使用不同的像素缓冲。此路径支持软件透视投影和透明裁剪，未提供半透明混合、光照、投影阴影或 GPU 批处理。
 

@@ -13,13 +13,13 @@
 | 渲染模式 | 软件渲染 | 布局根节点接受局部偏移。[世界画布](world-canvas.md) 负责正交或透视投影 |
 | SortingOrder | done | 层按 sorting_order 升序稳定排序；同层按层级前序；z 序 = 合并顺序，越靠后越在上 |
 | 层级树 | done | 显式 `parent_id`（-1 = 层根）；DFS 前序：父先于子，兄弟按插入序 |
-| RectTransform 解析 | done | 复用 `canvas.rt_solve`；锚点是父矩形比例，偏移是像素；只在根应用 scale，子层不再乘，避免二次缩放 |
+| RectTransform 解析 | done | 复用 `canvas.RtSolve`；锚点是父矩形比例，偏移是像素；只在根应用 scale，子层不再乘，避免二次缩放 |
 | 可见性 | done | `CanvasSetVisible`；父隐藏则整棵子树隐藏（Unity SetActive 语义） |
 | 矩形遮罩 | done | `clip=true` 把自身与子树裁到解析矩形；沿层级求交；绘制与命中都走 `draw_rect = rect ∩ clip` |
 | 点命中 + z 序 | done | `CanvasHitTest` 从顶向底取第一个可见且落在裁剪矩形内的元素，返回 id，未命中返回 -1 |
-| 事件路由 | done（最小） | `CanvasRoutePointer` 只读复用 `event.UiEvent` / `event.dispatch`；按下/抬起/点击/悬停/拖拽由 Event.wang 判定 |
-| 合批 | done | 所有 solid / glyph quad 走同一个 `BatchBuilder`，atlas id 统一 -1；`CanvasRender` 只 `batch_flush` 一次，目标 = 1 批 |
-| 确定性 | done | 固定 z 序，无墙钟、无随机；同输入两跑 `image.frame_hash` 相等 |
+| 事件路由 | done（最小） | `CanvasRoutePointer` 只读复用 `event.UiEvent` / `event.Dispatch`；按下/抬起/点击/悬停/拖拽由 Event.wang 判定 |
+| 合批 | done | 所有 solid / glyph quad 走同一个 `BatchBuilder`，atlas id 统一 -1；`CanvasRender` 只 `BatchFlush` 一次，目标 = 1 批 |
+| 确定性 | done | 固定 z 序，无墙钟、无随机；同输入两跑 `image.FrameHash` 相等 |
 
 ## 2. 公开 API
 
@@ -37,7 +37,7 @@ CanvasStats(sys) -> string
 ```
 
 `kind` 取 `panel | image | button | text`（solid quad）；`text` 元素把字符喂进同一批的 glyph quad。
-`rt` 来自 `canvas.rt_fill()` / `canvas.rt_anchored()`（只读 `Canvas.wang`）。
+`rt` 来自 `canvas.RtFill()` / `canvas.RtAnchored()`（只读 `Canvas.wang`）。
 
 `CanvasStats` 形如：
 `canvases=1 elements=1 visible=1 z=1 batches=1 drawn=1`
@@ -52,12 +52,12 @@ import "../src/core/Image.wang" as image;
 @Version("1")
 
 fn build(img: image.Image) -> int64 {
-    image.clear(img, 20, 22, 28);
+    image.Clear(img, 20, 22, 28);
     const sys = cs.CanvasNew(img.w, img.h, 1.0, 0, "ScreenSpaceOverlay");
     // 面板自带裁剪；子图像越界也不会画出面板外。
-    const panel = cs.CanvasAddElement(sys, 0, -1, canvas.rt_fill(), "panel", image.pack_rgb(60, 64, 72), "", true);
-    const child = cs.CanvasAddElement(sys, 0, panel, canvas.rt_fill(), "image", image.pack_rgb(200, 120, 40), "", false);
-    cs.CanvasAddElement(sys, 0, panel, canvas.rt_fill(), "text", image.pack_rgb(235, 235, 235), "OK", false);
+    const panel = cs.CanvasAddElement(sys, 0, -1, canvas.RtFill(), "panel", image.PackRgb(60, 64, 72), "", true);
+    const child = cs.CanvasAddElement(sys, 0, panel, canvas.RtFill(), "image", image.PackRgb(200, 120, 40), "", false);
+    cs.CanvasAddElement(sys, 0, panel, canvas.RtFill(), "text", image.PackRgb(235, 235, 235), "OK", false);
     const hits = cs.CanvasHitTest(sys, 5, 5);   // child/text 中较上者
     return cs.CanvasRender(sys, img);         // 1
 }
@@ -66,7 +66,7 @@ fn build(img: image.Image) -> int64 {
 事件路由：
 
 ```wang
-const p = event.pointer_new(x, y, false, true, false);
+const p = event.PointerNew(x, y, false, true, false);
 const e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
 ```
 
@@ -74,7 +74,7 @@ const e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
 
 - y 向下；锚点 (0,0) 左上、(1,1) 右下；solve 得左上原点 + 正 w/h（沿用 `Canvas.wang`）。
 - 层根矩形 = `(origin_x, origin_y, w*scale, h*scale)`；overlay 的 origin = 0。
-- 解析用 `scale=1` 的临时 `canvas.Canvas` 调 `rt_solve`，父矩形已是像素 → 锚点按比例、偏移按像素，不重复缩放。
+- 解析用 `scale=1` 的临时 `canvas.Canvas` 调 `RtSolve`，父矩形已是像素 → 锚点按比例、偏移按像素，不重复缩放。
 - `clip_rect` 沿层级求交；`draw_rect = rect ∩ clip_rect`，宽或高为 0 的元素不画也不命中。
 - 文本 glyph 是 5×7、步进 6 px；整字落在裁剪矩形外才跳过，边缘半字是最小模型的已知近似。
 
@@ -88,7 +88,7 @@ const e = cs.CanvasRoutePointer(sys, p);  // e.target_id / e.kind = "press"
 | `wang test tests/CanvasSystem.test.wang` | 11 passed, 0 skipped, 0 failed |
 | `wang test tests/CanvasSystem.test.wang --native` | 11 passed, 0 failed, 0 unsupported |
 
-用例覆盖：锚点偏移+scale 解析、层级子矩形与裁剪求交、SortingOrder 决定命中顶序、可见性与父隐藏子树、指针 press/click/miss 路由、裁剪像素（裁剪外像素保持背景）、solid+text 混合单批（`geom_calls=1 / text_calls=1 / calls=1`）、双跑 `frame_hash` 相等、WorldSpace origin 偏移、`CanvasStats` 精确串。
+用例覆盖：锚点偏移+scale 解析、层级子矩形与裁剪求交、SortingOrder 决定命中顶序、可见性与父隐藏子树、指针 press/click/miss 路由、裁剪像素（裁剪外像素保持背景）、solid+text 混合单批（`geom_calls=1 / text_calls=1 / calls=1`）、双跑 `FrameHash` 相等、WorldSpace origin 偏移、`CanvasStats` 精确串。
 注：帧 hash 用例解释器耗时约 2.6 s（逐像素 FNV），小缓冲 48×32；耗时非验收项，仅比对相等。
 
 ## 6. 未做 / 边界（如实标注）

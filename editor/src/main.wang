@@ -12,6 +12,10 @@ import "Desktop.wang" as desktop;
 import "../../src/runtime/PresentationClock.wang" as presentation;
 import "../../src/platform/DisplayTiming.wang" as display;
 import "InstalledStartup.wang" as startup;
+import "ProjectHub.wang" as hub;
+import "ProjectHubLaunch.wang" as secondary;
+import "FinderProject.wang" as finder;
+import "RecentProjects.wang" as recent;
 import "Source.wang" as source;
 import "Local.wang" as lang;
 import os;
@@ -33,22 +37,33 @@ fn MonitorRate(v:gui.Ui)->int64{
 fn main(){
     const args=host.Args();
     const checkOnly=args.Len()==1 && args.Get(0)=="--startup-check";
-    if(args.Len()==0 || checkOnly){
+    const single=args.Len()==1 && !args.Get(0).StartsWith("--");
+    if(args.Len()==0 || checkOnly || single){
         const launch=startup.Prepare();
         if(launch.error!=""){project.Error(launch.error,2);return;}
-        if(!checkOnly && startup.ForwardWindow(launch.engine)){return;}
-        const sample=project.Open(launch.root,launch.engine);
         if(checkOnly){
-            Io.Println("\{\"format\":\"be.editor-startup/1\",\"ok\":true,\"project\":"+source.Quote(sample.root)+
-                ",\"engine\":"+source.Quote(sample.engine)+",\"template\":"+source.Quote(sample.demo)+
-                ",\"created\":"+ToString(launch.created)+",\"scene\":"+source.Quote(sample.scene.path)+"\}");
+            Io.Println("\{\"format\":\"be.editor-startup/1\",\"ok\":true,\"mode\":\"project-hub\",\"engine\":"+source.Quote(launch.engine)+
+                ",\"project\":\"\",\"template\":\"\",\"scene\":\"\",\"created\":false\}");
             return;
         }
-        Workspace(sample,"");
+        var selected="";
+        if(single){selected=args.Get(0);}
+        else{
+            if(startup.ForwardWindow(launch.engine)){return;}
+            selected=hub.Choose(launch.engine);
+        }
+        if(selected!=""){Workspace(project.Open(selected,launch.engine),"");}
         return;
     }
     if(args.Len()%2!=0){project.Error("Expected --project absolutePath [--engine absolutePath]",2);}
-    const p=project.Open(project.Option(args,"--project"),host.Engine(project.Option(args,"--engine")));
+    const explicit=project.Option(args,"--engine");
+    var engine=host.Engine(explicit);
+    if(explicit=="" && startup.Engine(host.ExecutablePath(),os.platform())!=""){
+        const launch=startup.Prepare();
+        if(launch.error!=""){project.Error(launch.error,2);return;}
+        engine=launch.engine;
+    }
+    const p=project.Open(project.Option(args,"--project"),engine);
     if(project.Command(p,args)){return;}
     Workspace(p,project.Option(args,"--smoke"));
 }
@@ -66,13 +81,19 @@ fn Workspace(p:project.Project,smoke:string){
         gui.shutdown(v);project.Error("Cannot initialize an Editor typeface.",2);
     }
     gui.icon(v,p.engine+"/assets/branding/default/app.ico");
+    const documents=finder.ListenWhen(smoke=="");
+    const instances=secondary.Create();
     const state=editor.Model(p);
-    if(smoke==""){state.settings.downloads.StartDesktop(p.engine);}
+    if(smoke==""){
+        recent.Remember(p.root,p.name,p.demo);
+        state.settings.downloads.StartDesktop(p.engine);
+    }
     editor.AttachWindow(state,primary);
     editor.ProjectView(state);
     const games=duo.Pair();
     if(smoke!=""){
         if(!desktop.CaptureSize(v)){
+            documents.Close();
             duo.Shutdown(games,state,v);editor.Shutdown(state);gui.shutdown(v);
             if(hd){project.Error("Smoke capture requires a 1280x720 client.",2);}
             project.Error("Smoke capture requires a Full HD client on a 1920x1080 or larger monitor.",2);
@@ -101,6 +122,17 @@ fn Workspace(p:project.Project,smoke:string){
             }
         }
         editor.Event(state,v);
+        const file=documents.Take();
+        const openHub=state.tools.TakeHub();
+        if(smoke=="" && (file!="" || openHub)){
+            const status=instances.Request(p.engine,p.root,file);
+            if(status=="current"){events.Raise(v);}
+            else if(status=="invalid"){state.PlayStatus(lang.Pick(state.zh,"所选项目不可用","The selected project is unavailable."));}
+            else if(status=="unverified"){state.PlayStatus(lang.Pick(state.zh,"编辑器校验未通过，请重新构建或修复安装。","Editor verification failed. Rebuild or repair the installation."));}
+            else if(status=="failed"){state.PlayStatus(lang.Pick(state.zh,"无法启动新的编辑器窗口","Could not launch another editor window."));}
+            else{state.PlayStatus(lang.Pick(state.zh,"已请求在新窗口打开","Opening in a new window."));}
+            state.Invalidate();
+        }
         if(v.close){v.host.closed=false;v.close=false;v.dirty=true;}
         const sample=os.monotonic_ms();
         if(sample>=monitorCheck){
@@ -113,7 +145,7 @@ fn Workspace(p:project.Project,smoke:string){
         editor.TickDisplay(state,v,sync,schedule.Ready(sample) && v.width>0 && v.height>0);
         duo.Tick(games,state,v);
         editor.TickWindows(state,v,sync);
-        if(sync){check=Time.NowMs();}
+        if(sync){instances.Reap();check=Time.NowMs();}
         const now=os.monotonic_ms();
         const pending=state.NeedsDraw(v) && v.width>0 && v.height>0;
         const drawing=pending && schedule.Ready(now);
@@ -139,7 +171,7 @@ fn Workspace(p:project.Project,smoke:string){
             waiter.Wait(pause);
         }
     }
-    waiter.Close();
+    documents.Close();waiter.Close();
     duo.Shutdown(games,state,v);
     editor.Shutdown(state);gui.shutdown(v);
     if(captureError!=""){project.Error(captureError,2);}

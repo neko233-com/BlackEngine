@@ -4,31 +4,31 @@
 
 ## 状态与手势
 
-在 `editor/src/` 中使用 `import "AudioRange.wang" as ar;`。每条音轨保存独立的 `ar.view(frames,rate)`。更换素材时调用 `ar.reset(v,frames,rate)`。无效参数会清除旧素材状态并将 `v.ok` 置为假。
+在 `editor/src/` 中使用 `import "AudioRange.wang" as ar;`。每条音轨保存独立的 `ar.View(frames,rate)`。更换素材时调用 `ar.Reset(v,frames,rate)`。无效参数会清除旧素材状态并将 `v.ok` 置为假。
 
 - 视窗为 `[v.first,v.last)`，选段为 `[v.start,v.end)`，均含起点、不含终点。反向拖选也按帧序排列。`v.head` 是静止时的播放起点。点击只移动起点并清除选段。
-- 鼠标按下时调用 `ar.begin(v,x,left,width)`。宿主负责纵向命中测试和捕获鼠标。移动调用 `ar.drag`，松开调用 `ar.release`，三者使用相同参数。拖出左右边缘会钳位到视窗边界。失焦或取消时调用 `ar.cancel(v)`，恢复之前的选段、拖动方向和循环状态。
-- 滚轮调用 `ar.zoom(v,x,left,width,inward)`。放大将可见帧数减半并向上取整，缩小将可见帧数翻倍。以鼠标所在帧为锚，触及素材首尾时优先保证视窗不越界。`ar.pan(v,deltaFrames)` 用帧数平移，正值向后。`ar.fit(v)` 显示全段，`ar.zoom_selection(v)` 只显示选段。
-- 键盘微调用 `ar.nudge(v,deltaFrames,extend)`。常规方向键从播放起点移动并清除选段。按住 Shift 时传入 `true`，固定锚点并移动活动端，可以越过锚点反向选择。超出可见范围时自动平移到活动端。`ar.select(v,start,end)` 可直接设置精确区间。`ar.clear(v)` 取消选段并保留起点。
+- 鼠标按下时调用 `ar.Begin(v,x,left,width)`。宿主负责纵向命中测试和捕获鼠标。移动调用 `ar.Drag`，松开调用 `ar.Release`，三者使用相同参数。拖出左右边缘会钳位到视窗边界。失焦或取消时调用 `ar.Cancel(v)`，恢复之前的选段、拖动方向和循环状态。
+- 滚轮调用 `ar.Zoom(v,x,left,width,inward)`。放大将可见帧数减半并向上取整，缩小将可见帧数翻倍。以鼠标所在帧为锚，触及素材首尾时优先保证视窗不越界。`ar.Pan(v,deltaFrames)` 用帧数平移，正值向后。`ar.Fit(v)` 显示全段，`ar.ZoomSelection(v)` 只显示选段。
+- 键盘微调用 `ar.Nudge(v,deltaFrames,extend)`。常规方向键从播放起点移动并清除选段。按住 Shift 时传入 `true`，固定锚点并移动活动端，可以越过锚点反向选择。超出可见范围时自动平移到活动端。`ar.Select(v,start,end)` 可直接设置精确区间。`ar.Clear(v)` 取消选段并保留起点。
 - 拖选期间视窗和键盘操作暂不生效。缩放、平移等操作在到达边界、无需变化时返回 `false`。仅当视窗或绘制尺寸改变时需要重新查询峰值。
 
 ## 连接波形和播放
 
-横坐标与 `left` 使用同一坐标系，`width` 为绘制列数。`ar.at` 将每列映射到首个源帧，最右侧边界 `left+width` 对应 `v.last`。放大后相邻列可能共享同一帧。查询[波形峰值](../src/AudioPeaks.wang) 时，每列至少覆盖一帧。
+横坐标与 `left` 使用同一坐标系，`width` 为绘制列数。`ar.At` 将每列映射到首个源帧，最右侧边界 `left+width` 对应 `v.last`。放大后相邻列可能共享同一帧。查询[波形峰值](../src/AudioPeaks.wang) 时，每列至少覆盖一帧。
 
 ```wang
-const a=ar.at(v,x,left,width);
-const b=Math.Imax(a+1,ar.at(v,x+1,left,width));
-if(b<=index.processed && peaks.query(index,a,b,channel)){
+const a=ar.At(v,x,left,width);
+const b=Math.Imax(a+1,ar.At(v,x+1,left,width));
+if(b<=index.processed && peaks.Query(index,a,b,channel)){
     // Read index.low and index.high for this column.
 }
 ```
 
-以上片段用于 `left <= x < left+width`。高亮范围使用 `ar.selection_left(v,left,width)` 到 `ar.selection_right(v,left,width)`，不含右端。压缩视图中单帧选段也能占一列。仅当右端大于左端时绘制。游标先判断 `v.first <= frame < v.last`，再调用 `ar.pixel(v,frame,left,width)`，避免将不可见游标贴到边缘。
+以上片段用于 `left <= x < left+width`。高亮范围使用 `ar.SelectionLeft(v,left,width)` 到 `ar.SelectionRight(v,left,width)`，不含右端。压缩视图中单帧选段也能占一列。仅当右端大于左端时绘制。游标先判断 `v.first <= frame < v.last`，再调用 `ar.Pixel(v,frame,left,width)`，避免将不可见游标贴到边缘。
 
-[播放器](../src/AudioPlayer.wang) 使用 `ar.play_from(v)` 和 `ar.play_until(v)`。有选段时只播选段，否则从播放起点播到文件末尾。`ar.toggle_loop(v)` 仅在有选段时切换循环，`ar.looping(v)` 返回当前是否循环。清空选段同时关闭循环。宿主负责取得播放授权和控制设备。
+[播放器](../src/AudioPlayer.wang) 使用 `ar.PlayFrom(v)` 和 `ar.PlayUntil(v)`。有选段时只播选段，否则从播放起点播到文件末尾。`ar.ToggleLoop(v)` 仅在有选段时切换循环，`ar.Looping(v)` 返回当前是否循环。清空选段同时关闭循环。宿主负责取得播放授权和控制设备。
 
-离线预览可调用 `ar.playhead(v,elapsedFrames)`，传入自本次播放开始以来经过的源音频帧数。循环时按区间长度取余，非循环播放结束后返回 -1。`ar.millis(v,frames)` 仅用于显示，按采样率向下取整，不将毫秒值写回选段。
+离线预览可调用 `ar.Playhead(v,elapsedFrames)`，传入自本次播放开始以来经过的源音频帧数。循环时按区间长度取余，非循环播放结束后返回 -1。`ar.Millis(v,frames)` 仅用于显示，按采样率向下取整，不将毫秒值写回选段。
 
 ## 验证
 

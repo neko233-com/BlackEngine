@@ -1,0 +1,231 @@
+// A shared family registry and named type styles. Asset decoding never opens
+// font paths. Hosts supply trusted font data explicitly.
+import "DynamicFont.wang" as font;
+import "Batch.wang" as batch;
+@Version("1")
+
+pub fn Token(name:string)->bool{
+    if(name=="" || name.Len()>48){return false;}
+    for c in name.AsBytes(){
+        if(!(c>=48 && c<=57 || c>=65 && c<=90 || c>=97 && c<=122 || c==95 || c==45)){return false;}
+    }
+    return true;
+}
+pub fn Valid(style:string)->bool{
+    const f=(style+",!").Split(",");
+    if(f.Len()!=5 || !Token(f.Get(0)) || f.Get(1).Len()<1 || f.Get(1).Len()>3){return false;}
+    for c in f.Get(1).AsBytes(){if(c<48 || c>57){return false;}}
+    const n=ParseI64(f.Get(1));
+    return n>=8 && n<=160 && ["left","center","right"].Contains(f.Get(2)) &&
+        ["fit","wrap","ellipsis","clip"].Contains(f.Get(3));
+}
+pub fn Preset(key:string)->string{
+    if(key=="title"){return "serif,36,left,fit";}
+    if(key=="heading"){return "sans,24,left,fit";}
+    if(key=="body"){return "sans,18,left,wrap";}
+    if(key=="caption"){return "sans,14,left,ellipsis";}
+    if(key=="action"){return "sans,18,center,fit";}
+    if(key=="number"){return "sans,22,right,fit";}
+    return "";
+}
+class Face {owner:Rc<font.DynamicFont>;}
+pub class Result {
+    error:string;picture:batch.Picture;size:int64;lines:int64;missing:int64;
+    overflow:bool;truncated:bool;measuredWidth:int64;measuredHeight:int64;
+    fn Paint(f:font.DynamicFont,run:font.DynamicRun,align:string,color:int64){
+        const p=self.picture;const w=p.w;const h=p.h;
+        self.lines=run.lines;self.missing=run.missing;
+        self.measuredWidth=run.width;self.measuredHeight=run.height;
+        self.overflow=run.width>w || run.height>h;
+        const top=Math.Imax(0,(h-run.height)/2)+run.ascent;
+        var first:int32=0;
+        while(first<run.glyphs.Len()){
+            const line=run.glyphs.Get(first).y;
+            if(line>=h){break;}
+            var end=first+1;
+            while(end<run.glyphs.Len() && run.glyphs.Get(end).y==line){end+=1;}
+            const tail=run.glyphs.Get(end-1);
+            const space=Math.Imax(0,w-tail.x-tail.advance);
+            var pad:int64=0;if(align=="right"){pad=space;}else if(align=="center"){pad=space/2;}
+            while(first<end){
+                const g=run.glyphs.Get(first);first+=1;
+                const key=f.BitmapKey(g.glyphId,self.size);if(key==""){continue;}
+                const glyph=f.bitmapCache.Get(key);if(!glyph.valid){continue;}
+                const x=pad+g.x+glyph.offsetX;const y=top+line+glyph.offsetY;
+                const l=Math.Imax(0,-x);const r=Math.Imin(glyph.width,w-x);
+                const t=Math.Imax(0,-y);const b=Math.Imin(glyph.height,h-y);
+                if(r<=l || b<=t){continue;}
+                for dy in t..b{for dx in l..r{
+                    const alpha=glyph.pixels.Get((dy*glyph.width+dx) as int32);
+                    if(alpha==0){continue;}
+                    const i=(((y+dy)*w+x+dx)*4) as int32;
+                    p.rgba[i]=(color/65536) as int32;p.rgba[i+1]=(color/256%256) as int32;
+                    p.rgba[i+2]=(color%256) as int32;
+                    p.rgba[i+3]=(alpha+((255-alpha)*p.rgba[i+3]+127)/255) as int32;
+                }}
+            }
+        }
+    }
+    // Source-over for glyphs and destination-over for the stroke and shadow.
+    // Keep straight alpha so CanvasSystem can bind this directly as a picture.
+    pub fn Blend(i:int32,rgb:int64,a:int64,behind:bool){
+        const p=self.picture.rgba;
+        if(a==0){return;}
+        const dst=p[i+3];if(behind && dst==255){return;}
+        var src=a;var old=(dst*(255-a)+127)/255;
+        if(behind){src=(a*(255-dst)+127)/255;old=dst;}
+        const alpha=src+old;if(src==0){return;}
+        p[i]=((rgb/65536*src+p[i]*old+alpha/2)/alpha) as int32;
+        p[i+1]=((rgb/256%256*src+p[i+1]*old+alpha/2)/alpha) as int32;
+        p[i+2]=((rgb%256*src+p[i+2]*old+alpha/2)/alpha) as int32;
+        p[i+3]=alpha as int32;
+    }
+}
+pub fn NewResult(value:string,color:int64,w:int64,h:int64)->Result{
+    const out=new Result{picture:new batch.Picture{w:w,h:h,rgba:Bytes.New(0)},error:"",size:0,lines:0,missing:0,
+        overflow:false,truncated:false,measuredWidth:0,measuredHeight:0};
+    if(w<1 || h<1 || w>4096 || h>4096 || w*h>4194304 || value.Len()>4096 || color<0 || color>16777215){
+        out.error="Invalid label dimensions, text or color";
+    }
+    return out;
+}
+pub class Book {
+    faces:List<Face>;index:Map<string,int32>;styles:Map<string,string>;revision:int64;percent:int64;
+    // Effect scratch only. Published RGBA pictures always own independent pixels.
+    coverage:bytes;blur:bytes;
+    fn ReserveMasks(area:int32,shadow:bool){
+        if(area>self.coverage.Len()){self.coverage=Bytes.New(area);}
+        if(shadow && area>self.blur.Len()){self.blur=Bytes.New(area);}
+    }
+    // A two-pass chamfer distance field gives round, antialiased joins at
+    // constant cost per pixel, independent of outline thickness. Saturate far
+    // from the stroke. One byte holds all distances up to the 16 px limit.
+    fn Outline(out:Result,w:int32,h:int32,stroke:int64,rgb:int64){
+        const p=out.picture.rgba;const mask=self.coverage;
+        var i:int32=0;
+        while(i<w*h){
+            const alpha=p[i*4+3];
+            var d:int32=255;if(alpha>0){d=((255-alpha)*10+127)/255;}
+            const x=i%w;
+            if(x>0 && mask[i-1]+10<d){d=mask[i-1]+10;}
+            if(i>=w){
+                if(mask[i-w]+10<d){d=mask[i-w]+10;}
+                if(x>0 && mask[i-w-1]+14<d){d=mask[i-w-1]+14;}
+                if(x<w-1 && mask[i-w+1]+14<d){d=mask[i-w+1]+14;}
+            }
+            mask[i]=d;i+=1;
+        }
+        while(i>0){
+            i-=1;const x=i%w;var d=mask[i];
+            if(x<w-1 && mask[i+1]+10<d){d=mask[i+1]+10;}
+            if(i+w<w*h){
+                if(mask[i+w]+10<d){d=mask[i+w]+10;}
+                if(x>0 && mask[i+w-1]+14<d){d=mask[i+w-1]+14;}
+                if(x<w-1 && mask[i+w+1]+14<d){d=mask[i+w+1]+14;}
+            }
+            mask[i]=d;
+        }
+        for j in 0..(w*h){
+            const at=j as int32;
+            const a=Math.Imax(0,Math.Imin(255,((stroke*10+10-mask[at])*255+5)/10));
+            mask[at]=a as int32;if(a>0){out.Blend(at*4,rgb,a,true);}
+        }
+    }
+    // Rolling sums with transparent samples beyond each edge. Two separable
+    // boxes approximate a soft Gaussian without allocating a kernel per shadow.
+    fn Box(rows:int32,n:int32,step:int32,pitch:int32,radius:int32,horizontal:bool){
+        var src=self.coverage;var dst=self.blur;
+        if(!horizontal){src=self.blur;dst=self.coverage;}
+        var row:int32=0;const width=radius*2+1;
+        while(row<rows){
+            var x:int32= -radius;var sum:int32=0;const start=row*pitch;
+            while(x<n){
+                if(x+radius<n){sum+=src[start+(x+radius)*step];}
+                if(x>radius){sum-=src[start+(x-radius-1)*step];}
+                if(x>=0){dst[start+x*step]=(sum+radius)/width;}
+                x+=1;
+            }
+            row+=1;
+        }
+    }
+    fn EffectMask(out:Result,w:int32,h:int32,stroke:int64,rgb:int64,radius:int64){
+        self.ReserveMasks(w*h,radius>0);
+        if(stroke>0){self.Outline(out,w,h,stroke,rgb);}
+        else{
+            const p=out.picture.rgba;
+            for i in 0..(w*h){self.coverage[i as int32]=p[(i*4+3) as int32];}
+        }
+        if(radius>0){
+            for r in [(radius+1)/2,radius/2]{
+                if(r>0){
+                    self.Box(h,w,1,w,r as int32,true);
+                    self.Box(w,h,w,1,r as int32,false);
+                }
+            }
+        }
+    }
+    pub fn Scale(percent:int64)->bool{
+        if(percent<50 || percent>200){return false;}
+        if(self.percent!=percent){self.percent=percent;self.revision+=1;}
+        return true;
+    }
+    pub fn Register(name:string,f:font.DynamicFont)->bool{
+        if(!Token(name) || !font.DynamicFontValid(f)){return false;}
+        const face=new Face{owner:Rc.New(f)};
+        if(self.index.Has(name)){self.faces.Set(self.index.Get(name),face);}
+        else{self.index.Set(name,self.faces.Len());self.faces.Push(face);}
+        self.revision+=1;return true;
+    }
+    pub fn Define(name:string,spec:string)->bool{
+        if(!Token(name) || !Valid(spec)){return false;}
+        if(self.styles.GetOr(name,"")!=spec){self.styles.Set(name,spec);self.revision+=1;}
+        return true;
+    }
+    pub fn Resolve(key:string)->string{
+        if(self.styles.Has(key)){return self.styles.Get(key);}
+        if(Valid(key)){return key;}
+        return Preset(key);
+    }
+    pub fn Raster(key:string,value:string,color:int64,w:int64,h:int64)->Result{
+        const out=NewResult(value,color,w,h);if(out.error!=""){return out;}
+        const spec=self.Resolve(key);
+        if(spec==""){out.error="Unknown text style "+key;return out;}
+        const fields=spec.Split(",");const name=fields.Get(0);const mode=fields.Get(3);
+        if(!self.index.Has(name)){out.error="Unbound font "+name;return out;}
+        var f=self.faces.Get(self.index.Get(name)).owner.Get();
+        var size=Math.Imax(8,(ParseI64(fields.Get(1))*self.percent+50)/100);
+        var wrap:int64=0;if(mode=="wrap"){wrap=w;}
+        var run=font.DynamicFontLayout(f,value,size,wrap);
+        // Preserve kerning and ligature clusters. Prefer a complete fallback
+        // run over a row containing replacement glyphs.
+        if(run.missing>0 && name!="sans" && self.index.Has("sans")){
+            const alt=self.faces.Get(self.index.Get("sans")).owner.Get();
+            const fallback=font.DynamicFontLayout(alt,value,size,wrap);
+            if(fallback.missing<run.missing){f=alt;run=fallback;}
+        }
+        if(mode=="fit" && (run.width>w || run.height>h)){
+            var lo:int64=8;var hi=size-1;
+            while(lo<hi){
+                const mid=(lo+hi+1)/2;const fit=font.DynamicFontLayout(f,value,mid,0);
+                if(fit.width<=w && fit.height<=h){lo=mid;}else{hi=mid-1;}
+            }
+            size=lo;run=font.DynamicFontLayout(f,value,size,0);
+        }
+        if(mode=="ellipsis" && (run.width>w || run.lines>1)){
+            const suffix="…";const dot=font.DynamicFontLayout(f,suffix,size,0);
+            const parts:List<string> = List.New();
+            for g in run.glyphs{
+                if(g.y>0 || g.x+g.advance+dot.width>w){break;}
+                parts.Push(g.ch);
+            }
+            const missing=run.missing;
+            parts.Push(suffix);out.truncated=true;run=font.DynamicFontLayout(f,parts.Join(""),size,0);
+            run.missing=Math.Imax(run.missing,missing);
+        }
+        out.size=size;out.picture.rgba=Bytes.New((w*h*4) as int32);
+        out.Paint(f,run,fields.Get(2),color);
+        return out;
+    }
+}
+pub fn New()->Book{return new Book{faces:List.New(),index:Map.New(),styles:Map.New(),revision:0,percent:100,
+    coverage:Bytes.New(0),blur:Bytes.New(0)};}

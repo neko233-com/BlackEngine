@@ -1,6 +1,8 @@
 // BECANVAS1/2 transactions. Keep source and selection in history, never a
 // texture, layout, or live reference into an older hierarchy.
 import "../../src/ui/Canvas.wang" as canvas;
+import "../../src/ui/RichLabel.wang" as rich;
+import "../../src/ui/Typography.wang" as typography;
 import "../../src/ui/ProgressBar.wang" as progress;
 import "../../src/ui/CanvasAsset.wang" as asset;
 @Version("1")
@@ -8,9 +10,14 @@ import "../../src/ui/CanvasAsset.wang" as asset;
 pub class Row {
     preset:string;kind:string;parent:int32;x:int64;y:int64;w:int64;h:int64;color:string;label:string;uid:int64;
 }
-class Revision {body:string;selected:int32;}
+class Revision {body:string;selected:int32;anchor:int32;marks:bytes;count:int32;}
 pub class Draft {
+    extras:List<string>;names:List<string>;shown:List<bool>;styles:List<string>;
     body:string;saved:string;error:string;selected:int32;rows:List<Row>;
+    // A selection consists of sibling roots. Children follow their root's
+    // transform, never a second copy of the same motion. The active row is
+    // the alignment reference, the anchor starts a Shift-click range.
+    marks:bytes;count:int32;anchor:int32;
     width:int64;height:int64;radius:int64;background:string;nextUid:int64;
     // The allocation floor survives undo, even across a reverted upgrade.
     // The serialized nextUid still belongs to the exact revision on screen.
@@ -25,7 +32,8 @@ pub class Draft {
             while(i<32){stack.Swap(i-1,i);i+=1;}
             stack.Pop();
         }
-        stack.Push(new Revision{body:self.body,selected:self.selected});
+        stack.Push(new Revision{body:self.body,selected:self.selected,anchor:self.anchor,
+            count:self.count,marks:self.marks.Slice(0,256)});
     }
     fn Restore(redo:bool)->bool{
         var from=self.past;
@@ -33,17 +41,97 @@ pub class Draft {
         if(!self.valid || from.Len()==0){return false;}
         const rev=from.Get(from.Len()-1);
         self.Remember(!redo);
-        Publish(self,rev.body,rev.selected);from.Pop();return true;
+        Publish(self,rev.body,rev.selected);
+        self.marks=rev.marks.Slice(0,256);self.count=rev.count;self.anchor=rev.anchor;
+        from.Pop();return true;
     }
     pub fn Select(index:int32){
-        if(index>= -1 && index<self.rows.Len()){self.selected=index;}
+        if(index< -1 || index>=self.rows.Len()){return;}
+        if(self.count>0){self.marks=Bytes.New(256);self.count=0;}
+        self.selected=index;self.anchor=index;
+    }
+    pub fn SelectionCount()->int32{
+        if(self.selected<0 || self.selected>=self.rows.Len()){return 0;}
+        if(self.count>1){return self.count;}
+        return 1;
+    }
+    pub fn Chosen(index:int32)->bool{
+        return index>=0 && index<self.rows.Len() && (self.selected==index || (self.count>1 && self.marks[index]!=0));
+    }
+    fn Mark(index:int32){
+        if(self.marks[index]==0){self.marks[index]=1;self.count+=1;}
+    }
+    pub fn Pick(index:int32,toggle:bool,extend:bool){
+        if(index< -1 || index>=self.rows.Len()){return;}
+        if((!toggle && !extend) || index<0 || self.SelectionCount()==0 ||
+           self.rows.Get(index).parent!=self.rows.Get(self.selected).parent){
+            self.Select(index);return;
+        }
+        if(extend){
+            var start=self.anchor;
+            if(!self.Chosen(start)){start=self.selected;}
+            const parent=self.rows.Get(start).parent;
+            if(!toggle){self.Select(start);}
+            var first=start;var last=index;
+            if(first>last){first=index;last=start;}
+            while(first<=last){
+                if(self.rows.Get(first).parent==parent){self.Mark(first);}
+                first+=1;
+            }
+            self.selected=index;self.anchor=start;
+        }else if(self.Chosen(index)){
+            if(self.count<=1){self.Select(-1);return;}
+            self.marks[index]=0;self.count-=1;
+            if(index==self.selected){
+                self.selected=self.rows.Len()-1;
+                while(self.selected>=0 && self.marks[self.selected]==0){self.selected-=1;}
+            }
+            self.anchor=self.selected;
+        }else{
+            self.Mark(self.selected);self.Mark(index);self.selected=index;self.anchor=index;
+        }
+        if(self.count==1){self.Select(self.selected);}
+    }
+    pub fn SelectSiblings(){
+        if(!self.valid || self.rows.Len()==0){return;}
+        if(self.SelectionCount()==0){self.Select(0);}
+        const parent=self.rows.Get(self.selected).parent;
+        for i in 0..self.rows.Len(){
+            const at=i as int32;
+            if(self.rows.Get(at).parent==parent){self.Mark(at);}
+        }
+        self.anchor=self.selected;
+        if(self.count==1){self.Select(self.selected);}
+    }
+    // Restore only stable IDs. Another application may have reordered or
+    // reparented some roots since the previous revision was displayed.
+    pub fn MatchSelection(previous:Draft){
+        if(!self.valid || !previous.valid || self.nextUid==0 || previous.nextUid==0){return;}
+        self.Select(-1);
+        if(previous.SelectionCount()==0){return;}
+        const primary=Resolve(self,previous.rows.Get(previous.selected).uid);
+        if(primary<0){return;}
+        const parent=self.rows.Get(primary).parent;
+        for i in 0..previous.rows.Len(){
+            const at=i as int32;
+            if(at==previous.selected || !previous.Chosen(at)){continue;}
+            const match=Resolve(self,previous.rows.Get(at).uid);
+            if(match>=0 && self.rows.Get(match).parent==parent){self.Pick(match,true,false);}
+        }
+        self.Pick(primary,true,false);
+        if(previous.Chosen(previous.anchor)){
+            const anchor=Resolve(self,previous.rows.Get(previous.anchor).uid);
+            if(self.Chosen(anchor)){self.anchor=anchor;}
+        }
     }
     fn Reject(reason:string)->bool{self.error=reason;return false;}
     fn Publish(body:string,selected:int32){
         const parts=body.Split("\n");
         var n=parts.Len();
         if(parts.Get(n-1)==""){n-=1;}
+        if(selected!=self.selected || n!=self.lines.Len()){self.Select(-1);self.anchor=selected;}
         self.lines.Clear();self.endings.Clear();self.rows.Clear();
+        self.extras.Clear();self.names.Clear();self.shown.Clear();self.styles.Clear();
         var i:int32=0;
         while(i<n){
             var line=parts.Get(i);
@@ -64,7 +152,21 @@ pub class Draft {
                 const parent=ParseI64(f.Get(1));
                 var uid:int64=0;
                 if(self.nextUid>0){uid=ParseI64(f.Get(8));}
-                var preset="";if(f.Len()==10){preset=f.Get(9);}
+                var preset="";if(f.Len()>=10){preset=f.Get(9);}
+                var name="";var shown=true;var style="";
+                var extra="";var label=f.Get(7);
+                if(f.Len()==14){
+                    if(f.Get(13)!="-"){extra=f.Get(13);}
+                    label=asset.DecodeLabel(label);
+                }
+                self.extras.Push(extra);
+                if(f.Len()>=13){
+                    if(f.Get(10)!="-"){name=f.Get(10);}
+                    shown=f.Get(11)=="1";
+                    if(f.Get(12)!="-"){style=f.Get(12);}
+                }
+                if(f.Get(0)=="Label" && style==""){style="body";}
+                self.names.Push(name);self.shown.Push(shown);self.styles.Push(style);
                 var x=ParseI64(f.Get(2));var y=ParseI64(f.Get(3));var w=ParseI64(f.Get(4));var h=ParseI64(f.Get(5));
                 if(preset!=""){
                     var pw=self.width;var ph=self.height;
@@ -74,7 +176,7 @@ pub class Draft {
                 }
                 self.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,preset:preset,
                     x:x,y:y,w:w,h:h,
-                    color:f.Get(6),label:f.Get(7),uid:uid});
+                    color:f.Get(6),label:label,uid:uid});
             }
             i+=1;
         }
@@ -172,7 +274,7 @@ pub class Draft {
         return bytes<=32768;
     }
     pub fn MoveTo(target:int32,after:bool)->bool{
-        if(!SelectedRow(self)){return false;}
+        if(!SelectedRow(self) || self.SelectionCount()>1){return false;}
         const n=self.rows.Len();
         if(target<0 || target>=n || self.rows.Get(target).parent!=self.rows.Get(self.selected).parent){
             return Reject(self,"Choose a sibling of the selected element");
@@ -217,7 +319,8 @@ fn SelectedRow(d:Draft)->bool {
 // belongs to its own source line, including a possible unterminated last row.
 fn Publish(d:Draft,body:string,selected:int32){d.Publish(body,selected);}
 pub fn Open(text:string)->Draft {
-    const d=new Draft{body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
+    const d=new Draft{extras:List.New(),names:List.New(),shown:List.New(),styles:List.New(),body:text,saved:text,error:"",selected: -1,rows:List.New(),valid:false,
+        marks:Bytes.New(256),count:0,anchor: -1,
         width:0,height:0,radius:0,background:"",nextUid:0,uidFloor:1,lines:List.New(),endings:List.New(),
         past:List.New(),future:List.New(),order:List.New(),positions:List.New()};
     const reason=asset.Decode(text).error;
@@ -296,6 +399,80 @@ pub fn SetRect(d:Draft,x:int64,y:int64,w:int64,h:int64)->bool {
     const r=d.rows.Get(d.selected);
     return Edit(d,d.selected+1,2,6,EncodeRect(d,r.parent,r.preset,x,y,w,h));
 }
+fn Start(r:Row,horizontal:bool)->int64{if(horizontal){return r.x;}return r.y;}
+fn Extent(r:Row,horizontal:bool)->int64{if(horizontal){return r.w;}return r.h;}
+// Order by the solved edge, using source order for ties. Round the cumulative
+// gap, not each gap, so the outer layers stay fixed even with uneven widths.
+fn Space(d:Draft,horizontal:bool)->List<int64>{
+    const positions:List<int64> = List.New();
+    const order:List<int32> = List.New();
+    for i in 0..d.rows.Len(){
+        const at=i as int32;
+        positions.Push(0);
+        if(!d.Chosen(at)){continue;}
+        const x=Start(d.rows.Get(at),horizontal);
+        var j=order.Len();order.Push(at);
+        while(j>0 && Start(d.rows.Get(order.Get(j-1)),horizontal)>x){
+            order.Swap(j,j-1);j-=1;
+        }
+    }
+    const n=order.Len()-1;
+    if(n<2){Reject(d,"Select at least three siblings");positions.Clear();return positions;}
+    var cursor=Start(d.rows.Get(order.Get(0)),horizontal);
+    var remaining=Start(d.rows.Get(order.Get(n)),horizontal)-cursor;
+    for i in 0..n{remaining-=Extent(d.rows.Get(order.Get(i as int32)),horizontal);}
+    if(remaining<0){Reject(d,"Not enough room between the outer layers");positions.Clear();return positions;}
+    for i in 0..order.Len(){
+        const id=order.Get(i as int32);
+        positions.Set(id,cursor+(remaining*i+n/2)/n);
+        cursor+=Extent(d.rows.Get(id),horizontal);
+    }
+    return positions;
+}
+// Build one candidate. The existing decoder validates every anchor, child,
+// emitter and overdraw limit before any change is published to the session.
+fn Batch(d:Draft,mode:string,dx:int64,dy:int64)->bool{
+    if(!SelectedRow(d)){return false;}
+    if(mode!="move" && d.SelectionCount()<2){return Reject(d,"Select sibling layers");}
+    if(dx< -8192 || dx>8192 || dy< -8192 || dy>8192){return Reject(d,"Invalid translation");}
+    var span:List<int64> = List.New();
+    if(mode=="spaceX" || mode=="spaceY"){
+        span=Space(d,mode=="spaceX");if(span.Len()==0){return false;}
+    }
+    const key=d.rows.Get(d.selected);
+    const out:List<string> = [BranchHeader(d,d.lines.Get(0)),d.endings.Get(0)];
+    var changed=false;
+    for i in 0..d.rows.Len(){
+        const at=i as int32;
+        var line=d.lines.Get(at+1);
+        if(d.Chosen(at)){
+            const r=d.rows.Get(at);
+            if(r.parent!=key.parent){return Reject(d,"Choose layers with a common parent");}
+            var x=r.x;var y=r.y;var w=r.w;var h=r.h;
+            if(mode=="move"){x+=dx;y+=dy;}
+            else if(mode=="left"){x=key.x;}
+            else if(mode=="centerX"){x=key.x+(Math.Floor(((key.w-w) as float64)*0.5+0.5) as int64);}
+            else if(mode=="right"){x=key.x+key.w-w;}
+            else if(mode=="top"){y=key.y;}
+            else if(mode=="centerY"){y=key.y+(Math.Floor(((key.h-h) as float64)*0.5+0.5) as int64);}
+            else if(mode=="bottom"){y=key.y+key.h-h;}
+            else if(mode=="spaceX"){x=span.Get(at);}
+            else if(mode=="spaceY"){y=span.Get(at);}
+            else if(mode=="width"){w=key.w;}
+            else if(mode=="height"){h=key.h;}
+            else if(mode=="size"){w=key.w;h=key.h;}
+            else{return Reject(d,"Unknown layout action");}
+            if(x!=r.x || y!=r.y || w!=r.w || h!=r.h){
+                line=Patch(line,2,6,EncodeRect(d,r.parent,r.preset,x,y,w,h));changed=true;
+            }
+        }
+        out.Push(line);out.Push(d.endings.Get(at+1));
+    }
+    if(!changed){return Reject(d,"");}
+    return Commit(d,out.Join(""),d.selected);
+}
+pub fn Translate(d:Draft,dx:int64,dy:int64)->bool{return Batch(d,"move",dx,dy);}
+pub fn ArrangeSelection(d:Draft,mode:string)->bool{return Batch(d,mode,0,0);}
 pub fn Anchor(d:Draft,key:string,align:bool)->bool{
     if(!SelectedRow(d) || d.nextUid==0 || !canvas.ValidPreset(key)){return Reject(d,"Invalid V2 anchor");}
     const r=d.rows.Get(d.selected);
@@ -307,8 +484,24 @@ pub fn Anchor(d:Draft,key:string,align:bool)->bool{
         rect=Rect(0,0,dw,dh);
     }
     const line=d.lines.Get(d.selected+1);const fields=line.Split("\t");
-    const tail=rect+"\t"+r.color+"\t"+r.label+"\t"+ToString(r.uid)+"\t"+key;
-    return Edit(d,d.selected+1,2,fields.Len(),tail);
+    const tail=rect+"\t"+r.color+"\t"+fields.Get(7)+"\t"+ToString(r.uid)+"\t"+key;
+    return Edit(d,d.selected+1,2,Math.Imin(fields.Len(),10) as int32,tail);
+}
+// Editing metadata is one revision. A name never substitutes for a UID.
+pub fn Details(d:Draft,name:string,shown:bool,style:string)->bool{
+    if(!SelectedRow(d) || d.nextUid==0 || !Field(name,96) || name.Trim()!=name || name=="-" ||
+       (name.StartsWith("#") && name!=d.names.Get(d.selected))){
+        return Reject(d,"Invalid V2 layer name");
+    }
+    const r=d.rows.Get(d.selected);
+    if(r.kind=="Label"){
+        if(!typography.Token(style) && !typography.Valid(style)){return Reject(d,"Expected a preset or family,size,alignment,overflow");}
+    }else if(style!=""){return Reject(d,"Only Label has typography");}
+    var preset=r.preset;if(preset==""){preset="LT";}
+    var title=name;if(title==""){title="-";}
+    var value=style;if(value==""){value="-";}
+    var flag="0";if(shown){flag="1";}
+    return Edit(d,d.selected+1,8,13,ToString(r.uid)+"\t"+preset+"\t"+title+"\t"+flag+"\t"+value);
 }
 pub fn ToggleMask(d:Draft)->bool{
     if(!SelectedRow(d) || d.nextUid==0){return false;}
@@ -317,9 +510,46 @@ pub fn ToggleMask(d:Draft)->bool{
     if(kind=="RectMask2D" || kind=="RectMask"){return Edit(d,d.selected+1,0,1,"RectTransform");}
     return false;
 }
+// Encode text and runs as a single edit. Do not reinterpret legacy rows.
+fn RichFields(d:Draft,color:string,label:string,extra:string)->bool{
+    const i=d.selected;const row=d.rows.Get(i);
+    if(!Field(color,6) || label.Len()>1024 || label.Contains("\r") || label.Contains("\t") || !rich.ValidSpec(extra)){
+        return Reject(d,"Invalid Label text or effects");
+    }
+    var preset=row.preset;if(preset==""){preset="LT";}
+    var name=d.names.Get(i);if(name==""){name="-";}
+    var effects=extra;if(extra==""){effects="-";}
+    var visible="0";if(d.shown.Get(i)){visible="1";}
+    return Edit(d,i+1,6,14,color+"\t"+asset.EncodeLabel(label)+"\t"+ToString(row.uid)+"\t"+preset+
+        "\t"+name+"\t"+visible+"\t"+d.styles.Get(i)+"\t"+effects);
+}
+pub fn SetRich(d:Draft,extra:string)->bool{
+    if(!SelectedRow(d) || d.rows.Get(d.selected).kind!="Label"){return Reject(d,"Select a Label");}
+    const row=d.rows.Get(d.selected);
+    return RichFields(d,row.color,row.label,extra);
+}
+pub fn ToggleEffect(d:Draft,action:string)->bool{
+    if(!SelectedRow(d) || d.rows.Get(d.selected).kind!="Label"){return false;}
+    var extra=d.extras.Get(d.selected);
+    if(extra==""){extra="0,0,142034,2,3,2,000000,0";}
+    const rows=extra.Split(";");const fx=rows.Get(0).Split(",");
+    if(action=="base"){return SetRich(d,rows.Get(0));}
+    if(action=="stroke"){
+        if(fx.Get(1)=="0"){fx.Set(1,"2");}else{fx.Set(1,"0");}
+    }else if(action=="shadow"){
+        if(fx.Get(7)=="0"){fx.Set(7,"160");}else{fx.Set(7,"0");}
+    }else{return false;}
+    rows.Set(0,fx.Join(","));return SetRich(d,rows.Join(";"));
+}
 pub fn SetStyle(d:Draft,color:string,label:string)->bool {
     if(!SelectedRow(d)){return false;}
-    if(!Field(color,6) || !Field(label,96)){return Reject(d,"Invalid canvas style field");}
+    var limit:int64=96;if(d.rows.Get(d.selected).kind=="Label"){
+        limit=1024;
+        if(label.Contains("\n") || d.lines.Get(d.selected+1).Split("\t").Len()==14){
+            return RichFields(d,color,label,d.extras.Get(d.selected));
+        }
+    }
+    if(!Field(color,6) || !Field(label,limit)){return Reject(d,"Invalid canvas style field");}
     return Edit(d,d.selected+1,6,8,color+"\t"+label);
 }
 pub fn SetCanvas(d:Draft,radius:int64,background:string)->bool {
@@ -367,6 +597,7 @@ pub fn Append(d:Draft,kind:string,parent:int32)->bool {
     if(parent>=0){const p=d.rows.Get(parent);pw=p.w;ph=p.h;}
     var w:int64=160;var h:int64=80;var color="27374D";var label="-";
     if(kind=="button"){w=104;h=28;color="347BD5";}
+    else if(kind=="Label" && d.nextUid>0){w=180;h=38;color="EAF2FF";label="Label";}
     else if(kind=="text"){w=88;h=18;color="EAF2FF";label="Label";}
     else if(kind=="RectTransform" || kind=="RectMask2D"){
         if(d.nextUid==0){return Reject(d,"Enable stable IDs first");}
@@ -417,6 +648,7 @@ fn BranchGrowth(d:Draft)->int64 {
     return ToString(d.uidFloor).Len()-ToString(d.nextUid).Len();
 }
 pub fn CanMove(d:Draft,delta:int32)->bool {
+    if(d.SelectionCount()>1){return false;}
     var gap=Sibling(d,delta);
     if(gap<0){return false;}
     if(d.body.Len()+2*d.rows.Len()+9<=32768){return true;}
@@ -435,29 +667,39 @@ pub fn MoveSibling(d:Draft,delta:int32)->bool {
 pub fn Duplicate(d:Draft)->bool {
     if(!SelectedRow(d)){return false;}
     const copy:List<int32> = List.New();const extra:List<string> = List.New();
+    const roots:List<int32> = List.New();
     var i:int32=0;
     while(i<d.rows.Len()){
         const parent=d.rows.Get(i).parent;
         var id:int32= -1;
-        if(i==d.selected || (parent>=0 && copy.Get(parent)>=0)){
+        if(d.Chosen(i) || (parent>=0 && copy.Get(parent)>=0)){
             id=d.rows.Len()+extra.Len();
             var line=d.lines.Get(i+1);
-            if(i!=d.selected){line=Patch(line,1,2,ToString(copy.Get(parent)));}
+            if(d.Chosen(i)){roots.Push(id);}
+            else{line=Patch(line,1,2,ToString(copy.Get(parent)));}
             extra.Push(line);
         }
         copy.Push(id);i+=1;
     }
-    return Extend(d,extra,true);
+    const active=copy.Get(d.selected);
+    if(!Extend(d,extra,true)){return false;}
+    SelectCopies(d,roots,active);return true;
+}
+fn SelectCopies(d:Draft,roots:List<int32>,active:int32){
+    d.Select(-1);
+    for root in roots{if(root!=active){d.Pick(root,true,false);}}
+    d.Pick(active,true,false);
 }
 pub fn Remove(d:Draft)->bool {
     if(!SelectedRow(d)){return false;}
     const remap:List<int32> = List.New();
     const out:List<string> = List.New();out.Push(BranchHeader(d,d.lines.Get(0)));
     var ending=d.endings.Get(0);
-    var count:int32=0;var i:int32=0;
+    var count:int32=0;var i:int32=0;var next:int32= -1;
     while(i<d.rows.Len()){
         const parent=d.rows.Get(i).parent;
-        if(i==d.selected || (parent>=0 && remap.Get(parent)<0)){
+        if(d.Chosen(i) || (parent>=0 && remap.Get(parent)<0)){
+            if(next<0){next=count;}
             remap.Push(-1);
         }else{
             var line=d.lines.Get(i+1);
@@ -471,7 +713,6 @@ pub fn Remove(d:Draft)->bool {
     }
     if(d.body.EndsWith("\n")){out.Push(ending);}
     const parent=d.rows.Get(d.selected).parent;
-    var next=d.selected;
     if(parent>=0){next=remap.Get(parent);}
     else if(next>=count){next=count-1;}
     return Commit(d,out.Join(""),next);
@@ -480,6 +721,12 @@ pub fn Remove(d:Draft)->bool {
 // A UI prefab is a self-contained, single-root V2 canvas. It can be
 // opened by the same designer. No paths or executable data in a branch.
 pub fn Prefab(d:Draft)->string{
+    if(d.SelectionCount()>1){Reject(d,"Choose one layer for a prefab");return "";}
+    return CopyBranches(d);
+}
+// Clipboard data may contain multiple roots. It remains an inert, valid
+// V2 document, while prefab files retain their single-root invariant.
+pub fn CopyBranches(d:Draft)->string{
     if(!SelectedRow(d) || d.nextUid==0){Reject(d,"Choose a V2 layer");return "";}
     const root=d.rows.Get(d.selected);
     var w=d.width;var h=d.height;
@@ -489,8 +736,8 @@ pub fn Prefab(d:Draft)->string{
     const rows:List<string> = List.New();const map:List<int32> = List.New();
     for i in 0..d.rows.Len(){
         const at=i as int32;const parent=d.rows.Get(at).parent;
-        if(at==d.selected || (parent>=0 && map.Get(parent)>=0)){
-            var p:int32= -1;if(at!=d.selected){p=map.Get(parent);}
+        if(d.Chosen(at) || (parent>=0 && map.Get(parent)>=0)){
+            var p:int32= -1;if(!d.Chosen(at)){p=map.Get(parent);}
             map.Push(rows.Len());
             rows.Push(Patch(d.lines.Get(at+1),1,2,ToString(p)));
         }else{map.Push(-1);}
@@ -501,18 +748,27 @@ pub fn Prefab(d:Draft)->string{
     Reject(d,"");return text;
 }
 pub fn Instantiate(d:Draft,text:string,parent:int32)->bool{
+    return InsertBranches(d,text,parent,true);
+}
+pub fn PasteBranches(d:Draft,text:string,parent:int32)->bool{
+    return InsertBranches(d,text,parent,false);
+}
+fn InsertBranches(d:Draft,text:string,parent:int32,single:bool)->bool{
     if(!d.valid || d.nextUid==0 || parent< -1 || parent>=d.rows.Len()){return Reject(d,"Invalid V2 prefab parent");}
     const part=Open(text);
     if(!part.valid || part.nextUid==0 || part.rows.Len()==0){return Reject(d,"Invalid UI prefab");}
     const out:List<string> = List.New();
+    const roots:List<int32> = List.New();
     for i in 0..part.rows.Len(){
         const at=i as int32;var p=part.rows.Get(at).parent;
-        if(at==0){p=parent;}
-        else if(p<0){return Reject(d,"Expected a single prefab root");}
-        else{p+=d.rows.Len();}
+        if(p<0){
+            if(single && at!=0){return Reject(d,"Expected a single prefab root");}
+            roots.Push(d.rows.Len()+at);p=parent;
+        }else{p+=d.rows.Len();}
         out.Push(Patch(part.lines.Get(at+1),1,2,ToString(p)));
     }
-    return Extend(d,out,true);
+    if(!Extend(d,out,true)){return false;}
+    SelectCopies(d,roots,roots.Get(roots.Len()-1));return true;
 }
 
 fn Absolute(d:Draft,index:int32,horizontal:bool)->int64{
@@ -526,7 +782,7 @@ fn Absolute(d:Draft,index:int32,horizontal:bool)->int64{
 // Move the branch after all existing layers so the new parent always
 // precedes it. Keep UIDs and the root's canvas-space bounds unchanged.
 pub fn Reparent(d:Draft,parent:int32)->bool{
-    if(!SelectedRow(d) || d.nextUid==0 || parent< -1 || parent>=d.rows.Len()){return false;}
+    if(!SelectedRow(d) || d.SelectionCount()>1 || d.nextUid==0 || parent< -1 || parent>=d.rows.Len()){return false;}
     const root=d.rows.Get(d.selected);
     if(root.parent==parent){return false;}
     const moved:List<bool> = List.New();const map:List<int32> = List.New();const order:List<int32> = List.New();

@@ -1,5 +1,14 @@
 
 private extension WangGameState {
+    // The caller releases the returned child handle.
+    func retainGameField(_ key:String) -> UInt64 {
+        guard let e=engine else {return 0}
+        var state:UInt64=0, value:UInt64=0
+        guard wang_embed_value_retain_key(e,session,"game",4,&state)==Int32(WANG_OK.rawValue),state != 0 else {return 0}
+        defer { _=wang_embed_value_release(e,state) }
+        guard wang_embed_value_retain_key(e,state,key,key.utf8.count,&value)==Int32(WANG_OK.rawValue) else {return 0}
+        return value
+    }
     func live2D(_ setup:Data?,_ ticks:Int32,_ output:UnsafeMutablePointer<Float>) -> Int32 {
         guard let e=engine else {return -1}
         var h:UInt64=0
@@ -14,8 +23,8 @@ private extension WangGameState {
             guard ok else {return -1}
             h=wang_embed_result_handle(e)
         }else{
-            var actor:UInt64=0
-            guard wang_embed_value_retain_key(e,session,"avatar",6,&actor)==Int32(WANG_OK.rawValue),actor != 0 else {return -1}
+            let actor=retainGameField("avatar")
+            guard actor != 0 else {return -1}
             defer { _=wang_embed_value_release(e,actor) }
             guard wang_embed_value_retain_key(e,actor,"packet",6,&h)==Int32(WANG_OK.rawValue) else {return -1}
         }

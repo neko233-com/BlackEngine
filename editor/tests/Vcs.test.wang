@@ -1,0 +1,110 @@
+import "../src/Vcs.wang" as vcs;
+import "../src/VcsGit.wang" as git;
+import "../src/NativeGit.wang" as native;
+import "../src/DownloadStore.wang" as store;
+@Version("1")
+
+// A provider requires no change in Git, the CLI parser, or project metadata.
+class Dummy implements vcs.Provider {
+    name:string;present:bool;
+    fn Id()->string{return self.name;}
+    fn Label()->string{return "Test provider";}
+    fn Detect(root:string)->bool{return self.present;}
+    fn Actions()->string{return "status init history";}
+    fn Execute(root:string,action:string,args:List<string>)->json{
+        const reply=Json.Object();vcs.Flag(reply,"ok",true);
+        store.Text(reply,"directory",root);return reply;
+    }
+}
+@Test
+fn RegistryRejectsDuplicatesAndAmbiguity(){
+    const registry=vcs.New();
+    Assert(registry.Add(new Dummy{name:"local-a",present:true}));
+    Assert(!registry.Add(new Dummy{name:"local-a",present:false}));
+    Assert(!registry.Add(new Dummy{name:"untrusted/name",present:false}));
+    Assert(registry.Add(new Dummy{name:"local-b",present:true}));
+    AssertEq(Json.Len(registry.Providers()),2);
+    Assert(!store.Ok(registry.Route("fixture","status",[],"")));
+    const answer=registry.Route("fixture","status",[],"local-b");
+    Assert(store.Ok(answer));AssertEq(store.Str(answer,"provider"),"local-b");
+    AssertEq(store.Str(answer,"directory"),"fixture");
+    Assert(!store.Ok(registry.Route("fixture","commit",["ignored"],"local-b")));
+    Assert(!store.Ok(registry.Route("fixture","init",[],"local-a")));
+}
+@Test
+fn NewProjectsRequireExplicitProviderInitialization(){
+    const registry=vcs.New();
+    Assert(registry.Add(new Dummy{name:"project",present:false}));
+    const status=registry.Route("fixture","status",[],"");
+    Assert(store.Ok(status));Assert(!Json.AsBool(Json.Get(status,"initialized")));
+    AssertEq(Json.Stringify(Json.Get(status,"capabilities")),r#"["init"]"#);
+    Assert(!store.Ok(registry.Route("fixture","init",[],"")));
+    Assert(!store.Ok(registry.Route("fixture","init",[],"wrong")));
+    Assert(store.Ok(registry.Route("fixture","init",[],"project")));
+    const builtin=vcs.New();Assert(builtin.Add(new native.Provider{legacy:false}));
+    AssertEq(Json.Stringify(builtin.Providers()),r#"["git"]"#);
+}
+@Test
+fn ParsePorcelainWithoutLosingTrackedOrUntrackedNames(){
+    const oid="abcdef0123456789abcdef0123456789abcdef01";
+    const text="# branch.oid "+oid+"\0# branch.head feature/材质\0# branch.upstream origin/feature/材质\0# branch.ab +3 -2\0"+
+        "1 MM N... 100644 100644 100644 aaa bbb assets/猫 [1].txt\0"+
+        "1 .D N... 100644 100644 000000 abc abc -dash\0"+
+        "? sub/first file\0? sub/另一个\0";
+    const r=git.ParseStatus(text,true,false);
+    Assert(store.Ok(r));AssertEq(store.Str(r,"head"),oid);
+    AssertEq(store.Str(r,"branch"),"feature/材质");AssertEq(store.Str(r,"upstream"),"origin/feature/材质");
+    AssertEq(Json.AsI64(Json.Get(r,"ahead")),3);AssertEq(Json.AsI64(Json.Get(r,"behind")),2);
+    AssertEq(Json.Len(Json.Get(r,"paths")),4);
+    AssertEq(store.Str(r,"paths[0].path"),"assets/猫 [1].txt");
+    AssertEq(store.Str(r,"paths[1].state")," D");
+    Assert(Json.AsBool(Json.Get(r,"paths[0].staged")) && Json.AsBool(Json.Get(r,"paths[0].modified")));
+    AssertEq(Json.AsI64(Json.Get(r,"stagedCount")),1);AssertEq(Json.AsI64(Json.Get(r,"modifiedCount")),4);
+    Assert(Json.Stringify(Json.Get(r,"capabilities")).Contains("push"));
+    Assert(store.Str(r,"token")!=store.Str(git.ParseStatus(text.Replace("aaa bbb","aaa ccc"),true,false),"token"));
+}
+@Test
+fn ConflictsAreNotOrdinaryChanges(){
+    const r=git.ParseStatus("# branch.oid (initial)\0# branch.head main\0u UU N... 100644 100644 100644 100644 aaa bbb ccc scripts/Hero.wang\0",false,true);
+    Assert(store.Ok(r));AssertEq(store.Str(r,"head"),"");
+    AssertEq(Json.Stringify(Json.Get(r,"conflicts")),r#"["scripts/Hero.wang"]"#);
+    const caps=Json.Stringify(Json.Get(r,"capabilities"));
+    Assert(caps.Contains("preview") && caps.Contains("resolve") && !caps.Contains("commit") && !caps.Contains("fetch"));
+    AssertEq(Json.AsI64(Json.Get(r,"stagedCount")),0);
+    AssertEq(Json.AsI64(Json.Get(r,"modifiedCount")),0);
+    Assert(Json.AsBool(Json.Get(r,"paths[0].conflict")));
+    Assert(!store.Ok(git.ParseStatus("# branch.head main\0! bad\0",false,false)));
+}
+@Test
+fn UnsafeNamesAndConfigCannotReachMutatingCommands(){
+    for name in ["../x","./x","a//b","a\\b","/tmp/a","a\0b","a\tb","a\nb","a/.git/hooks/x",".GIT/config","GIT~1/config","file:stream","a/..","x."]{
+        Assert(!git.FileName(name));
+    }
+    for name in ["a [b].txt","Assets/场景 01.png","-f","projects/🧊.txt"]{Assert(git.FileName(name));}
+    for key in ["include.path","includeIf.gitdir:x.path","core.worktree","filter.x.process","diff.external","diff.data.textconv",
+                "merge.x.driver","credential.helper","remote.origin.uploadpack","core.sshCommand","protocol.ext.allow","branch.main.mergeOptions"]{
+        Assert(!git.ConfigAllowed(key));
+    }
+    for key in ["branch.main.remote","core.repositoryformatversion","remote.origin.url","user.name","user.email"]{Assert(git.ConfigAllowed(key));}
+}
+@Test
+fn RejectUnsafeOutputAndMalformedStatus(){
+    const result=git.ParseStatus("# branch.oid (initial)\0# branch.head main\0? assets/ok\0? bad\nname\0",false,false);
+    AssertEq(Json.Len(Json.Get(result,"paths")),1);
+    AssertEq(Json.AsI64(Json.Get(result,"skipped")),1);
+    Assert(!store.Ok(git.ParseStatus("# branch.oid fake\0# branch.head main\0",true,false)));
+    const err=git.Failure(Json.Parse(r#"{"code":1,"stderr":"https://example.invalid/private"}"#));
+    Assert(!err.Contains("https://"));
+}
+@Test
+fn SystemGitCannotBeResolvedFromTheProjectDirectory(){
+    AssertEq(git.ProgramPath(true,"C:\\Program Files"),"C:/Program Files/Git/cmd/git.exe");
+    for dir in ["","relative","/bin",".","C:/..","C:/tools/../project","C:tools","C:/bad\nname","\\\\share\\apps"]{
+        AssertEq(git.ProgramPath(true,dir),"");
+    }
+    AssertEq(git.ProgramPath(false,"."),"/usr/bin/git");
+    const absent=Json.Parse(r#"{"code":-1,"stderr":"No such file or directory: private-location"}"#);
+    Assert(git.Code(absent)<0);
+    Assert(git.Failure(absent).Contains("Install the system Git client"));
+    Assert(!git.Failure(absent).Contains("private-location"));
+}

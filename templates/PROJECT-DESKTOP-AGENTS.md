@@ -1,5 +1,9 @@
 # BlackEngine desktop project
 
+Open the directory or its `project.toml` descriptor from the project hub. Use `be vcs providers` to inspect available version control providers and `be vcs status PROJECT` to inspect changes. Keep project history, identity and user files intact.
+
+Use the current Wang syntax in project code and generated files. Use `const` for immutable bindings and `var` for mutable bindings. Use PascalCase in every annotation segment, including `@Version`, `@Test` and `@Editor.Button`. Keep the GUI package on the stable release and commit reviewed with the engine.
+
 Use the native Wang CLI at the trusted installation root (`be.exe` on Windows). Run `be download list`, `be check PROJECT` or `be build PROJECT [NEW_DIRECTORY]` with the project path. The CLI reports JSON and a nonzero exit code on failure. Use `be download install wang` to prepare the compiler. Install multiple optional components in parallel with `be download install node xcodegen` on macOS. Do not accept SDK terms or remove components on behalf of another user without their permission.
 
 Use `be player web|apk|aab|ios PROJECT [NEW_DIRECTORY]` for native exports. The CLI uses the compiler and SDKs from Download Center. Web requires `web`, Android requires `android` and `android-sdk`, iOS requires `ios`, `xcodegen` and Apple development tools. Use `be download status ID` to diagnose missing components. Android builds are development signed. Xcode manages iOS signing. Particle and post-processing settings come from `assets/particles.json` and `assets/post.json`. Live2D evaluation requires `live2d`, and browser rendering additionally requires `live2d-web`.
@@ -26,7 +30,7 @@ Keep source files in UTF-8. Run the installed CLI from its trusted directory. Su
 
 ## Optional demos
 
-Run `./be template list` to inspect available sources. Create a fresh project with `./be template init demo3d <new-directory>` or supply an HTTPS Git or ZIP URL using `--git` or `--http`. Fetch a requested sample explicitly with `./be demo fetch demo2d http` or `./be demo fetch demo3d git`. Use `./be init template 3d <new-directory>` for a separate project. Opening the editor starts a blank Untitled scene offline and leaves existing projects untouched.
+Run `./be template list` to inspect available sources. Create a fresh project with `./be template init demo3d <new-directory>` or supply an HTTPS Git or ZIP URL using `--git` or `--http`. Fetch a requested sample explicitly with `./be demo fetch demo2d http` or `./be demo fetch demo3d git`. Use `./be init template 3d <new-directory>` for a separate project. Choose New Project in the project hub to create a blank 2D or 3D project offline.
 
 ## Trust and maintenance
 

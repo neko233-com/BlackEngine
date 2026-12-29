@@ -58,7 +58,7 @@ AssertEq(objpool.ObjectIsActive(p, second), true);
 
 ## 3. AOT 注意（实际踩到）
 
-`[blocked]` 原生 AOT 无法通过 import 别名访问另一模块的顶层 `let` 常量：报 `AOT cannot resolve variable '<alias>'`。绕过方式：为公开常量提供 PascalCase getter 函数（`PoolOkCode` / `PoolErrFullCode` / `PoolErrRangeCode` / `PoolErrDoubleCode`、`ModeLoopCode` / `ModePingpongCode` / `ModeClampCode` / `FrameErrNoneCode` / `FrameErrSheetCode`），测试与调用方只用 getter。模块内部直接使用自己的顶层 `let` 常量在 AOT 下正常。
+早期 AOT 构建曾在通过 import 别名访问其他模块的常量时报告 `AOT cannot resolve variable '<alias>'`。模块内部用 `const` 定义常量。测试和调用方通过 `PoolOkCode`、`PoolErrFullCode`、`PoolErrRangeCode`、`PoolErrDoubleCode`、`ModeLoopCode`、`ModePingpongCode`、`ModeClampCode`、`FrameErrNoneCode` 和 `FrameErrSheetCode` 读取对应值。
 
 ## 4. 验证
 

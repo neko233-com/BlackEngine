@@ -30,38 +30,37 @@ import "../core/Image.wang" as image;
 
 fn preview(p:wave.Preview,img:image.Image,c:audio.AudioClip)->bool {
     const frames=c.pcm.Len() as int64;
-    if !wave.clip(p,c,0,frames,img.w) {return false;}
-    if !wave.select_range(p,frames/4,frames/2) {return false;}
-    p.cursor=frames/3;
-    return wave.draw(p,img,0,0,img.h);
+    if (!wave.Clip(p,c,0,frames,img.w)) {return false;}
+    if (!wave.SelectRange(p,frames/4,frames/2)) {return false;}
+    return wave.Draw(p,img,0,0,img.h);
 }
 ```
 
-初始化时用 `wave.create(960)` 和 `image.image_new(960,360)` 创建可复用对象。所有范围按**绝对采样帧**表示，左端包含，右端不包含。左右声道同时采样算一帧。若宿主用毫秒，可用整数运算 `timeMs*sampleRate/1000` 换算帧下标。
+初始化时用 `wave.Create(960)` 和 `image.ImageNew(960,360)` 创建可复用对象。由持有预览对象的调用方更新 `p.cursor`。所有范围按**绝对采样帧**表示，左端包含，右端不包含。左右声道同时采样算一帧。若宿主用毫秒，可用整数运算 `timeMs*sampleRate/1000` 换算帧下标。
 
 | 输入入口 | 源格式 |
 |---|---|
-| `clip(p,c,first,endFrame,width)` | `audio.AudioClip.pcm` 单声道 |
-| `mix(p,system,first,endFrame,width)` | 最近一次有效混音的双声道小端字节，在下一次混音前读取。未混音或输出已清空时返回失败 |
-| `build(p,pcm,channels,first,endFrame,width)` | `List<int64>` 每项为一个有符号样本，取值为 −32768 至 32767 |
-| `build_bytes(p,bytes,channels,first,endFrame,width)` | `List<int64>` 每项为一个 0 至 255 的小端字节，双声道依次为左低、左高、右低、右高 |
+| `Clip(p,c,first,endFrame,width)` | `audio.AudioClip.pcm` 单声道 |
+| `Mix(p,system,first,endFrame,width)` | 最近一次有效混音的双声道小端字节，在下一次混音前读取。未混音或输出已清空时返回失败 |
+| `Build(p,pcm,channels,first,endFrame,width)` | `List<int64>` 每项为一个有符号样本，取值为 −32768 至 32767 |
+| `BuildBytes(p,bytes,channels,first,endFrame,width)` | `List<int64>` 每项为一个 0 至 255 的小端字节，双声道依次为左低、左高、右低、右高 |
 
 上表各接口接收完整帧列表，只扫描可见范围内的样本。范围必须非空且完全落在源内。缩小时每一帧只参加一列的统计，尖峰和直流偏移都会保留。放大时保持当前样本直到下一帧，不做音频重采样。每列另外记录首尾样本，绘制时连接相邻列的真实边界。
 
 ## 长片段按块读取
 
-1. 调用 `begin(p,channels,first,endFrame,width)`，并将源定位到 `first`。再次调用 `begin` 会放弃上次未完成的构建。
-2. 按时间顺序反复调用 `push(p,pcm)` 或 `push_bytes(p,bytes)`，只提交可见范围中的完整帧。每次返回后可以立即改写或清空输入块。若末块未填满缓冲区，须先将列表长度收缩到有效样本数。
-3. 调用 `finish(p)` 发布包络。缺帧时返回 `false`，可补齐后再次提交。半帧、超量输入或非法样本会终止构建，须重新开始。主动中止可调用 `cancel(p)`。失败时检查 `p.error`，上一次完整包络仍可查询和绘制。
+1. 调用 `Begin(p,channels,first,endFrame,width)`，并将源定位到 `first`。再次调用 `Begin` 会放弃上次未完成的构建。
+2. 按时间顺序反复调用 `Push(p,pcm)` 或 `PushBytes(p,bytes)`，只提交可见范围中的完整帧。每次返回后可以立即改写或清空输入块。若末块未填满缓冲区，须先将列表长度收缩到有效样本数。
+3. 调用 `Finish(p)` 发布包络。缺帧时返回 `false`，可补齐后再次提交。半帧、超量输入或非法样本会终止构建，须重新开始。主动中止可调用 `Cancel(p)`。失败时检查 `p.error`，上一次完整包络仍可查询和绘制。
 
 容量范围为 1 至 8192，非法容量返回 `capacity==0`。每次构建的宽度不能超过容量。绝对帧范围为 0 到 10¹²，最大值可用作结束边界。两组预分配缓冲区合计 `16*capacity` 个 `int64` 槽位，重建时交换读写缓冲区。该预算只涵盖包络数据，另需计入 Wang 列表开销、源文件、输入块及图像。单次构建工作量随可见帧数和显示宽度线性增长。大文件应在宿主分块读取并限制单次扫描量。请在同一线程串行操作同一预览对象。
 
 ## 查询、选区和画布
 
-- `low(p,column,channel)` 与 `high(p,column,channel)` 查询列的极值。下标从 0 开始，左声道为 0，右声道为 1，越界返回 0。
-- `frame_at(p,column)` 返回该列对应的首帧，`column_at(p,frame)` 返回该帧覆盖的首列。超出当前视图时返回 −1。列号相对于绘制矩形左边缘。
-- `select_range(p,start,endFrame)` 记录绝对帧选区，首尾相等时清除。选区只高亮与视图相交的列。设置 `p.cursor=-1` 隐藏播放头。平移、缩放和更换输入源都会保留这两个设置，切换素材时可主动清空。
-- `draw(p,img,x,y,h)` 使用已提交的 `p.width`，高度范围为 `8*channels` 至 65535。整个矩形必须位于画布内。绘制会保留圆角外的原像素和深度缓冲。双声道上轨为左声道，下轨为右声道。若需要覆盖旧面板的边角，请先填充宿主背景。
+- `Low(p,column,channel)` 与 `High(p,column,channel)` 查询列的极值。下标从 0 开始，左声道为 0，右声道为 1，越界返回 0。
+- `FrameAt(p,column)` 返回该列对应的首帧，`ColumnAt(p,frame)` 返回该帧覆盖的首列。超出当前视图时返回 −1。列号相对于绘制矩形左边缘。
+- `SelectRange(p,start,endFrame)` 记录绝对帧选区，首尾相等时清除。选区只高亮与视图相交的列。设置 `p.cursor=-1` 隐藏播放头。平移、缩放和更换输入源都会保留这两个设置，切换素材时可主动清空。
+- `Draw(p,img,x,y,h)` 使用已提交的 `p.width`，高度范围为 `8*channels` 至 65535。整个矩形必须位于画布内。绘制会保留圆角外的原像素和深度缓冲。双声道上轨为左声道，下轨为右声道。若需要覆盖旧面板的边角，请先填充宿主背景。
 
 ## 验证
 

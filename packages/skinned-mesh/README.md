@@ -1,6 +1,6 @@
 # SkinnedMeshRenderer
 
-这是可选的桌面 OpenGL 2.1 蒙皮组件。工程使用 `wang-gui` v0.4.0，纯 CPU 解析和采样可以单独使用。示例见[原生独立探针](tests/RendererProbe.wang)和[夕照决斗](../../examples/ChronoArena/src/BodyView.wang)。组件、引擎和 `wang-gltf` 目前使用 BlackEngine 仓内相对路径。
+这是可选的桌面 OpenGL 2.1 蒙皮组件。工程与编辑器共用同一个 `wang-gui` 稳定版标签和提交，纯 CPU 解析和采样可以单独使用。示例见[原生独立探针](tests/RendererProbe.wang)和[夕照决斗](../../examples/ChronoArena/src/BodyView.wang)。组件、引擎和 `wang-gltf` 目前使用 BlackEngine 仓内相对路径。
 
 ## 接入角色
 

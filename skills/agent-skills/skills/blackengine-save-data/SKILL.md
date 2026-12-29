@@ -33,10 +33,12 @@ metadata:
 import "../business/Modules.wang" as services;
 @Version("1")
 
-fn Main() {
-    let o = services.Options();
-    o.events = true; o.save = true; o.locale = true;
-    let s = services.Open(o);
+fn main() {
+    const o = services.Options();
+    Assert(services.SetEnabled(o, "events", true));
+    Assert(services.SetEnabled(o, "save", true));
+    Assert(services.SetEnabled(o, "locale", true));
+    const s = services.Open(o);
     if (!s.running) { Panic(s.failed_module + " " + s.error); }
     // services.Bus(s) / services.Saves(s) / services.Locale(s) ...
     services.Close(s);

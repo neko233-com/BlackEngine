@@ -12,40 +12,40 @@
 
 ## Wang 运行时 API（`src/assets/Manager.wang`）
 
-保留原有函数：`manager_new`、`manager_load`、`manager_acquire`、`manager_release`、`manager_is_loaded`、`manager_error`、`manager_refs`、`manager_disk_reads`。
+保留原有函数：`ManagerNew`、`ManagerLoad`、`ManagerAcquire`、`ManagerRelease`、`ManagerIsLoaded`、`ManagerError`、`ManagerRefs`、`ManagerDiskReads`。
 
 ### 同步与索引
 
 ```wang
-const m = assets.manager_new();
-const h = assets.manager_load_sync(m, "assets/hero.png", true, 4096); // 等价 manager_load
-const again = assets.manager_lookup(m, "assets/hero.png");          // O(1) 索引，缺失 -1
+const m = assets.ManagerNew();
+const h = assets.ManagerLoadSync(m, "assets/hero.png", true, 4096); // 等价 ManagerLoad
+const again = assets.ManagerLookup(m, "assets/hero.png");          // O(1) 索引，缺失 -1
 ```
 
-统计与代次：`manager_hits`、`manager_misses`、`manager_generation(m,h)`、`manager_stamp`、`manager_hash`、`manager_present`、`manager_watched`、`manager_reload_count`。
+统计与代次：`ManagerHits`、`ManagerMisses`、`ManagerGeneration(m,h)`、`ManagerStamp`、`ManagerHash`、`ManagerPresent`、`ManagerWatched`、`ManagerReloadCount`。
 
 ### 异步请求（宿主驱动）
 
 ```wang
-const req = assets.manager_request_async(m, "assets/boss.png", 10); // 高优先级数值更大；同路径 queued 去重
-const next = assets.manager_next_request(m);                         // 返回 queued 中优先级最高、id 最小的请求
+const req = assets.ManagerRequestAsync(m, "assets/boss.png", 10); // 高优先级数值更大；同路径 queued 去重
+const next = assets.ManagerNextRequest(m);                         // 返回 queued 中优先级最高、id 最小的请求
 // Web: fetch(next).then(...) 后由宿主回调：
-assets.manager_complete_async(m, next, true, bytes, stamp, hash);  // 或 false/manager_fail_async
+assets.ManagerCompleteAsync(m, next, true, bytes, stamp, hash);  // 或 false/ManagerFailAsync
 ```
 
-- `manager_request_async`：已加载路径立即生成 `done` 请求并 acquire 一次引用，否则 `queued`。
-- `manager_complete_async(m, id, exists, bytes, stamp, hash)`：exists=false 标记 `failed` 且返回 false；成功进入缓存、递增代次并追加 `loaded` 事件。
-- `manager_fail_async(m, id, error)`、`manager_cancel_async(m, id)`、`manager_pending_count`、`manager_request_state`、`manager_request_error`、`manager_request_handle`、`manager_request_path`。
-- 事件：`manager_event_count`、`manager_event(m,i) -> AssetEvent {kind,path,handle,generation}`。
+- `ManagerRequestAsync`：已加载路径立即生成 `done` 请求并 acquire 一次引用，否则 `queued`。
+- `ManagerCompleteAsync(m, id, exists, bytes, stamp, hash)`：exists=false 标记 `failed` 且返回 false；成功进入缓存、递增代次并追加 `loaded` 事件。
+- `ManagerFailAsync(m, id, error)`、`ManagerCancelAsync(m, id)`、`ManagerPendingCount`、`ManagerRequestState`、`ManagerRequestError`、`ManagerRequestHandle`、`ManagerRequestPath`。
+- 事件：`ManagerEventCount`、`ManagerEvent(m,i) -> AssetEvent {kind,path,handle,generation}`。
 
 ### FileWatcher / 内容热刷新
 
 ```wang
-assets.manager_watch(m, "assets/hero.png", true, bytes, stamp, content_hash);
-const change = assets.manager_poll(m, "assets/hero.png", exists, bytes, stamp, content_hash);
+assets.ManagerWatch(m, "assets/hero.png", true, bytes, stamp, content_hash);
+const change = assets.ManagerPoll(m, "assets/hero.png", exists, bytes, stamp, content_hash);
 ```
 
-`manager_poll` 返回：`0` 未变（stamp/大小未变或仅时间戳变化且哈希相同）、`1` 内容变化已重载、`2` 变缺失、`3` 重新出现、`-1` 未监听。变化时保留句柄和引用计数，若仍有引用则保持 loaded，递增 `generation`/`manager_reload_count` 并写入事件。PNG 热替换后，宿主可在 `poll==1` 时重新解码并调用 `texture.tex_swap` 保持句柄不变；Editor 当前选中 PNG 预览已由 `texture.refresh` 按字节/时间戳自动刷新。`manager_watch_count` 统计监听项。
+`ManagerPoll` 返回：`0` 未变（stamp/大小未变或仅时间戳变化且哈希相同）、`1` 内容变化已重载、`2` 变缺失、`3` 重新出现、`-1` 未监听。变化时保留句柄和引用计数，若仍有引用则保持 loaded，递增 `generation`/`ManagerReloadCount` 并写入事件。PNG 热替换后，宿主可在 `poll==1` 时重新解码并调用 `texture.TexSwap` 保持句柄不变；Editor 当前选中 PNG 预览已由 `texture.Refresh` 按字节/时间戳自动刷新。`ManagerWatchCount` 统计监听项。
 
 ## Web 异步资产缓存（`web/asset_cache.mjs`）
 
@@ -67,20 +67,20 @@ const changed = await assets.pollWatches();                 // 宿主帧循环�
 ## 多场景同时加载与可选分区（`src/scene/SceneStack.wang`）
 
 ```wang
-const st = stack.stack_new(8, 256 * 1024 * 1024); // max_active / max_bytes；<=0 表示不限制
-stack.stack_add(st, "base", "assets/main.scene", "base", 0, true);
-stack.stack_add(st, "dlc", "assets/dlc.scene", "dlc", 10, false); // 可选组，默认停用
-stack.stack_add(st, "stream-chunk", "assets/chunks/0_0.scene", "world", 5, true);
-stack.stack_load_sync(st, "base", base_scene, "r1", bytes, stamp, hash);
-stack.stack_set_group_enabled(st, "dlc", true); // 一次开关同组场景，停用会卸载已加载槽
-const merged = stack.stack_compose(st);            // 按 (order, 插入序) 稳定合并实体
+const st = stack.StackNew(8, 256 * 1024 * 1024); // max_active / max_bytes；<=0 表示不限制
+stack.StackAdd(st, "base", "assets/main.scene", "base", 0, true);
+stack.StackAdd(st, "dlc", "assets/dlc.scene", "dlc", 10, false); // 可选组，默认停用
+stack.StackAdd(st, "stream-chunk", "assets/chunks/0_0.scene", "world", 5, true);
+stack.StackLoadSync(st, "base", base_scene, "r1", bytes, stamp, hash);
+stack.StackSetGroupEnabled(st, "dlc", true); // 一次开关同组场景，停用会卸载已加载槽
+const merged = stack.StackCompose(st);            // 按 (order, 插入序) 稳定合并实体
 ```
 
 - 槽位身份 `id` 稳定，记录 path/group/order/enabled/state/error/revision/generation/bytes。
-- 异步 API 与 manager 同风格：`stack_request_async`（按路径/槽去重）、`stack_next_request`（优先级+id 稳定）、`stack_complete_async(stack,id,ok,scene,revision,bytes,stamp,hash,error)`、`stack_fail_async`、`stack_cancel_async`；完成前不改活动集合。
+- 异步 API 与 manager 同风格：`StackRequestAsync`（按路径/槽去重）、`StackNextRequest`（优先级+id 稳定）、`StackCompleteAsync(stack,id,ok,scene,revision,bytes,stamp,hash,error)`、`StackFailAsync`、`StackCancelAsync`；完成前不改活动集合。
 - 预算：`max_active` 限制同时加载场景数，`max_bytes` 限制总字节；超限失败且旧状态不变。
-- 热刷新：`stack_refresh_sync` 相同 revision/hash 只更新时间戳返回 false；内容变化原地替换 content、递增 generation/reloads/version 并发出 changed 事件；超预算保留旧内容。
-- `stack_unload` 释放槽位，`stack_slot_state/error/generation/revision/bytes`、`stack_event_count/event`、`stack_active_count/total_bytes/version` 可用于 UI/测试。
+- 热刷新：`StackRefreshSync` 相同 revision/hash 只更新时间戳返回 false；内容变化原地替换 content、递增 generation/reloads/version 并发出 changed 事件；超预算保留旧内容。
+- `StackUnload` 释放槽位，`StackSlotState`、`StackSlotError`、`StackSlotGeneration`、`StackSlotRevision`、`StackSlotBytes`、`StackEventCount`、`StackEvent`、`StackActiveCount`、`StackTotalBytes`、`StackVersion` 可用于 UI/测试。
 - 大世界分块继续使用既有可选 [WorldStream](world-streaming.md)：支持环/矩形半径、驻留预算、加载/卸载/应用预算、区块热更与确定性 tick；它的 I/O 仍由调用方提供，可与本模块的异步请求/监听组合。示例与测试 `tests/SceneStack.test.wang`、`tests/WorldStream.test.wang`。
 
 ## 实际接入进展
@@ -96,8 +96,8 @@ const merged = stack.stack_compose(st);            // 按 (order, 插入序) 稳
 ## 边界
 
 - 纯 Wang 模块不读墙钟、不起线程；异步完成由宿主（Web fetch、原生 I/O 线程、Editor 任务）调用完成函数驱动。
-- `manager_poll` 需要宿主提供文件存在性/大小/时间戳/内容哈希；Wang 核心没有内置 OS 事件 watcher，Editor 用 Win32 文件读取与 `texture.refresh` 轮询，Web 用 `pollWatches` 拉取，原生 Windows 玩家由 C++ 宿主逐帧 `poll` 文件标识/大小/mtime；这些都还不是 `ReadDirectoryChangesW`/inotify 事件适配器。
-- 原生 Windows 玩家已验证 `active.betex`/`active.bemesh`/`active.beaudio`/`active.bepack` 热替换、GPU 上传/像素读回，并把成功提交的元数据接入 `AssetManager` 监听索引与事件（`BE6`）。玩家仍消费烘焙后的 `.betex`/BE2/BE4，不直接解码 PNG；尚未消费通用异步请求队列（`manager_request_async`/`next_request` 仅由 Web/Editor 宿主驱动），也没有网络抓取。Web 玩家已用异步缓存取资源并验证 WebGL2/WebGPU 像素读回；Android、真实公网 CDN、断网重试与 OS 事件 watcher 适配未验证。
+- `ManagerPoll` 需要宿主提供文件存在性/大小/时间戳/内容哈希；Wang 核心没有内置 OS 事件 watcher，Editor 用 Win32 文件读取与 `texture.Refresh` 轮询，Web 用 `pollWatches` 拉取，原生 Windows 玩家由 C++ 宿主逐帧 `poll` 文件标识/大小/mtime；这些都还不是 `ReadDirectoryChangesW`/inotify 事件适配器。
+- 原生 Windows 玩家已验证 `active.betex`/`active.bemesh`/`active.beaudio`/`active.bepack` 热替换、GPU 上传/像素读回，并把成功提交的元数据接入 `AssetManager` 监听索引与事件（`BE6`）。玩家仍消费烘焙后的 `.betex`/BE2/BE4，不直接解码 PNG；尚未消费通用异步请求队列（`ManagerRequestAsync`/`ManagerNextRequest` 仅由 Web/Editor 宿主驱动），也没有网络抓取。Web 玩家已用异步缓存取资源并验证 WebGL2/WebGPU 像素读回；Android、真实公网 CDN、断网重试与 OS 事件 watcher 适配未验证。
 - SceneStack 已进入软件渲染管线测试；Editor 场景视图/Play 多场景 UI、原生玩家渲染循环直接消费 SceneStack 尚未接线，标记为后续专项。
 - 测试只覆盖解释器与 native AOT 的纯逻辑及 Node 模拟 fetch；不把模拟网络当成真实 CDN 或真机验证。
 

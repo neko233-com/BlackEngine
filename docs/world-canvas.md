@@ -4,47 +4,47 @@
 
 ## 接入场景
 
-可选的[硬件画布](gpu-ui.md)先用 `canvas_gl.refresh(d,s)` 提交纹理并同步命中表，成功后用 `world.draw_published(f,s)` 投影。动态粒子由调用方主动刷新。若表面尚未发布或布局已失效，该投影调用返回 −1。投影、遮挡与指针坐标仍使用下述空间规则。
+可选的[硬件画布](gpu-ui.md)先用 `canvas_gl.Refresh(d,s)` 提交纹理并同步命中表，成功后用 `world.DrawPublished(f,s)` 投影。动态粒子由调用方主动刷新。若表面尚未发布或布局已失效，该投影调用返回 −1。投影、遮挡与指针坐标仍使用下述空间规则。
 
 以下片段可放在 `src/tools/` 的 Wang 程序中。引入 `../ui/WorldCanvas.wang` 为 `world`，`../ui/CanvasSystem.wang` 为 `ui`，`../ui/Canvas.wang` 为 `canvas`，`../core/Bmath.wang` 为 `m`。宿主已有场景目标图 `img`、透视相机 `cam` 和屏幕指针 `pointer`。
 
 ```wang
 // 初始化一次。17 为游戏分配的稳定表面 ID。
-const f=world.frame(img);
-const s=world.surface(17,320,160);
-s.center=m.v3(0.0,1.4,0.0);
-s.right=m.v3(1.0,0.0,-0.3);
+const f=world.Frame(img);
+const s=world.Surface(17,320,160);
+s.center=m.V3(0.0,1.4,0.0);
+s.right=m.V3(1.0,0.0,-0.3);
 s.width=2.4;
 s.height=1.2;
 s.radius=14;
-const action=ui.CanvasAddElement(s.sys,0,-1,canvas.rt_fill(),"button",0x275c77,"",true);
+const action=ui.CanvasAddElement(s.sys,0,-1,canvas.RtFill(),"button",0x275c77,"",true);
 
 // 每帧先清屏并在同一 img 中画完所有不透明 3D 网格。
-if !world.begin(f,cam) { Panic(f.error); }
-if world.draw(f,s)<0 { Panic(f.error); }
+if (!world.Begin(f,cam)) { Panic(f.error); }
+if (world.Draw(f,s)<0) { Panic(f.error); }
 
 // 全部世界画布绘制完成后，用当前帧的指针边沿事件驱动交互。
-const hit=world.route(f,pointer);
-if hit.surface==17 && hit.target_id==action && hit.kind=="click" {
+const hit=world.Route(f,pointer);
+if (hit.surface==17 && hit.target_id==action && hit.kind=="click") {
     Io.Println("connected");
 }
 ```
 
-1. `frame(img)` 绑定固定尺寸的 CPU 图像，宽高各 1 至 4096。改变渲染分辨率时调用 `world.retarget(f,img)`，成功后重新准备相机。旧命中和按下状态会失效。所有权数组按使用过的最大目标复用。若需要释放峰值容量，可在切换场景时更换 Frame。每个目标像素额外保存一个 int64 命中记录。多个空间面板共用这一份记录。
-2. `surface(id,w,h)` 需要非负唯一 ID，纹理宽高各 1 至 2048。每个表面有一个 `sys` 和一张 `texture`。默认宽高按每 100 个纹理像素对应 1 个世界单位换算。画布局部坐标从左上角开始，向右、向下递增。世界单位宽高与纹理比例不同时内容会拉伸。
-3. `begin(f,cam)` 复用 [billboard.prepare](../src/render/Billboard.wang) 快照相机参数，并使上一帧的像素记录失效。它不会清除颜色和深度。先清屏、画网格及其他遮挡物，再画世界 UI。所有面板绘制完毕后才能取命中。后续再向同一目标写入网格或对画面做几何扭曲，命中记录不会随之更新。
-4. 每帧可提交最多 256 块表面，每块只调用一次 `draw`。返回值为本次实际写入的像素数，完全被遮挡或在视野外时为 0，参数错误返回 −1 并设置 `f.error`。后续更近的表面可覆盖先前的像素。
-5. 静态纹理可跨帧复用。首次绘制以及布局失效后自动重绘。直接修改文字、颜色、背景或交互过滤选项后设置 `s.dirty=true`。直接修改锚点、层级等布局数据时还要设置 `s.sys.layout_dirty=true`。自绘图表可先调用 `world.refresh(s)`，随后向 `s.texture` 写入像素。每次刷新都会重新清底并绘制控件，自绘装饰需要随之重画。
+1. `Frame(img)` 绑定固定尺寸的 CPU 图像，宽高各 1 至 4096。改变渲染分辨率时调用 `world.Retarget(f,img)`，成功后重新准备相机。旧命中和按下状态会失效。所有权数组按使用过的最大目标复用。若需要释放峰值容量，可在切换场景时更换 Frame。每个目标像素额外保存一个 int64 命中记录。多个空间面板共用这一份记录。
+2. `Surface(id,w,h)` 需要非负唯一 ID，纹理宽高各 1 至 2048。每个表面有一个 `sys` 和一张 `texture`。默认宽高按每 100 个纹理像素对应 1 个世界单位换算。画布局部坐标从左上角开始，向右、向下递增。世界单位宽高与纹理比例不同时内容会拉伸。
+3. `Begin(f,cam)` 复用 [billboard.Prepare](../src/render/Billboard.wang) 快照相机参数，并使上一帧的像素记录失效。它不会清除颜色和深度。先清屏、画网格及其他遮挡物，再画世界 UI。所有面板绘制完毕后才能取命中。后续再向同一目标写入网格或对画面做几何扭曲，命中记录不会随之更新。
+4. 每帧可提交最多 256 块表面，每块只调用一次 `Draw`。返回值为本次实际写入的像素数，完全被遮挡或在视野外时为 0，参数错误返回 −1 并设置 `f.error`。后续更近的表面可覆盖先前的像素。
+5. 静态纹理可跨帧复用。首次绘制以及布局失效后自动重绘。直接修改文字、颜色、背景或交互过滤选项后设置 `s.dirty=true`。直接修改锚点、层级等布局数据时还要设置 `s.sys.layout_dirty=true`。自绘图表可先调用 `world.Refresh(s)`，随后向 `s.texture` 写入像素。每次刷新都会重新清底并绘制控件，自绘装饰需要随之重画。
 
 ## 2D 视图与屏幕对齐
 
-正交相机调用 `world.begin_ortho(f,cam,verticalSize)`。参数是画面完整高度的世界单位数。它必须与[网格和精灵](billboards.md#正交视图)相同。前方物体仍能遮挡位于后方的 UI。切回透视时只需恢复 `world.begin` 和对应网格、精灵调用。两种投影都不改变控件树与纹理。
+正交相机调用 `world.BeginOrtho(f,cam,verticalSize)`。参数是画面完整高度的世界单位数。它必须与[网格和精灵](billboards.md#正交视图)相同。前方物体仍能遮挡位于后方的 UI。切回透视时只需恢复 `world.Begin` 和对应网格、精灵调用。两种投影都不改变控件树与纹理。
 
 把面板固定到屏幕矩形时，在每帧准备好相机之后、提交画布之前调用以下方法。示例把它放在距离相机 2 个世界单位的平面上，距离左上角各 24 个渲染像素，宽 240 高 120。平面仍参与场景深度测试。
 
 ```wang
-Assert(world.pin(f,s,24,24,240,120,2.0));
-Assert(world.draw(f,s)>=0);
+Assert(world.Pin(f,s,24,24,240,120,2.0));
+Assert(world.Draw(f,s)>=0);
 ```
 
 `pin` 根据相机轴、投影和分辨率写入表面位置、世界宽高与 `billboard=true`。允许一部分位于画面外。超过近远平面或宽高无效时返回 false 并保留原姿态。回到世界固定位置前恢复原来的位置、尺寸与 billboard 设置。尺寸或镜头改变时重新 pin。工程内的 `.canvas` 可用 [解码器和检查器](canvas-assets.md) 直接复用。
@@ -65,7 +65,7 @@ Assert(world.draw(f,s)>=0);
 
 覆盖率为零时不改颜色、深度或命中。非零时混合并写深度，低于命中阈值时保留此前的命中。圆角和色键在混合前执行。
 
-`pick(f,x,y)` 返回被看见的表面、局部像素 `x,y` 和最上方可交互控件的 `target_id`。命中背景时表面 ID 仍有效，控件 ID 为 −1。没有命中时两种 ID 和坐标都是 −1。默认只接收 `button`，避免文字遮住按钮。设置 `buttonsOnly=false` 后可命中所有可见控件。局部路由复用 [event.dispatch](../src/ui/Event.wang)，遵守层级裁剪和绘制顺序。
+`Pick(f,x,y)` 返回被看见的表面、局部像素 `x,y` 和最上方可交互控件的 `target_id`。命中背景时表面 ID 仍有效，控件 ID 为 −1。没有命中时两种 ID 和坐标都是 −1。默认只接收 `button`，避免文字遮住按钮。设置 `buttonsOnly=false` 后可命中所有可见控件。局部路由复用 [event.Dispatch](../src/ui/Event.wang)，遵守层级裁剪和绘制顺序。
 
 `Route(f,pointer)` 接收渲染目标坐标，通过 `kind` 返回 `hover`、`press`、`drag`、`click` 或 `none`。只有同一表面同一控件内的按下与释放才能触发点击。此便捷入口跟踪一个指针。悬停样本和矛盾的双边沿都会清除该入口的旧按压，`Pick` 只查询命中。失焦或控件销毁时调用 `Cancel(f)` 清理按下状态。多个触点、窗口缩放和黑边请使用[多指针路由](world-input.md)。在一次绘制及其输入处理完成后再改动表面 ID、纹理尺寸或布局。
 

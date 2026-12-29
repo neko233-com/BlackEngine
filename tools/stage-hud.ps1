@@ -17,7 +17,7 @@ if(!$objects -and !$drawing -and (!$Scene -or ![IO.File]::Exists($Scene) -or
 $dir=Split-Path $Entry
 $source=[IO.File]::ReadAllText($Entry)
 $session='session';$type='gameplay.Session'
-if($Platform -ceq 'macos'){$session='session.game';$type='NativePlayerSession'}
+if($Platform -in 'macos','android','ios'){$session='session.game';$type='NativePlayerSession'}
 $body=[Text.StringBuilder]::new()
 function Real($n){[double]$v=$n;return $v.ToString('0.0###############',[Globalization.CultureInfo]::InvariantCulture)}
 $doc=& "$PSScriptRoot/read-scene.ps1" -Scene $Scene
