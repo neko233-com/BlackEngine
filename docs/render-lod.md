@@ -9,7 +9,7 @@
 图集在选定子区后建链。下例中的 `atlas` 至少为 96 × 64，`mask`、`atlas` 由上层持有。
 
 ```wang
-let tree=bb.sprite(atlas,mask);
+const tree=bb.sprite(atlas,mask);
 tree.sx=64;tree.sy=0;tree.sw=32;tree.sh=64;
 tree.width=1.0;tree.height=2.0;tree.lock_y=true;
 Assert(bb.prepare_lod(tree));

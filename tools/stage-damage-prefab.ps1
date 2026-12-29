@@ -122,7 +122,7 @@ $enabled=($prefab['enabled'].GetBoolean() -and $owner[0].activeInHierarchy).ToSt
 $create="component.create($nodeId, $enabled, tiles, $rgb, $duration, $size)"
 $factory=if ($hasTween) {
     @"
-    let pool = $create;
+    const pool = $create;
     component.configure(pool, $kind, $power);
     return new Binding { pool: pool };
 "@
@@ -132,10 +132,10 @@ $factory=if ($hasTween) {
 }
 $source=@"
 import "$name.wang" as component;
-@version("1")
+@Version("1")
 pub class Binding { pool: component.Pool; }
 pub fn create() -> Binding {
-    let tiles: List<int64> = List.New();
+    const tiles: List<int64> = List.New();
 $($tiles -join [char]10)
 $factory
 }

@@ -26,10 +26,10 @@ pwsh -NoProfile -File ./tools/test-wave-preview.ps1
 import "../audio/Waveform.wang" as wave;
 import "../audio/AudioSystem.wang" as audio;
 import "../core/Image.wang" as image;
-@version("1")
+@Version("1")
 
 fn preview(p:wave.Preview,img:image.Image,c:audio.AudioClip)->bool {
-    let frames=c.pcm.Len() as int64;
+    const frames=c.pcm.Len() as int64;
     if !wave.clip(p,c,0,frames,img.w) {return false;}
     if !wave.select_range(p,frames/4,frames/2) {return false;}
     p.cursor=frames/3;

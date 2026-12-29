@@ -12,22 +12,22 @@
 import "../audio/VoiceQueue.wang" as voice;
 import "../audio/Duplex.wang" as duplex;
 import "../audio/AudioSystem.wang" as audio;
-@version("1")
+@Version("1")
 
 fn main(){
-    let system=audio.AudioNew(16,480);
-    let host=duplex.create(4,1920,480);
-    let q=voice.create(host,4,480,8,3);
+    const system=audio.AudioNew(16,480);
+    const host=duplex.create(4,1920,480);
+    const q=voice.create(host,4,480,8,3);
     Assert(!q.closed);
-    let h=voice.open(q,42);
+    const h=voice.open(q,42);
     Assert(h>0);
-    let packet:List<int64> = List.New();
+    const packet:List<int64> = List.New();
     while(packet.Len()<480){packet.Push(0);}
     Assert(voice.submit(q,h,11,packet));
     Assert(voice.submit(q,h,10,packet));
     Assert(voice.submit(q,h,12,packet));
     AssertEq(voice.pump_all(q),1);
-    let output=duplex.mix(host,system,480);
+    const output=duplex.mix(host,system,480);
     AssertEq(output.Len(),1920);
     AssertEq(voice.stats(q,h).played,1);
     voice.dispose(q);

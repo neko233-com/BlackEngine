@@ -72,7 +72,7 @@ try {
 
 fn main() {
     if (false) {
-        let s = tick(initial(), 0, 0, 0, 0);
+        const s = tick(initial(), 0, 0, 0, 0);
         pixels(s, view(0));
         score(s);
         position(s);

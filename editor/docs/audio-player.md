@@ -4,11 +4,11 @@
 
 ## 宿主接入
 
-在视图初始化时创建一次 `let p=ap.player();`。以下函数只绑定到用户点击事件。源指针指向首个 PCM16LE 样本，须先由宿主验证文件格式、数据块大小和实际可读范围。
+在视图初始化时创建一次 `const p=ap.player();`。以下函数只绑定到用户点击事件。源指针指向首个 PCM16LE 样本，须先由宿主验证文件格式、数据块大小和实际可读范围。
 
 ```wang
 import "AudioPlayer.wang" as ap;
-@version("1")
+@Version("1")
 
 fn play_clicked(p:ap.Player,pcm:ptr,channels:int64,rate:int64,total:int64,
                 first:int64,endFrame:int64,looping:bool)->bool{

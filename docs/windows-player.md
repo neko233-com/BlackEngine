@@ -387,7 +387,8 @@ BPK2 将本地选择行 `BPG1:<选择器>` 和签名记录原子写入同一 `bu
 脚本不安装、不读取现有用户缓存，不对桌面发送按键。示例工程参数保持 `speed=1`、`palette=0`。
 
 ```powershell
-$env:WANG_EXE = (Get-Item ../wang/target/release/wang.exe).FullName
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File ./tools/windows/test-frame-budget.ps1 -Project ./build/garden-v2
 pwsh -NoProfile -File ./tools/windows/test-frame-budget.ps1 -Project ./build/islands
 # 延长到 18000 帧，仍为固定 120 帧预热。-Frames 可选 1000 到 120000。

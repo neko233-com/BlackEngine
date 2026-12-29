@@ -8,7 +8,7 @@ if ($Id -ne 'demo2d') { return }
 $file = Join-Path $Stage 'src/Anime.wang'
 $text = [IO.File]::ReadAllText($file).Replace("`r`n","`n")
 $hash = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($text)))
-if ($hash -ne '3AA376EAF920BA1EA161C50216B7756DA37002DD42D09826DB595CF14C9EE26D') {
+if ($hash -ne 'B4A0D5E8032299455130B4144A339E55A076610172EADFBB84933E0802AC3AB1') {
     throw 'Review the Demo2D PNG encoder before updating the template revision'
 }
 $text = $text.Replace('alpha.IndexOf(ch) + 97','alpha.IndexOf(ch) + 65')

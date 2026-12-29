@@ -18,7 +18,7 @@ function New-SourceStage([string]$Label) {
     $dir="$base/$Label"
     [void][IO.Directory]::CreateDirectory("$dir/src")
     $entry="$dir/src/PlayerGeometry.wang"
-    [IO.File]::WriteAllText($entry,'@version("1")')
+    [IO.File]::WriteAllText($entry,'@Version("1")')
     & "$PSScriptRoot/stage-game.ps1" -Project $project -Stage $dir -Entry $entry -GameplayOnly
     return $dir
 }

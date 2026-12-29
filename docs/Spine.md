@@ -20,12 +20,12 @@ Spine = { path = "../BlackEngine/packages/spine" }
 ```wang
 import Spine;
 
-let asset = Spine.LoadAsset(json_text, atlas_text);
-let player = Spine.NewPlayer(asset.skel);
+const asset = Spine.LoadAsset(json_text, atlas_text);
+const player = Spine.NewPlayer(asset.skel);
 Spine.Play(player, "walk", true);
 Spine.Tick(player, 0.016);
 Spine.Collect(player, asset.sheet);
-let batch = Spine.Batch(player);
+const batch = Spine.Batch(player);
 ```
 
 包清单 `packages/spine/wang.toml`：`name = "blackengine-spine"`，`version = "1.0.0"`，`entry = "../../src/lib/Spine.wang"`。GPU 蒙皮继续由 [SpineGpu.wang](spine-gpu.md) 负责，本模块不依赖窗口或 GPU。

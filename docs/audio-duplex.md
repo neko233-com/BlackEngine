@@ -11,21 +11,21 @@
 ```wang
 import "../audio/AudioSystem.wang" as audio;
 import "../audio/Duplex.wang" as duplex;
-@version("1")
+@Version("1")
 
 fn main() {
-    let system=audio.AudioNew(16,480);
-    let d=duplex.create(4,4800,480);
+    const system=audio.AudioNew(16,480);
+    const d=duplex.create(4,4800,480);
     Assert(!d.closed);
-    let mic=duplex.open(d,1,"voice",true);
-    let peer=duplex.open(d,2,"voice",false);
+    const mic=duplex.open(d,1,"voice",true);
+    const peer=duplex.open(d,2,"voice",false);
     Assert(mic>0 && peer>0);
     Assert(duplex.set_input(d,mic,32768,256,false));
-    let pcm:List<int64> = List.New();
+    const pcm:List<int64> = List.New();
     while pcm.Len()<480 {pcm.Push(0);}
     AssertEq(duplex.write(d,mic,pcm),480);
     AssertEq(duplex.write(d,peer,pcm),480);
-    let output=duplex.mix(d,system,480);
+    const output=duplex.mix(d,system,480);
     AssertEq(output.Len(),1920);
     AssertEq(duplex.network_sample(d,mic,0),0);
     duplex.close(d,mic);

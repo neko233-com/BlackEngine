@@ -4,7 +4,8 @@
 param([string]$FrameworkRoot="$PSScriptRoot/../../Framework233-BlackEngine")
 $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
-$cli=if ($env:WANG_EXE) { $env:WANG_EXE } else { "$PSScriptRoot/../../wang/target/release/wang.exe" }
+. "$PSScriptRoot/wang.ps1"
+$cli=Get-Wang
 $root=[IO.Directory]::CreateDirectory("$PSScriptRoot/../build/framework-project/$([guid]::NewGuid().ToString('N'))").FullName
 function Test-Wang([string]$Path) {
     & $cli test $Path
@@ -44,7 +45,7 @@ foreach ($template in 'demo2d','demo3d') {
 import "PlayerGeometry.wang" as player;
 @Test
 fn project_copy() {
-    let session = player.project_create();
+    const session = player.project_create();
     AssertEq(player.project_frame(session, 0, 0).Get(4), $spawn);
     Assert(player.project_frame(session, 1, 2).Get(4) $op $spawn);
     AssertEq(player.project_frame(session, 1, 128).Get(4), $spawn);

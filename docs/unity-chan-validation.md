@@ -62,7 +62,8 @@
 ## 验证命令（单文件，不跑全量）
 
 ```powershell
-$wang = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$wang = Get-Wang
 cd "C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine"
 
 & $wang check src\graphics\UnityChanProbe.wang

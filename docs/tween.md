@@ -14,9 +14,9 @@
 ## 纯采样
 
 ```wang
-let y = tw.EaseValue(tw.EASE_OUT_QUAD, 0.0, 100.0, 0.5); // 0..1 进度
-let z = tw.EaseValueAt(tw.EASE_OUT_QUAD, 0.0, 100.0, elapsed, 0.4); // 绝对时间
-let n = tw.EaseValueInt(tw.EASE_LINEAR, 0.0, 10.0, 0.5); // 四舍五入到整数
+const y = tw.EaseValue(tw.EASE_OUT_QUAD, 0.0, 100.0, 0.5); // 0..1 进度
+const z = tw.EaseValueAt(tw.EASE_OUT_QUAD, 0.0, 100.0, elapsed, 0.4); // 绝对时间
+const n = tw.EaseValueInt(tw.EASE_LINEAR, 0.0, 10.0, 0.5); // 四舍五入到整数
 ```
 
 `t` 会被夹到 `[0, 1]`，未知缓动码退化为线性，`duration <= 0` 直接返回终点值。调用方不用预先校验。
@@ -26,7 +26,7 @@ let n = tw.EaseValueInt(tw.EASE_LINEAR, 0.0, 10.0, 0.5); // 四舍五入到整�
 ```wang
 var fade = tw.CurveF64(0.0, 1.0, 0.35).Ease("out_quad").Delay(0.2).Loops(-1).PingPong(true);
 fade.Tick(dt);
-let alpha = fade.Value();
+const alpha = fade.Value();
 ```
 
 - 每个设置项都返回自身，整条设置可以写成一个表达式。
@@ -44,7 +44,7 @@ var slide = tw.ChainNew()
     .Then(60.0, 60.0, 0.10, "linear");
 
 slide.Tick(dt);
-let x = slide.Value();
+const x = slide.Value();
 ```
 
 - 段与段之间自动衔接，跨段的时间溢出会带进下一段，掉帧不会吞段。
@@ -57,9 +57,9 @@ let x = slide.Value();
 ## 池化：`TweenPool` + `Slot`
 
 ```wang
-let pool = tw.TweenPoolNew(256);
+const pool = tw.TweenPoolNew(256);
 
-let slot = tw.SlotOf(pool)
+const slot = tw.SlotOf(pool)
     .From(0.0).To(10.0)
     .Duration(0.5).Ease("out_cubic")
     .Delay(0.1).OnComplete(completeCase)
@@ -69,7 +69,7 @@ if slot.Ok() {
     // 池还有空位，补间已开始
 }
 tw.TweenUpdate(pool, dt);
-let v = slot.Value();
+const v = slot.Value();
 ```
 
 - `SlotOf` 立即占槽，但任何参数在 `Play()` 时才提交，链式配置期间不污染池状态。
@@ -82,12 +82,12 @@ let v = slot.Value();
 三维走 `VecSlot`，一条缓动同时插值 x/y/z：
 
 ```wang
-let move = tw.VecSlotOf(pool)
+const move = tw.VecSlotOf(pool)
     .From(bmath.V3(0.0, 0.0, 0.0))
     .To(bmath.V3(2.0, 0.0, -4.0))
     .Duration(0.4).Ease("out_cubic")
     .Play();
-let pos = move.Value(); // bmath.Vec3
+const pos = move.Value(); // bmath.Vec3
 ```
 
 `VecSlot` 与 `Slot` 同壳同语义：池满 `Ok()` 为 `false`，`Kill()` 立即归还。

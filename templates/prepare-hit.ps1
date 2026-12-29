@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') {throw 'Expected a new gameplay staging directory'}
 $file="$Stage/src/main.wang"
 $rules=[IO.File]::ReadAllText($file).Replace("`r`n","`n")
-if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'A68B86CA8CAFF86632927D9624B3CC9E299C451404AB40A68C999405E55775F7') {
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'DB45ADF3760B4262CE3CC27B8262ACB088016B2C8B518261294F6B6DF664C49C') {
     throw 'Review the 2D hit feedback before changing the demo revision'
 }
 $rules=$rules.Replace('    cd: int64;', "    cd: int64;`n    flash: int64;`n    uid: int64;")
@@ -21,18 +21,18 @@ fn CloneEnemy(e: Enemy, advance: bool) -> Enemy {
 }
 
 fn CopyState(prev: GameState, step: bool) -> GameState {
-    let advance = step && prev.status == "play";
-    let ghosts: List<Enemy> = List.New();
+    const advance = step && prev.status == "play";
+    const ghosts: List<Enemy> = List.New();
     var j: int32 = 0;
     while (j < prev.flashes.Len()) {
-        let ghost = CloneEnemy(prev.flashes.Get(j), advance);
+        const ghost = CloneEnemy(prev.flashes.Get(j), advance);
         if (ghost.flash > 0) { ghosts.Push(ghost); }
         j += 1;
     }
 '@)
 $rules=$rules.Replace('es.Push(new Enemy { x: e.x, y: e.y, kind: e.kind, hp: e.hp, hp_max: e.hp_max, cd: e.cd });','es.Push(CloneEnemy(e, advance));')
 $rules=$rules.Replace("CopyState(prev);`n    if (s.status != `"play`"", "CopyState(prev, true);`n    if (s.status != `"play`"").Replace('CopyState(prev);','CopyState(prev, false);')
-$rules=$rules.Replace('    let e = s.enemies.Get(ei as int32);\n    e.hp = e.hp - dmg;',@'
+$rules=$rules.Replace('    e.hp = e.hp - dmg;',@'
     if (e.hp <= 0 || dmg <= 0) { return; }
     e.flash = 6;
     e.hp = e.hp - dmg;

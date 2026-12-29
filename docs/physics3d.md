@@ -43,7 +43,8 @@
 命令：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\physics\Physics3d.wang
 & $w test tests\Physics3d.test.wang -j 4 -v
 & $w test tests\Physics3d.test.wang -j 4 --native -v

@@ -39,10 +39,10 @@ pwsh -NoProfile -File ./tools/be.ps1 library import $bank inventory $game
 
 ```wang
 import lib;
-@version("1")
+@Version("1")
 
 fn main(){
-    let g=lib.create();
+    const g=lib.create();
     Assert(lib.load(g,".","blackengine-ui-presets","minimap"));
     Io.Println(lib.path(g,"terrain"));
     Io.Println(lib.path(g,"select"));

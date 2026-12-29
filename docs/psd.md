@@ -41,14 +41,14 @@ import "scene/Prefab.wang" as pref;
 import "core/Scene.wang" as scene;
 import "assets/Manager.wang" as assets;
 
-@version("1")
+@Version("1")
 fn main() {
-    let doc = psd.load("build/ui/menu");
+    const doc = psd.load("build/ui/menu");
     if (doc.error.Len() > 0) { Panic(doc.error); }
-    let world = scene.scene_new();
-    let manager = assets.manager_new();
-    let instance = pref.prefab_instantiate(doc.prefab, world, manager, 100);
-    let next = psd.load("build/ui/menu");
+    const world = scene.scene_new();
+    const manager = assets.manager_new();
+    const instance = pref.prefab_instantiate(doc.prefab, world, manager, 100);
+    const next = psd.load("build/ui/menu");
     if (next.error.Len() == 0) {
         pref.prefab_apply(next.prefab, instance, world, manager);
     }

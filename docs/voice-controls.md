@@ -10,28 +10,28 @@
 import "../audio/AudioSystem.wang" as audio;
 import "../audio/Duplex.wang" as duplex;
 import "../audio/VoiceControls.wang" as voice;
-@version("1")
+@Version("1")
 
 fn main(){
-    let d=duplex.create(2,4,2);
-    let system=audio.AudioNew(1,2);
-    let r=voice.room(d);
-    let mic=voice.join(r,11,true);
-    let peer=voice.join(r,22,false);
+    const d=duplex.create(2,4,2);
+    const system=audio.AudioNew(1,2);
+    const r=voice.room(d);
+    const mic=voice.join(r,11,true);
+    const peer=voice.join(r,22,false);
     Assert(mic>0 && peer>0);
     Assert(voice.allow(r,mic,true));
     Assert(voice.allow(r,peer,true));
     Assert(voice.volume(r,peer,16384));
     Assert(voice.focus(r,true));
     Assert(voice.key(r,mic,true));
-    let grant=voice.epoch(r,mic);
-    let remote=voice.epoch(r,peer);
-    let pcm:List<int64> = List.New();
-    let out:List<int64> = List.New();
+    const grant=voice.epoch(r,mic);
+    const remote=voice.epoch(r,peer);
+    const pcm:List<int64> = List.New();
+    const out:List<int64> = List.New();
     pcm.Push(120);pcm.Push(-120);
     AssertEq(voice.write(r,mic,grant,1,pcm),2);
     AssertEq(voice.write(r,peer,remote,1,pcm),2);
-    let bytes=voice.mix(r,system,2);
+    const bytes=voice.mix(r,system,2);
     AssertEq(bytes.Get(0),60);
     Assert(voice.take(r,mic,grant,r.block,out));
     AssertEq(out.Get(0),120);

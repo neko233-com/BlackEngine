@@ -42,8 +42,8 @@ try {
         throw 'Review the pinned Demo2D revision before exporting damage text'
     }
     $src="$work/src"
-    $rules=ReviewedText "$src/main.wang" 'C6E2809CCFE3832E33C6EB65E0FD0E304093E5CCDC7A66D588BC823F81D449B0'
-    $adapter=ReviewedText "$src/gameplay.wang" '4FB03C25CC75E4076E1CE32D0CB8B7F2170540543CF9B66E49D454BDEA99ECEA'
+    $rules=ReviewedText "$src/main.wang" '097C5AAE85C8C254EDF04B4AFB3C551AC9FDBCC619E838B2CCBDF11C73319B89'
+    $adapter=ReviewedText "$src/gameplay.wang" 'F75B7CBEFACE6C57D8457A7FD5AB6A1009A27EAFCDEA202A0435E92DEEFA4B94'
     if ($Arcade) {
         # The optional overlay has independent hashes and never changes the pinned base.
         $rules=ReviewedText "$demo/src/main.wang" 'B887BE73FB8930988D2DC9679F64F5815B68C7AADE007258B6FD946005ECE7CD'
@@ -82,7 +82,7 @@ try {
         $adapter=$adapter.Replace('    state: game.GameState;', "    pageKeys: int64;`n    state: game.GameState;")
         $adapter=$adapter.Replace('speed: speed, info:', 'pageKeys: 0, speed: speed, info:')
         $adapter=$adapter.Replace('        if (keys >= 128) {',@'
-        let previous = p.pageKeys;
+        const previous = p.pageKeys;
         p.pageKeys = keys % 4;
         if (keys >= 128) {
 '@)
@@ -101,7 +101,7 @@ try {
         $step='pub fn Step(prev: GameState, inp: InputState, dt: float64) -> GameState {'
         $rules=$rules.Replace($step,@'
 pub fn Step(prev: GameState, inp: InputState, dt: float64) -> GameState {
-    let unused: List<float64> = List.New();
+    const unused: List<float64> = List.New();
     return StepWithHits(prev, inp, dt, unused);
 }
 
@@ -126,14 +126,14 @@ pub fn StepWithHits(prev: GameState, inp: InputState, dt: float64, hits: List<fl
     $rules=$rules.Replace('hits.Push(e.x);','s.hitIds.Push(e.uid); hits.Push(e.x);')
     [IO.File]::WriteAllText("$src/main.wang",$rules)
     # The GPU adapter owns a separate binding and reusable event buffer per session.
-    $adapter=$adapter.Replace('@version("1")',('import "damage_binding.wang" as damage;'+[char]10+'import "BattleNumberHelper.wang" as numbers;'+[char]10+'@version("1")'))
+    $adapter=$adapter.Replace('@Version("1")',('import "damage_binding.wang" as damage;'+[char]10+'import "BattleNumberHelper.wang" as numbers;'+[char]10+'@Version("1")'))
     $adapter=$adapter.Replace('    state: game.GameState;',@'
     state: game.GameState;
     damageText: damage.Binding;
     hits: List<float64>;
 '@)
     $adapter=$adapter.Replace('    return new Session { state:',@'
-    let hits: List<float64> = List.New();
+    const hits: List<float64> = List.New();
     return new Session { damageText: damage.create(), hits: hits, state:
 '@)
     $adapter=$adapter.Replace('            p.state = game.NewState();',@'
@@ -143,12 +143,12 @@ pub fn StepWithHits(prev: GameState, inp: InputState, dt: float64, hits: List<fl
 '@)
     $adapter=$adapter.Replace('                p.state = game.Step(p.state, input, 1.0 / 60.0);',@'
                 damage.tick(p.damageText);
-                let hits = p.hits;
-                let hp = p.state.hp;
+                const hits = p.hits;
+                const hp = p.state.hp;
                 p.state = game.StepWithHits(p.state, input, 1.0 / 60.0, hits);
                 var hitIndex: int32 = 0;
                 while (hitIndex < hits.Len()) {
-                    let uid = p.state.hitIds.Get((hitIndex / 3) as int32);
+                    const uid = p.state.hitIds.Get((hitIndex / 3) as int32);
                     numbers.CreateBattleNum(p.damageText, hits.Get(hitIndex), hits.Get(hitIndex + 1), 10, hits.Get(hitIndex + 2) as int64, 0, uid, false);
                     hitIndex += 3;
                 }

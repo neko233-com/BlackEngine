@@ -92,7 +92,7 @@ try {
         @'
 import fw;
 fn main() {
-    let p = fw.InputPlayerNew();
+    const p = fw.InputPlayerNew();
     Assert(fw.InputMaskBind(p.actions, 2, "right"));
     Assert(fw.InputMaskFrame(p.actions, 1, 2));
     Io.Println("fw-input-ok");

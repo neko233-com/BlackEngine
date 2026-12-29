@@ -53,7 +53,7 @@ gpu_ui: 64x48 quads=3 calls=1 gpu_px=1176 sw_px=1176 match=3072 mismatch=0
 
 `batch.batch_quad(b, 4, 4, 24, 16, ...)` 直接传 float64 字面量跨模块调用时，native AOT
 会把坐标变成极小值，导致 batch_flush 与 GPU 都画出全黑（interpreter 正常）。
-修复方式在**本模块内**：先把坐标绑到 `let x: float64 = 4.0;` 等局部变量再传入。
+修复方式在**本模块内**：先把坐标绑到 `const x: float64 = 4.0;` 等局部变量再传入。
 用 native probe 佐证：
 ```
 literal args  -> v.x int=0, px55=0

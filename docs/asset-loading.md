@@ -17,9 +17,9 @@
 ### 同步与索引
 
 ```wang
-let m = assets.manager_new();
-let h = assets.manager_load_sync(m, "assets/hero.png", true, 4096); // 等价 manager_load
-let again = assets.manager_lookup(m, "assets/hero.png");          // O(1) 索引，缺失 -1
+const m = assets.manager_new();
+const h = assets.manager_load_sync(m, "assets/hero.png", true, 4096); // 等价 manager_load
+const again = assets.manager_lookup(m, "assets/hero.png");          // O(1) 索引，缺失 -1
 ```
 
 统计与代次：`manager_hits`、`manager_misses`、`manager_generation(m,h)`、`manager_stamp`、`manager_hash`、`manager_present`、`manager_watched`、`manager_reload_count`。
@@ -27,8 +27,8 @@ let again = assets.manager_lookup(m, "assets/hero.png");          // O(1) 索引
 ### 异步请求（宿主驱动）
 
 ```wang
-let req = assets.manager_request_async(m, "assets/boss.png", 10); // 高优先级数值更大；同路径 queued 去重
-let next = assets.manager_next_request(m);                         // 返回 queued 中优先级最高、id 最小的请求
+const req = assets.manager_request_async(m, "assets/boss.png", 10); // 高优先级数值更大；同路径 queued 去重
+const next = assets.manager_next_request(m);                         // 返回 queued 中优先级最高、id 最小的请求
 // Web: fetch(next).then(...) 后由宿主回调：
 assets.manager_complete_async(m, next, true, bytes, stamp, hash);  // 或 false/manager_fail_async
 ```
@@ -42,7 +42,7 @@ assets.manager_complete_async(m, next, true, bytes, stamp, hash);  // 或 false/
 
 ```wang
 assets.manager_watch(m, "assets/hero.png", true, bytes, stamp, content_hash);
-let change = assets.manager_poll(m, "assets/hero.png", exists, bytes, stamp, content_hash);
+const change = assets.manager_poll(m, "assets/hero.png", exists, bytes, stamp, content_hash);
 ```
 
 `manager_poll` 返回：`0` 未变（stamp/大小未变或仅时间戳变化且哈希相同）、`1` 内容变化已重载、`2` 变缺失、`3` 重新出现、`-1` 未监听。变化时保留句柄和引用计数，若仍有引用则保持 loaded，递增 `generation`/`manager_reload_count` 并写入事件。PNG 热替换后，宿主可在 `poll==1` 时重新解码并调用 `texture.tex_swap` 保持句柄不变；Editor 当前选中 PNG 预览已由 `texture.refresh` 按字节/时间戳自动刷新。`manager_watch_count` 统计监听项。
@@ -67,13 +67,13 @@ const changed = await assets.pollWatches();                 // 宿主帧循环�
 ## 多场景同时加载与可选分区（`src/scene/SceneStack.wang`）
 
 ```wang
-let st = stack.stack_new(8, 256 * 1024 * 1024); // max_active / max_bytes；<=0 表示不限制
+const st = stack.stack_new(8, 256 * 1024 * 1024); // max_active / max_bytes；<=0 表示不限制
 stack.stack_add(st, "base", "assets/main.scene", "base", 0, true);
 stack.stack_add(st, "dlc", "assets/dlc.scene", "dlc", 10, false); // 可选组，默认停用
 stack.stack_add(st, "stream-chunk", "assets/chunks/0_0.scene", "world", 5, true);
 stack.stack_load_sync(st, "base", base_scene, "r1", bytes, stamp, hash);
 stack.stack_set_group_enabled(st, "dlc", true); // 一次开关同组场景，停用会卸载已加载槽
-let merged = stack.stack_compose(st);            // 按 (order, 插入序) 稳定合并实体
+const merged = stack.stack_compose(st);            // 按 (order, 插入序) 稳定合并实体
 ```
 
 - 槽位身份 `id` 稳定，记录 path/group/order/enabled/state/error/revision/generation/bytes。

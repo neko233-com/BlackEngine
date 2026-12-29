@@ -40,7 +40,8 @@ loader 缺失时 `error` 为 `vk.vulkan_loader_missing()` 原文。
 ## 2. 命令
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\graphics\GpuScene.wang
 & $w check tests\GpuScene.test.wang
 & $w test tests\GpuScene.test.wang -j 1

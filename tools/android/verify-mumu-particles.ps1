@@ -11,7 +11,6 @@ param(
 $ErrorActionPreference='Stop'
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
 $run=[IO.Directory]::CreateDirectory("$root/build/mumu-particles/$([guid]::NewGuid().ToString('N'))").FullName
 Write-Host "MuMu particle evidence: $run"
 if ($Live) { . "$PSScriptRoot/tests/live-particles.ps1" }
@@ -97,9 +96,9 @@ function New-Reference {
     Copy-Item -LiteralPath "$root/src/particles/Vfx.wang","$root/src/particles/PlayerEmitter.wang" -Destination $ref
     @'
 import "PlayerEmitter.wang" as emitter;
-@version("1")
+@Version("1")
 fn main() {
-    let e = emitter.create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
+    const e = emitter.create(233, false, 24, 48, 48, 0, 1000, 0, 16758861);
     Io.Println(emitter.hash(e));
     var i: int64 = 0;
     while (i < 1024) {

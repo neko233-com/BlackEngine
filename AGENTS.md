@@ -94,6 +94,7 @@ $be = ".\tools\be.ps1"
 
 ```powershell
 . ./scripts/guard.ps1
+# 默认使用 PATH 上的最新全局 Wang，显式 WANG_EXE 无效时直接失败。
 $w = Get-Wang
 Invoke-BeProcess $w @('check','src/main.wang') 60
 Invoke-BeProcess $w @('run','src/DemoCube.wang') 120
@@ -111,16 +112,16 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 
 ## Wang 语法雷区（实测，踩过的）
 
-- 无 `const` → 顶层 `let NAME: T = ...;`
+- 固定绑定用 `const`，需要重新赋值时用 `var`，顶层声明同样适用。
 - 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/Png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
-- `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
+- `(expr) as T` 不允许 → 先 `const n = ...; const i = n as int32;`
 - List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
-- `@version("1")` 必须在全部 `import` 之后
+- `@Version("1")` 必须在全部 `import` 之后
 - 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "Png.wang" as png;`
-- **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
+- 共享状态优先使用局部变量和参数显式传递，避免依赖全局单例。
 
 ## 物理与模拟架构规范（2026-12-11）
 

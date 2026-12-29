@@ -7,7 +7,8 @@
 在 BlackEngine 根目录使用 PowerShell 7.5+。需要同级 Wang release CLI、MSVC x64、WiX、Android SDK/NDK、adb、已经开机的 MuMu、Node 22.15+、Emscripten、Edge 和可用的硬件 WebGPU。Node 需能解析 playwright-core（本次 1.58.2）；已有模块可用 NODE_PATH 指向其 node_modules 目录。工程用 build/garden-v2（demo2d）和 build/islands（demo3d），均为 GPU 实战模板、speed 1、palette 0。没有样例时用 [模板工具](projects.md) -ScenePreset gameplay 创建，**不要重建或覆盖已有项目**。
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/measure-players.ps1 -MuMu -Instance 0 -Frames 1800
 ```
 

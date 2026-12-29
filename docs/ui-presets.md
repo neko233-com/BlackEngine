@@ -13,11 +13,11 @@ presets = { path = "../packages/ui-presets" }
 
 ```wang
 import presets;
-@version("1")
+@Version("1")
 
-@test
+@Test
 fn track_quest(){
-    let m=presets.minimap(8192,8192,128);
+    const m=presets.minimap(8192,8192,128);
     Assert(m.ok);
     Assert(presets.mark(m,41,2,4096,4096));
     Assert(presets.view(m,20,60,256,256,4096,4096,4000));

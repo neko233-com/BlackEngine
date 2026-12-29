@@ -55,39 +55,32 @@ if ($RunChild) {
 . (Join-Path $PSScriptRoot 'platform.ps1')
 
 function Get-Wang {
-    # The pinned workflows executable has no native `build` command. Only
-    # generated native hosts and reload DLLs need the emitter toolchain.
-    param([switch]$CppEmitter)
-    if ($env:WANG_EXE) {
-        if (!(Test-Path -LiteralPath $env:WANG_EXE -PathType Leaf)) { throw "Invalid WANG_EXE: $env:WANG_EXE" }
-        return (Get-Item -LiteralPath $env:WANG_EXE).FullName
-    }
-    $workflows = Join-Path $PSScriptRoot '../build/toolchain/workflows/wang.exe'
-    if (!$CppEmitter -and (Test-Path -LiteralPath $workflows -PathType Leaf)) {
-        if ((Get-FileHash -LiteralPath $workflows -Algorithm SHA256).Hash -ne '141377185BDE008133C7BC79DAC8CFB88EB133962FA32C8B6D044CF70034002B') {
-            throw 'Workflow compiler hash mismatch. Select a trusted compiler with WANG_EXE.'
+    param([string]$WangExe, [switch]$CppEmitter)
+    $execute=[IO.UnixFileMode]'UserExecute,GroupExecute,OtherExecute'
+    if (!$WangExe) { $WangExe=$env:WANG_EXE }
+    if ($WangExe) {
+        $file=Get-Item -LiteralPath $WangExe -ErrorAction SilentlyContinue
+        if ($file -isnot [IO.FileInfo] -or ![IO.File]::Exists($file.FullName) -or
+            ($IsWindows -and $file.Extension -ine '.exe') -or
+            (!$IsWindows -and !([IO.File]::GetUnixFileMode($file.FullName) -band $execute))) {
+            throw "Invalid WANG_EXE: $WangExe"
         }
-        return (Get-Item -LiteralPath $workflows).FullName
+        return $file.FullName
     }
-    $local = Join-Path $PSScriptRoot '../build/toolchain/wang.exe'
-    if (Test-Path -LiteralPath $local -PathType Leaf) {
-        $digest = (Get-FileHash -LiteralPath $local -Algorithm SHA256).Hash
-        if ($digest -ne '269F9B8B4F9DEE4D1E62D8D959142FD9EEA4C0ECB604CC1586C1AFA6C2948478') {
-            throw 'Local compiler hash mismatch. Set WANG_EXE explicitly to select another compiler.'
-        }
-        return (Get-Item -LiteralPath $local).FullName
+    # Only absolute PATH entries qualify. Do not search the checkout or Wang build outputs.
+    $name=if ($IsWindows) { 'wang.exe' } else { 'wang' }
+    $dirs=@(([string]$env:PATH).Split([IO.Path]::PathSeparator))
+    if ($IsMacOS -and $env:HOME) { $dirs+="$env:HOME/.local/bin" }
+    $checkout=[IO.Path]::GetFullPath("$PSScriptRoot/..") + [IO.Path]::DirectorySeparatorChar
+    foreach ($dir in $dirs) {
+        if (![IO.Path]::IsPathFullyQualified($dir)) { continue }
+        $candidate=[IO.Path]::GetFullPath([IO.Path]::Combine($dir,$name))
+        if ($candidate.StartsWith($checkout,[StringComparison]::OrdinalIgnoreCase) -or
+            $candidate -match '[/\\]target[/\\](debug|release)[/\\]' -or ![IO.File]::Exists($candidate)) { continue }
+        if (!$IsWindows -and !([IO.File]::GetUnixFileMode($candidate) -band $execute)) { continue }
+        return $candidate
     }
-    foreach ($repo in @("$PSScriptRoot/../../wang", "$HOME/Desktop/Code/neko233-Projects/wang")) {
-        foreach ($profile in 'release', 'debug') {
-            foreach ($name in 'wang.exe', 'wang') {
-                $candidate = Join-Path $repo "target/$profile/$name"
-                if (Test-Path -LiteralPath $candidate -PathType Leaf) {
-                    return (Get-Item -LiteralPath $candidate).FullName
-                }
-            }
-        }
-    }
-    throw 'wang not found. Set WANG_EXE to the compiler executable.'
+    throw "Missing global $name. Install the latest Wang on PATH or set WANG_EXE."
 }
 
 function Get-BeCacheRoot {
