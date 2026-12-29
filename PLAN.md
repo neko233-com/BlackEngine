@@ -81,7 +81,8 @@
 ## 验证入口
 
 ```powershell
-$w = "$env:USERPROFILE\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1
 & $w test C:\Users\14170\Desktop\Code\neko233-Projects\BlackEngine -j 1 --native
 ```

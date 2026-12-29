@@ -22,7 +22,7 @@ $body=$body.Replace($startAnchor,'state: encounter()').Replace($stepAnchor,@'
 if (p.state.frames == 0 || p.state.frames == 7) {
                     var target: int32 = 0;
                     while (target < p.state.enemies.Len()) {
-                        let e = p.state.enemies.Get(target);
+                        const e = p.state.enemies.Get(target);
                         if (e.x < 130.0) {
                             p.state.bullets.Push(new game.Bullet { x: e.x, y: e.y, vx: 0.0, vy: 0.0, life: 1 });
                         }
@@ -34,11 +34,11 @@ if (p.state.frames == 0 || p.state.frames == 7) {
 $body+=@'
 
 fn encounter() -> game.GameState {
-    let s = game.NewState();
+    const s = game.NewState();
     s.orbs = 0;
     var k: int64 = 0;
     while (k < 3) {
-        let x = 30.0 + (k as float64) * 40.0;
+        const x = 30.0 + (k as float64) * 40.0;
         s.enemies.Push(new game.Enemy { x: x, y: 45.0, kind: k, hp: 2, hp_max: 2, cd: 0, flash: 0, uid: 0 });
         s.enemies.Push(new game.Enemy { x: x, y: 85.0, kind: k, hp: 1, hp_max: 1, cd: 0, flash: 0, uid: 0 });
         k += 1;

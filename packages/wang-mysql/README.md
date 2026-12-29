@@ -41,7 +41,7 @@ mysql = { git = "https://github.com/neko233-com/wang-mysql", tag = "v0.1.0-alpha
 import mysql;
 
 fn main() {
-    let query = mysql.select("game.player", ["id", "name"]);
+    const query = mysql.select("game.player", ["id", "name"]);
     query.where("level >= 10");
     query.order_by("id", "DESC");
     query.limit(20);

@@ -36,10 +36,10 @@ import "gameplay.wang" as play;
 @Version("1")
 
 fn Sample() {
-    let s = play.start(1);
-    let readout = s.info;
+    const s = play.start(1);
+    const readout = s.info;
     play.frame(s, 0, 0);
-    let before = readout.Get(4);
+    const before = readout.Get(4);
     play.frame(s, 8, 2);
     Assert(readout.Get(4) > before);
     play.sprites(s, 1920, 1080);
@@ -49,7 +49,7 @@ fn Sample() {
 
 ## 升级旧工程
 
-安装新版本不会改写已有工程。旧模板把 `Session` 的列表直接返回给调用者，严格检查可能报告 `E_BORROW_ESCAPE`。先创建同类型的临时新工程，对照 `src/gameplay.wang`，把本项目的玩法逻辑保留在原有状态更新位置。将 `let f = play.frame(...)` 调整为先调用 `play.frame(...)`，再从表中的字段读取。同步调整自有测试、扩展和调用方。保留游戏的应用 ID、资源、场景与 GUID。评估通过后再更新项目的玩法源码，重新生成模块包和首发清单。
+安装新版本不会改写已有工程。旧模板把 `Session` 的列表直接返回给调用者，严格检查可能报告 `E_BORROW_ESCAPE`。先创建同类型的临时新工程，对照 `src/gameplay.wang`，把本项目的玩法逻辑保留在原有状态更新位置。将 `const f = play.frame(...)` 调整为先调用 `play.frame(...)`，再从表中的字段读取。同步调整自有测试、扩展和调用方。保留游戏的应用 ID、资源、场景与 GUID。评估通过后再更新项目的玩法源码，重新生成模块包和首发清单。
 
 `stage-game.ps1` 按暂存源码里的接口版本生成入口。没有版本声明的项目继续选择原有的列表返回约定。旧版 WValue 导出器要求列表返回，不能直接消费 v2。需要该导出链的工程应先保留现有入口并单独验收目标宿主。v2 的实测范围是 Wang VM、原生无窗口 Player 入口和 WBC 模块。Windows、Apple 移动端、WebGPU 前台及实体输入需另验。
 

@@ -38,11 +38,11 @@
 ## 用户和项目覆盖
 
 ```wang
-let o = perf.NewOverrides();
+const o = perf.NewOverrides();
 Assert(o.Set("render_scale_percent", 80));
 Assert(o.Set("virtual_shadow_map", 0));
 Assert(o.Set("vsm_virtual_pages", 0));
-let r = perf.Resolve(2, o);
+const r = perf.Resolve(2, o);
 Assert(r.ok);
 ```
 

@@ -5,7 +5,7 @@
 ## 编译器从哪里来
 
 - 安装版的 `Get-Wang` 优先识别随包清单，按清单核验私有编译器和 GUI 后才返回路径。外部 `WANG_EXE` 或开发机同级源码不能替换随包编译器。已声明的应用在脚本调度前单独核对摘要。清单缺失或校验失败时修复安装或用匹配的受信内容重新准备。
-- 源码树优先使用当前入口显式接收的 `-Wang` 或 `-WangExe`，其次使用 `WANG_EXE`，默认只取 `../wang/target/release/wang`，Windows 为 `wang.exe`。无效路径、缺少 Release 或所需能力不受支持时直接报错，不搜索 PATH、debug 或历史编译器。开发依赖仍用 `tools/prepare-gui.ps1` 和锁定的 GUI Git 缓存。
+- 源码树优先使用当前入口显式接收的 `-Wang` 或 `-WangExe`，其次使用 `WANG_EXE`，默认使用 PATH 上的全局 Wang，macOS 也支持 `~/.local/bin/wang`。显式路径无效或所需能力不受支持时直接报错。开发依赖仍用 `tools/prepare-gui.ps1` 和锁定的 GUI Git 缓存。
 - 制包方的 `tools/bootstrap.ps1 -Action Stage` 要求显式传入 `-Wang`。`Prepare` 和 `Verify` 不接受编译器参数。镜像只能补齐受信清单指定的文件。
 
 ## 使用安装包

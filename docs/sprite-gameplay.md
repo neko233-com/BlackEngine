@@ -17,7 +17,8 @@
 在引擎根目录使用 pwsh 7.5+，新建时目标目录必须不存在。只编译和启动可信工程。
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $p = 'build/game2d'
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project $p
 pwsh -NoProfile -File tools/templates.ps1 -Action Verify -Project $p

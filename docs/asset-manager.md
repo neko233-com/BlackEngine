@@ -7,12 +7,12 @@
 ```wang
 import "packages/asset-library/src/Manager.wang" as asset;
 
-let mgr = asset.Create("HostPlay"); // EditorSimulate / OfflinePlay / HostPlay / WebPlay
+const mgr = asset.Create("HostPlay"); // EditorSimulate / OfflinePlay / HostPlay / WebPlay
 if (!asset.Initialize(mgr, builtinManifest, cachedManifest, remoteManifest)) { ... }
-let h = asset.LoadAsset(mgr, "scenes/main");
-let dl = asset.CreateDownloader(mgr, "https://cdn.example/game", "dlc", 4, 2);
+const h = asset.LoadAsset(mgr, "scenes/main");
+const dl = asset.CreateDownloader(mgr, "https://cdn.example/game", "dlc", 4, 2);
 while (true) {
-    let task = asset.DownloaderNextTask(mgr, dl);
+    const task = asset.DownloaderNextTask(mgr, dl);
     if (task < 0) { break; }
     // 宿主下载 asset.DownloaderTaskUrl(mgr, dl, task)，成功后：
     asset.FinishDownload(mgr, dl, task, true, bytesDone, sha256, "");
@@ -44,9 +44,9 @@ if (asset.CommitPending(mgr)) {
 ```wang
 import "packages/asset-library/src/SmartPack.wang" as pack;
 
-let cfg = pack.DefaultWeChatConfig(); // Main 4 MB / 单包 4 MB / 总包 30 MB / 最多 16 包
-let plan = pack.Plan(specs, cfg);
-if (plan.Ok) { let json = pack.PlanJson(plan); }
+const cfg = pack.DefaultWeChatConfig(); // Main 4 MB / 单包 4 MB / 总包 30 MB / 最多 16 包
+const plan = pack.Plan(specs, cfg);
+if (plan.Ok) { const json = pack.PlanJson(plan); }
 ```
 
 - 输入 `AssetSpec { Address, Size, Group, Kind, Order, Deps, Tags }`；`Kind` 为 `core | dlc | stream | hot | remote | independent`。

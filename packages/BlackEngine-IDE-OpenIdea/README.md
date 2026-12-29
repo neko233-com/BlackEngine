@@ -12,7 +12,7 @@ import openidea;
 @Version("1")
 
 pub fn Target(root:string,manifest:string,exe:string)->List<string>{
-    let plan=openidea.Plan(root,manifest,"src/角色 AI.wang",exe,12,5);
+    const plan=openidea.Plan(root,manifest,"src/角色 AI.wang",exe,12,5);
     if(!plan.ok){Panic(plan.error);}
     return plan.args;
 }

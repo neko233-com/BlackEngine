@@ -11,33 +11,33 @@ $wang=Get-Wang
 $compiler=Get-BeSha256File $wang
 $cases=[ordered]@{
     VFXGraph=@'
-    let v=packageApi.Read(packageApi.Sparks());
+    const v=packageApi.Read(packageApi.Sparks());
     Assert(v.ok && v.Send("Hit",1,1,0,0,0) && v.Step(12) && v.Draw(1000));
     Assert(v.Active()==42 && v.stream.Len()==294 && v.Hash()==1153008816);
     Io.Println("particles="+ToString(v.Active())+" hash="+ToString(v.Hash()));
 '@
     SRP=@'
-    let p=packageApi.New();
+    const p=packageApi.New();
     Assert(p.Register("Ink") && p.Register("Bloom"));
-    let text=r#"{"format":"blackengine.srp/1","textures":[{"name":"hdr","format":"rgba16f","scale":2}],"passes":[{"name":"Grade","kind":"Ink","reads":["hdr"],"effect":true},{"name":"Half","kind":"Bloom","writes":["hdr"]}]}"#;
+    const text=r#"{"format":"blackengine.srp/1","textures":[{"name":"hdr","format":"rgba16f","scale":2}],"passes":[{"name":"Grade","kind":"Ink","reads":["hdr"],"effect":true},{"name":"Half","kind":"Bloom","writes":["hdr"]}]}"#;
     Assert(p.Apply(text,17,9,360));
     Assert(!p.Resize(64,32,360) && p.revision==1);
     Assert(p.plan.order.Join(",")=="Half,Grade" && p.plan.bytes==360);
     Io.Println(p.plan.order.Join(",")+" bytes="+ToString(p.plan.bytes));
 '@
     APV=@'
-    let v=packageApi.New();
-    let text=r#"{"bounds":[0,0,0,8,8,8],"boxes":[],"sky":[0,0],"lights":[[0,8,0,9,16711680,255]]}"#;
+    const v=packageApi.New();
+    const text=r#"{"bounds":[0,0,0,8,8,8],"boxes":[],"sky":[0,0],"lights":[[0,8,0,9,16711680,255]]}"#;
     Assert(v.Load(text,0,8) && v.probeCount==8);
-    let near=v.Sample(0.0,0.0,0.0,0.0,1.0,0.0,0.0)/65536;
-    let mid=v.Sample(4.0,0.0,0.0,0.0,1.0,0.0,0.0)/65536;
+    const near=v.Sample(0.0,0.0,0.0,0.0,1.0,0.0,0.0)/65536;
+    const mid=v.Sample(4.0,0.0,0.0,0.0,1.0,0.0,0.0)/65536;
     Assert(mid>0 && mid*2>=near-1 && mid*2<=near+1);
     Assert(v.Sample(8.0,0.0,0.0,0.0,1.0,0.0,0.0)==0);
     Io.Println("probes="+ToString(v.probeCount)+" red="+ToString(near)+","+ToString(mid));
 '@
     Live2D=@'
-    let x=packageApi.ReadExpression(r#"{"Type":"Live2D Expression","Parameters":[{"Id":"Flag","Value":4},{"Id":"Wind","Value":0.5,"Blend":"Multiply"}]}"#);
-    let params=packageApi.Parameters();
+    const x=packageApi.ReadExpression(r#"{"Type":"Live2D Expression","Parameters":[{"Id":"Flag","Value":4},{"Id":"Wind","Value":0.5,"Blend":"Multiply"}]}"#);
+    const params=packageApi.Parameters();
     Assert(x.ok && params.Set("Flag",10.0) && params.Set("Wind",8.0));
     Assert(params.Apply(x,0.5));
     Assert(params.Get("Flag")==12.0 && params.Get("Wind")==6.0);

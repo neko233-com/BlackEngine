@@ -37,11 +37,11 @@ if ($catalog.format -cne 'blackengine.templates/1' -or ($catalog.templates.id -j
 $pins = @{
     demo2d = @{
         revision = 'f60e3906d08d3048f8e6c15f2a6c6b5b81b81edd'
-        manifest = '9928FF9CA5FC30C43492190D6574A73DFC4A47B3DC311B314B3F2AD42A6A01F9'
+        manifest = '320937F1FB6B21B322153D540BF628C269DF64D09556F5637E4F2732B4BEEC88'
     }
     demo3d = @{
         revision = 'f9b541a406c63b11ec42c9849e5071852d42b26f'
-        manifest = 'EC7D50591A413FCE362234818B577D985AE9A34CA0C3A326E0820DFCCF9EF6C2'
+        manifest = '3C06528BA7439F5990393AD691DA6503E65A338ED6F299704C992ACFD2626B58'
     }
 }
 function Read-TemplateBytes([string]$File,[string]$Digest) {

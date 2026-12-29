@@ -7,10 +7,10 @@
 直接读过 `VfxHelper.Bursts` 的代码需要迁移并重新编译。使用 `BurstCount() -> int32` 取得存活与待发批次总数，使用 `BurstIndex(i: int32) -> int32` 取得当前第 i 批的物理槽号。越界返回 -1。下面的遍历按 `(Tick, Seq)` 获取已发出的批次。
 
 ```wang
-let n = h.BurstCount();
+const n = h.BurstCount();
 var i: int32 = 0;
 while (i < n) {
-    let burst = h.Slots.Get(h.BurstIndex(i));
+    const burst = h.Slots.Get(h.BurstIndex(i));
     if (burst.Tick > h.Tick) { break; }
     Io.Println(burst.Count);
     i += 1;

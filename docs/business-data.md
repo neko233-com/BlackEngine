@@ -7,10 +7,10 @@
 ```wang
 import "../src/core/Component.wang" as core;
 import "../src/business/AutoReference.wang" as refs;
-@version("1")
+@Version("1")
 
 fn connect(reg:core.ComponentRegistry) -> refs.AutoReferenceComponent {
-    let a=refs.auto_reference(4);
+    const a=refs.auto_reference(4);
     refs.bind(a,"main",9,"camera",true);
     refs.bind_self(a,"local","camera",false);
     core.reg_attach(reg,a);
@@ -44,7 +44,7 @@ fn connect(reg:core.ComponentRegistry) -> refs.AutoReferenceComponent {
 
 ```wang
 import "../src/business/ConfigReload.wang" as cfg;
-@version("1")
+@Version("1")
 
 fn replace_items(db:cfg.Database, revision:int64, body:string) -> bool {
     if(!cfg.needs_reload(db,"Items",revision)){return false;}
@@ -56,7 +56,7 @@ fn replace_items(db:cfg.Database, revision:int64, body:string) -> bool {
 2. 显式调用 `cfg.set_enabled(db,true)`。在帧边界或暂停状态用 `cfg.needs_reload` 比较修订，可在读取文件前跳过未变表。宿主负责获取内容，不要在模拟步内访问文件系统。
 3. 对变更表传入完整的新数组。成功后仅替换这一张表，删除的行随之消失。相同修订和相同内容重复提交返回成功，跳过解析且不增加 `db.changes`。旧修订、同号冲突、格式或结构错误返回 `false`，原因见 `db.error`。失败后可修正数据并重试同一新修订。
 4. 用 `cfg.count`、`cfg.contains`、`cfg.kind`、`cfg.revision` 查询表信息。缺失表的修订是 `-1`。`cfg.value(db,"Items","01","label","未知")` 返回字符串，数字保留原始文本。精确整数应读取原文。需要浮点或布尔时使用 `cfg.number` 或 `cfg.boolean`，最后一个参数是查找失败或类型不匹配时的回退值。
-5. `let saved=cfg.snapshot(db);` 保存各表名称、修订和源文本。`cfg.restore(db,saved)` 在临时数据库中重新校验，全部成功才整体恢复，保留当前热更开关。该操作是显式回滚，允许恢复旧版本。业务层应通过查询接口访问数据，避免直接修改内部列表和映射。
+5. `const saved=cfg.snapshot(db);` 保存各表名称、修订和源文本。`cfg.restore(db,saved)` 在临时数据库中重新校验，全部成功才整体恢复，保留当前热更开关。该操作是显式回滚，允许恢复旧版本。业务层应通过查询接口访问数据，避免直接修改内部列表和映射。
 
 ## Excel 到运行时
 

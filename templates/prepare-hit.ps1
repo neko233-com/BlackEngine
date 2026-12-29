@@ -5,7 +5,7 @@ $ErrorActionPreference='Stop'
 if ([IO.Path]::GetFileName($Stage) -cnotmatch '^\.be-create-[a-f0-9]{32}$') {throw 'Expected a new gameplay staging directory'}
 $file="$Stage/src/Rules.wang"
 $rules=[IO.File]::ReadAllText($file).Replace("`r`n","`n")
-if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne 'A744B335E87A78BF1768D9B20AB1413A94BBCBC213DE6861B3EAB7205EF25F03') {
+if ([Convert]::ToHexString([Security.Cryptography.SHA256]::HashData([Text.Encoding]::UTF8.GetBytes($rules))) -cne '8F103EB8F2DB4FD38BEE2BBF0E24067516CEAD210526913260A74505ED4EE995') {
     throw 'Review the 2D hit feedback before changing the demo revision'
 }
 $rules=$rules.Replace('    cd: int64;', "    cd: int64;`n    flash: int64;`n    uid: int64;")
@@ -21,11 +21,11 @@ fn CloneEnemy(e: Enemy, advance: bool) -> Enemy {
 }
 
 fn CopyState(prev: GameState, step: bool) -> GameState {
-    let advance = step && prev.status == "play";
-    let ghosts: List<Enemy> = List.New();
+    const advance = step && prev.status == "play";
+    const ghosts: List<Enemy> = List.New();
     var j: int32 = 0;
     while (j < prev.flashes.Len()) {
-        let ghost = CloneEnemy(prev.flashes.Get(j), advance);
+        const ghost = CloneEnemy(prev.flashes.Get(j), advance);
         if (ghost.flash > 0) { ghosts.Push(ghost); }
         j += 1;
     }
@@ -39,15 +39,15 @@ $rules=$rules.Replace($damage,@'
         e.flash = 6;
         e.hp = e.hp - dmg;
         if (e.hp <= 0) {
-            let ghost = CloneEnemy(e, false);
+            const ghost = CloneEnemy(e, false);
             if (self.flashes.Len() < 96) {
                 self.flashes.Push(ghost);
             } else {
                 // Keep the latest 96 in draw order, reusing the bounded list.
                 var at: int32 = 1;
                 while (at < self.flashes.Len()) {
-                    let dst = self.flashes.Get(at - 1);
-                    let src = self.flashes.Get(at);
+                    const dst = self.flashes.Get(at - 1);
+                    const src = self.flashes.Get(at);
                     dst.x = src.x; dst.y = src.y; dst.kind = src.kind;
                     dst.hp = src.hp; dst.hp_max = src.hp_max; dst.cd = src.cd;
                     dst.flash = src.flash; dst.uid = src.uid;

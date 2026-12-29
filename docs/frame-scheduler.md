@@ -21,18 +21,18 @@ import "../src/runtime/FrameScheduler.wang" as frames;
 @Version("1")
 
 class Scores { sum:int64; }
-let scores = new Scores { sum:0 };
+const scores = new Scores { sum:0 };
 
 // 宿主保存 s 和任务的中间状态。每帧在逻辑更新后调用一次。
 fn Step(s:frames.Scheduler, frame:int64, nowUs:int64) {
     if (!frames.Begin(s,frame,nowUs,300,1)) { return; }
-    let id = frames.Claim(s,nowUs);
+    const id = frames.Claim(s,nowUs);
     if (id < 0) { return; }
-    let first = frames.Offset(s,id);
-    let count = frames.Count(s,id);
+    const first = frames.Offset(s,id);
+    const count = frames.Count(s,id);
     var i:int64 = 0;
     while (i < count) {
-        let index = first + i;
+        const index = first + i;
         scores.sum += index * index;
         i += 1;
     }

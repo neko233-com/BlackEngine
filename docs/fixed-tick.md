@@ -92,14 +92,14 @@ class FixedStepper {
 `InterpolatorNew` 在构造时复制两个端点，校验失败时也保留当时的值。之后修改源快照不会改变 `it.From` 和 `it.To`。若渲染循环会复用并更新源快照，改用 `InterpolatePair` 直接读取最新值。它只在本次调用中借用端点，无需每帧重新构造插值器。
 
 ```wang
-let a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
-let b = ft.SnapshotNew(7, 11, 0, 0, 0, 0);
-let pair = ft.InterpolatorNew(a, b, ft.ModeClamp());
+const a = ft.SnapshotNew(7, 10, 0, 0, 0, 0);
+const b = ft.SnapshotNew(7, 11, 0, 0, 0, 0);
+const pair = ft.InterpolatorNew(a, b, ft.ModeClamp());
 a.XQ = 10;
 b.XQ = 30;
-let half = ft.AlphaScale() / 2;
-let held = ft.InterpolateSnap(pair, half);                  // held.XQ == 0
-let live = ft.InterpolatePair(a, b, ft.ModeClamp(), half);  // live.XQ == 20
+const half = ft.AlphaScale() / 2;
+const held = ft.InterpolateSnap(pair, half);                  // held.XQ == 0
+const live = ft.InterpolatePair(a, b, ft.ModeClamp(), half);  // live.XQ == 20
 ```
 
 ## 5. DtPolicy `[implemented]`

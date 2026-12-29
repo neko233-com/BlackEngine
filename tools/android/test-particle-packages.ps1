@@ -6,7 +6,8 @@ param([string]$Bundletool,[ValidateRange(1,4)][int]$Jobs=2)
 $ErrorActionPreference='Stop'
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$PSScriptRoot/build-tooling/bundle.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
+. "$root/tools/wang.ps1"
+$null=Get-Wang
 $embedded=Get-ChildItem "$env:ProgramFiles/Unity/Hub/Editor/*/Editor/Data/PlaybackEngines/AndroidPlayer" -Directory -ErrorAction SilentlyContinue |
     Sort-Object FullName -Descending | Select-Object -First 1 -ExpandProperty FullName
 $Sdk=$env:ANDROID_HOME

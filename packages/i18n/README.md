@@ -16,9 +16,9 @@ import i18n;
 @Version("1")
 
 fn main() {
-    let cat = i18n.CatalogNew("en-US");
+    const cat = i18n.CatalogNew("en-US");
     Assert(i18n.CatalogSet(cat, "en-US", "hi", "Hello \{name\}"));
-    let a = i18n.ArgsNew();
+    const a = i18n.ArgsNew();
     i18n.ArgsSet(a, "name", "Wang");
     AssertEq(i18n.Format(cat, "hi", a), "Hello Wang");
 }
@@ -82,9 +82,9 @@ fn main() {
 不解析 TTF/OTF 二进制；宿主只提供描述符（键、路径/资源引用、字族、脚本、区域、字重、优先级），由引擎端按路径加载。
 
 ```wang
-let book = i18n.FontBookNew();
+const book = i18n.FontBookNew();
 Assert(i18n.FontAdd(book, "cjk-tw", "fonts/tw-cjk.ttf", "TW Han", "Hani", "TW", 500, 1));
-let stack = i18n.FontResolveChar(book, "zh-Hant-TW", "漢");
+const stack = i18n.FontResolveChar(book, "zh-Hant-TW", "漢");
 AssertEq(i18n.FontStackText(stack), "cjk-tw");
 ```
 
@@ -103,11 +103,11 @@ AssertEq(i18n.FontStackText(stack), "cjk-tw");
 字体包热更（原子替换描述符与绑定）：
 
 ```wang
-let v2 = "bind.zh-Hant-TW.Hant = cjk2, latin2\n" +
+const v2 = "bind.zh-Hant-TW.Hant = cjk2, latin2\n" +
          "cjk2 = fonts/c2.ttf ; Han2 ; Hani ; TW ; 500 ; 1\n" +
          "latin2 = fonts/l2.ttf ; Lat2 ; Latn ; TW ; 400 ; 2\n";
-let sum = i18n.Checksum(v2);
-let r = i18n.FontLoadChecked(book, 2, sum, v2);
+const sum = i18n.Checksum(v2);
+const r = i18n.FontLoadChecked(book, 2, sum, v2);
 Assert(r.ok);
 AssertEq(i18n.FontStackText(i18n.FontResolve(book, "zh-Hant-TW", "Hant")), "cjk2,latin2");
 ```
@@ -137,8 +137,8 @@ AssertEq(i18n.FontStackText(i18n.FontResolve(book, "zh-Hant-TW", "Hant")), "cjk2
 macOS 宿主从仓库根目录执行，使用本机 release 编译器。
 
 ```powershell
-. ./scripts/guard.ps1
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $w = Get-Wang
 $test = "packages/i18n/tests/I18n.test.wang"
 Invoke-BeProcess $w @("check","packages/i18n/src/Lib.wang","--ownership") 45

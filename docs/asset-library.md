@@ -44,7 +44,7 @@ import lib;
 @Version("1")
 
 fn main(){
-    let g=lib.Create();
+    const g=lib.Create();
     Assert(lib.Load(g,".","blackengine-ui-presets","minimap"));
     Io.Println(lib.Path(g,"terrain"));
     Io.Println(lib.Path(g,"select"));

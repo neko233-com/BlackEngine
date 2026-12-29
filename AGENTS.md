@@ -4,7 +4,7 @@
 
 **全流程只做增量。先通过本批次全部相关 Headless（无窗口）检查，才允许做必要的视觉验证。** 下方各模块的命令清单按影响范围选用。只有用户本次明确要求全量时才跑全量。
 
-**全链路统一用当前 Wang Release 编译器。** 源码开发默认从 `Get-Wang` 解析兄弟仓 `../wang/target/release/wang[.exe]`，显式 `-WangExe` / `WANG_EXE` 仅用于指定已核验的当前编译器，无效必须失败。禁止自行按 PATH、debug、历史目录、另一个工作树或缺少某个功能自动换编译器。修改 Wang 编译器或内嵌运行时后先在对应宿主增量重建 Release，记录实际二进制 SHA-256，再用同一份跑受影响的 VM、native、WBC 和工具。安装版使用随发行清单校验的编译器，升级时一起重建清单和预编译应用，不用外部覆盖绕过校验。可用 `pwsh -NoProfile -File ./scripts/test-wang-resolver.ps1` 检查选路。
+**源码开发统一使用最新全局 Wang。** `Get-Wang` 按显式 `-WangExe`、`WANG_EXE`、PATH 查找，macOS 也支持 `~/.local/bin/wang`。无效的显式路径必须失败。禁止自动切换到兄弟仓或工程内编译器。安装版使用随发行清单校验的编译器，升级时一起重建清单和预编译应用，不用外部覆盖绕过校验。可用 `pwsh -NoProfile -File ./scripts/test-wang-resolver.ps1` 检查选路。
 
 ## 用户长期规范（2026-12-19）
 
@@ -19,7 +19,7 @@
 
 - **执行矩阵与热更红线**：主干为 `.wang → 解析/类型检查 → typed IR（语义、安全、优化、lowering）→ WBC/WangMeta`，再分 Full AOT、WBC 解释、Hybrid AOT+WBC 三类构建产物；typed IR 保留，WBC 是唯一可分发后端载体，三档共享数值、异常、GC、元数据、泛型和反射语义。开发热重载可使用受信本地 IR/源码与调试状态；线上热更只下发签名 WBC/元数据/资源并校验 target、WBC ABI、布局哈希、证书链和 anti-rollback，禁止 native slab、动态库或 JIT 映像；AOT 只进首发包或商店整包。iOS/iPadOS/macOS 线上热更必须纯解释执行，禁止 `PROT_EXEC`、下载代码 `dlopen` 和 JIT。跨运行时对象只经 `HandleTable`；布局哈希变化拒绝迁移。完整规范见 `../wang/docs/wbc-full-runtime-target.md` 与 `../wang/openspec/changes/reset-wanglib-wbc-v1/`。
 - **版本裁决**：最终产品格式重置为唯一 `wanglib/1 = WBC 全语言二进制包`，目标 magic `WANGWBC1`；旧 `WANGLIB\x01` / `WANGLIB\x02` 仅作迁移期内部实现，闭合后删除。
-- **Wang 语言一定在兄弟目录 `../wang`**：不存在就浅克隆 `git clone --depth 1 https://github.com/neko233-com/wang.git ../wang`（官方库用 `../wang/scripts/sync-libraries.sh` 浅克隆同步）；禁止把语言源码、Rust 编译器或运行时复制/嵌入 BlackEngine。
+- 只有维护语言源码或同步官方库时才需要兄弟目录 `../wang`。禁止把语言源码、Rust 编译器或运行时复制/嵌入 BlackEngine。
 - **持续开发节奏**：不写「强制一小时」。单轮执行不足 10 分钟就继续做到至少 10 分钟；多任务连续推进，不做一个就停；每项须有验收标准和收敛条件。
 
 ## 新游戏语言
@@ -142,16 +142,16 @@ Invoke-BeProcess $w @('build-bin','src/DemoCube.wang','--backend','native','--no
 
 ## Wang 语法雷区（实测，踩过的）
 
-- 无 `const` → 顶层 `let NAME: T = ...;`
+- 固定绑定用 `const`，需要重新赋值时用 `var`，顶层声明同样适用。
 - 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/Png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
-- `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
+- `(expr) as T` 不允许 → 先 `const n = ...; const i = n as int32;`
 - List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
-- `@version("1")` 必须在全部 `import` 之后
+- `@Version("1")` 必须在全部 `import` 之后
 - 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "Png.wang" as png;`
-- **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
+- 共享状态优先使用局部变量和参数显式传递，避免依赖全局单例。
 
 ## 物理与模拟架构规范（2026-12-11）
 

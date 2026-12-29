@@ -7,19 +7,19 @@
 在 `src/tools/` 下引入 `../render/Cinematic.wang`、`../core/Bmath.wang` 并分别命名为 `film` 和 `m`。以下代码使用已有场景 `sc` 与时间轴状态 `state`。
 
 ```wang
-let r=film.create(320,180);
+const r=film.create(320,180);
 r.aspect=2.39;
-let target=m.v3(0.0,1.0,0.0);
-let first=film.key(0,m.v3(-1.0,1.2,6.0),target);
+const target=m.v3(0.0,1.0,0.0);
+const first=film.key(0,m.v3(-1.0,1.2,6.0),target);
 first.focus=2.5;
 first.aperture=1.8;
 Assert(film.add(r,first));
-let push=film.key(1800,m.v3(0.5,1.6,4.0),target);
+const push=film.key(1800,m.v3(0.5,1.6,4.0),target);
 push.focal=42.0;
 push.aperture=2.0;
 push.ev=0.3;
 Assert(film.add(r,push));
-let reverse=film.key(2000,m.v3(1.0,1.5,-4.0),target);
+const reverse=film.key(2000,m.v3(1.0,1.5,-4.0),target);
 reverse.cut=true;
 Assert(film.add(r,reverse));
 if !film.render_timeline(r,sc,state) { Panic(r.error); }

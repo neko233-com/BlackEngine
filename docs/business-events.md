@@ -8,17 +8,17 @@
 
 ```wang
 import "../business/Events.wang" as events;
-@version("1")
+@Version("1")
 
 fn main() {
-    let b=events.bus(16,128,4);
+    const b=events.bus(16,128,4);
     Assert(events.subscribe(b,0,5,10)>0);
     Assert(events.subscribe(b,0,9,11)>0);
-    let ticket=events.publish(b,0,25,"Income");
+    const ticket=events.publish(b,0,25,"Income");
     Assert(ticket>0);
     var balance:int64=0;
     while events.next(b,ticket) {
-        let call=events.current(b);
+        const call=events.current(b);
         var code:int64=0;
         if call.route==10 {balance+=call.value;}
         else if call.route==11 {Io.Println(call.text);}

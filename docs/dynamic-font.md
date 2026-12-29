@@ -10,10 +10,10 @@ import "../src/core/Image.wang" as image;
 @Version("1")
 
 fn main() {
-    let f = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
+    const f = dyn.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");
     Assert(f.valid);
-    let img = image.ImageNew(256, 96);
-    let run = dyn.DynamicFontLayout(f, "A中 你好\nHello 世界", 40, 240);
+    const img = image.ImageNew(256, 96);
+    const run = dyn.DynamicFontLayout(f, "A中 你好\nHello 世界", 40, 240);
     dyn.DynamicFontDrawAt(f, run, 40, img, 4, 4, 16777215);
 }
 ```
@@ -32,10 +32,10 @@ fn main() {
 
 ```wang
 import "../src/ui/FontHotLoader.wang" as store;
-let s = store.FontStoreNew();
+const s = store.FontStoreNew();
 store.FontStoreLoad(s, "sans", "assets/fonts/NotoSansSC-Regular.ttf", 1);
 store.FontStoreLoad(s, "serif", "assets/fonts/NotoSerifSC-Regular.ttf", 1);
-let keys: List<string> = List.New(); keys.Push("serif");
+const keys: List<string> = List.New(); keys.Push("serif");
 store.FontStoreBind(s, "zh-Hant-TW", keys);
 store.FontStoreDrawText(s, "zh-Hant-TW", "A中", 48, img, 4, 4, 0, 16777215);
 ```
@@ -63,8 +63,8 @@ store.FontStoreDrawText(s, "zh-Hant-TW", "A中", 48, img, 4, 4, 0, 16777215);
 ## 4. 验收与边界
 
 ```powershell
-../wang/target/debug/wang test tests/DynamicFont.test.wang -j 1
-../wang/target/debug/wang test tests/DynamicFont.test.wang -j 1 --native
+wang test tests/DynamicFont.test.wang -j 1
+wang test tests/DynamicFont.test.wang -j 1 --native
 ```
 
 - `tests/DynamicFont.test.wang` 9 项、`tests/FontHostWiring.test.wang` 2 项（Player/Editor 宿主接线）：真实 Noto Sans/Serif SC TTF、STIX General OTF (CFF1) 解析与字形映射、清晰抗锯齿与确定性绘制、换行/缺字/tab、区域字体栈、坏/旧/缺文件热更回滚、i18n FontBook→FontStore 组合、GPOS 字距（Noto Sans `AV=-18`/`To=-76`、Noto Serif `AV=-118`、STIX `AV=-83`、布局/像素/Store 对照）、GSUB 连字（Noto Sans `fi=29617`/`ffi=29619`、Noto Serif `fi=29642`/`ffl=29645`、STIX `fi=2302`、换行不连字、glyphId 绘制与 Store 输出一致）、CFF 三次曲线转二次光栅/子程序/CID 路径/PNG 输出；VM 与 native 通过（VM 因解释器光栅较慢，native 约数秒）。

@@ -9,7 +9,7 @@
 |---|---|
 | `src/web/LocalStorage.wang` | 纯 Wang 确定性键值存储门面；显式 `LocalStore` 状态，无全局 |
 | `src/web/WsBridge.wang` | 纯 Wang WebSocket 消息层；显式 `WebSocketState` + 队列，纯 `(state, input)` 转移 |
-| `tests/WebBridge.test.wang` | 7 个 `@test`，解释器 + native 双跑 |
+| `tests/WebBridge.test.wang` | 7 个 `@Test`，解释器 + native 双跑 |
 | `web/bridge.mjs` | Node/浏览器桥接骨架；导出与 Wang 对齐的确定性编解码；无浏览器 SKIP |
 
 **公开 API 全部 PascalCase**（Java/C# 风格），内部实现保留 snake_case 辅助函数：
@@ -30,7 +30,7 @@
 
 ## 2. 设计边界
 
-- **无全局状态**：`LocalStore` / `WebSocketState` 由调用方持有并显式传入；不依赖 `let` 全局
+- **无全局状态**：`LocalStore` / `WebSocketState` 由调用方持有并显式传入；不依赖 `const` 全局
   持有的可变对象（AOT 下不跨调用持久化）。
 - **确定性**：不读墙钟、不用随机源；重连是**显式调用** `WebSocketReconnect`，无自动定时器与
   隐式退避。`attempts` 只计显式尝试次数。
@@ -57,7 +57,8 @@
 `C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`。
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\web\LocalStorage.wang
 & $w check src\web\WsBridge.wang
 & $w test tests\WebBridge.test.wang -j 1

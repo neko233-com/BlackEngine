@@ -12,7 +12,7 @@
 下面使用 `renderer` 表示已创建的实例。`window` 须属于同一当前上下文。`gui.begin_mesh(window)` 会加载默认投影。使用项目相机时，在它返回后设置投影和模型视图矩阵，最后将矩阵模式切回 `GL_MODELVIEW`。
 
 ```wang
-let slot=renderer.Stage(actor.pose);
+const slot=renderer.Stage(actor.pose);
 Assert(slot>0);
 gui.begin_mesh(window);
 // 在此设置项目相机。矩阵调用顺序见 RendererProbe.wang。

@@ -10,7 +10,7 @@
 import "src/render/AutoGi.wang" as gi;
 
 fn BakeRoom(sc: scene.Scene) -> gi.AutoGiVolume {
-    let cfg = gi.AutoGiConfigDefault();
+    const cfg = gi.AutoGiConfigDefault();
     cfg.enabled = true;          // 显式开启
     cfg.spacing = 1.0;           // 探针间距，按 max_probes 自动退化
     cfg.max_probes = 128;
@@ -23,7 +23,7 @@ fn BakeRoom(sc: scene.Scene) -> gi.AutoGiVolume {
     cfg.lightmap_dilate = 1;
     cfg.sky_color = image.PackRgb(96, 112, 140);
     cfg.night_sky_color = image.PackRgb(10, 14, 32);
-    let v = gi.AutoGiBake(sc, cfg);
+    const v = gi.AutoGiBake(sc, cfg);
     Assert(v.ok);
     return v;
 }
@@ -34,13 +34,13 @@ fn BakeRoom(sc: scene.Scene) -> gi.AutoGiVolume {
 ## 查询
 
 ```wang
-let day = gi.AutoGiSample(v, x, y, z, nx, ny, nz, 0.0);   // t=0 白天
-let night = gi.AutoGiSample(v, x, y, z, nx, ny, nz, 1.0); // t=1 夜晚
-let shaded = gi.AutoGiShade(v, x, y, z, nx, ny, nz, albedo, 0.5);
-let refl = gi.AutoGiReflection(v, x, y, z, dx, dy, dz, 0.5); // 需要 cfg.reflections = true
-let cube = gi.AutoGiReflectionCubemap(v, x, y, z, 0.5);      // 六向，未开启返回空表
-let shadow = gi.AutoGiShadowFactor(v, x, y, z, nx, ny, nz);   // 0 阴影 / 255 直射 / -1 拒绝
-let lm = gi.AutoGiLightmapSample(v, chart, x, y, z, 0.5);    // 自动 lightmap 图集采样
+const day = gi.AutoGiSample(v, x, y, z, nx, ny, nz, 0.0);   // t=0 白天
+const night = gi.AutoGiSample(v, x, y, z, nx, ny, nz, 1.0); // t=1 夜晚
+const shaded = gi.AutoGiShade(v, x, y, z, nx, ny, nz, albedo, 0.5);
+const refl = gi.AutoGiReflection(v, x, y, z, dx, dy, dz, 0.5); // 需要 cfg.reflections = true
+const cube = gi.AutoGiReflectionCubemap(v, x, y, z, 0.5);      // 六向，未开启返回空表
+const shadow = gi.AutoGiShadowFactor(v, x, y, z, nx, ny, nz);   // 0 阴影 / 255 直射 / -1 拒绝
+const lm = gi.AutoGiLightmapSample(v, chart, x, y, z, 0.5);    // 自动 lightmap 图集采样
 ```
 
 - `AutoGiSample` 返回线性 RGB24；越界、零法线、时间参数越界、无可见角点返回 `-1`。
@@ -70,7 +70,7 @@ let lm = gi.AutoGiLightmapSample(v, chart, x, y, z, 0.5);    // 自动 lightmap 
 
 ```wang
 // 渲染管线：默认 RenderScene 不变；显式使用 GI 时调用 RenderSceneGi
-let ok = pipeline.RenderSceneGi(sc, cam, img, pipeline.RenderStatsNew(), volume, 0.0);
+const ok = pipeline.RenderSceneGi(sc, cam, img, pipeline.RenderStatsNew(), volume, 0.0);
 // 分带截图：pipeline.RenderBandGi(sc, cam, band, stats, fullHeight, offsetY, volume, t)
 
 // Player：默认关闭；开启后帧内容变化，关闭后恢复默认帧哈希

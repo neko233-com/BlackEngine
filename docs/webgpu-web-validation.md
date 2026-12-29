@@ -39,7 +39,8 @@ node web/verify-post-reload.mjs $profileId
 实测复现（需要下文的 Web 工具链与 Edge、playwright-core；已有同名干净 1.0.0 build 1 工程时跳过创建）：
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project "$pwd/build/garden" -ApplicationId com.neko233.samples.garden
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project "$pwd/build/islands" -ApplicationId com.neko233.samples.islands
 pwsh -NoProfile -File web/verify-identity.ps1
@@ -58,7 +59,8 @@ BEP1 回归使用 `web/identity-feeds.ps1` 调用真实发布脚本，以同一�
 使用上节的两份未改工程 `build/garden-v2`、`build/islands`（均为 1920×1080、speed=1、palette=0）。需下文 Emscripten 工具链、本机 Edge、Node 及可解析的 `playwright-core`。从引擎仓根目录运行：
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File web/frame-budget.ps1
 pwsh -NoProfile -File web/frame-budget.ps1 -Frames 7200 -Warmup 240
 ```
@@ -92,7 +94,8 @@ Edge 158.0.4370.61，NVIDIA Blackwell 非回退适配器。基线使用 `../wang
 这是一条**只面向可信本地工程**的开发流程，区别于下节的签名资源热更。需要 WebGPU、Wang release CLI、Emscripten、Node 和 pwsh 7.5+（工具链安装见下文）。普通 `tools/player.ps1 web` 的项目包没有开发栏、候选加载器和快照 ABI；不向已部署版本发布代码。
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File web/build-reload.ps1 -Project build/islands -Profile islands-dev -Generation 0
 node web/serve-reload.mjs islands-dev
 ```
@@ -135,7 +138,8 @@ pwsh -NoProfile -File web/build-reload.ps1 -Project build/islands -Profile islan
 复现用上节升级版 `build/garden-v2` 和 `build/islands`，两个模板均为默认 speed=1、palette=0，需官方工程 ID、Edge、playwright-core 及下文工具链：
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/player.ps1 web -Project build/garden-v2
 pwsh -NoProfile -File tools/player.ps1 web -Project build/islands
 $proof=New-Item -ItemType Directory ("build/web/tuning-"+[guid]::NewGuid().ToString("N"))
@@ -161,7 +165,8 @@ node --test web/*.test.mjs
 需要同下文的 Wang、Emscripten、Node、Edge 与 playwright-core。对可信工程执行，已有工程跳过 Create。
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo2d -ScenePreset gameplay -Project "$pwd/build/game2d"
 pwsh -NoProfile -File tools/player.ps1 web -Project build/game2d
 $id2 = (& ./tools/player-identity.ps1 -Project build/game2d).applicationId
@@ -184,7 +189,8 @@ node web/verify-browser.mjs "dist/projects/$id2/web" build/web/sprites build/gam
 pwsh -NoProfile -File web/setup-emsdk.ps1
 # 目标目录必须不存在；已有工程跳过这行
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project "$pwd/build/game3d"
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/player.ps1 web -Project build/game3d
 $id3 = (& ./tools/player-identity.ps1 -Project build/game3d).applicationId
 node web/verify-player.mjs "dist/projects/$id3/web"
@@ -505,7 +511,8 @@ exit=1
 ## 6. 复现步骤
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 $out = "$env:TEMP\opencode\be-webgpu-validate"
 
 & $w run src\webgpu\WebgpuProbe.wang                       # 看清单

@@ -49,12 +49,12 @@ if ($TweenMatrix) {
     matrix: List<damage.Binding>;
     state: game.GameState;
 '@).Replace('    return new Session { damageText:',@'
-    let matrix: List<damage.Binding> = List.New();
+    const matrix: List<damage.Binding> = List.New();
     var kind: int64 = 0;
     while (kind < 7) {
-        let m = damage.create();
+        const m = damage.create();
         font.configure(m.pool, kind, 100);
-        let col = kind % 4;
+        const col = kind % 4;
         var x = 20.0 + 40.0 * (col as float64);
         var y = 40.0;
         if (kind >= 4) { x += 20.0; y = 75.0; }
@@ -70,11 +70,11 @@ if ($TweenMatrix) {
 '@).Replace('    hud(p);',@'
     p.batch.Clear();
     draw(p, 0, 80.0, 45.0, 160.0, 90.0, INK, 1.0, 0.0);
-    let names = ["RISE", "PUNCH", "ARC", "BOUNCE", "WAVE", "SHAKE", "BURST"];
+    const names = ["RISE", "PUNCH", "ARC", "BOUNCE", "WAVE", "SHAKE", "BURST"];
     var k: int32 = 0;
     while (k < 7) {
-        let m = p.matrix.Get(k);
-        let anchor = m.pool.slots.Get(0);
+        const m = p.matrix.Get(k);
+        const anchor = m.pool.slots.Get(0);
         label(p, names.Get(k), anchor.x, anchor.y + 1.5, 3.0, WHITE);
         p.DrawNumbers(m, 0.0, 0.0);
         k += 1;
@@ -82,8 +82,8 @@ if ($TweenMatrix) {
 '@)
     if ($BattleMatrix) {
         $body=$body.Replace('damage.hit(m, x, y, 233);',@'
-let styles = [10, 11, 10, 13, 14, 16, 22];
-        let style = styles.Get(kind as int32) as int64;
+const styles = [10, 11, 10, 13, 14, 16, 22];
+        const style = styles.Get(kind as int32) as int64;
         if (kind == 3) { numbers.Heal(m, x, y, 233); }
         else if (kind == 5) { numbers.CreateBattleNumText(m, x, y, style, "-233", 0, 233, false); }
         else { numbers.CreateBattleNum(m, x, y, style, 233, 0, 233, kind == 2); }

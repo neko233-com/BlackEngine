@@ -11,7 +11,7 @@ pwsh -NoProfile -File ./tools/be.ps1 unit tab_strip:drag_scroll docktree:group_m
 
 ## 选择 Wang 编译器
 
-源码树中的命令通过 [Get-Wang](../scripts/guard.ps1) 选择同一份编译器。支持显式参数的入口先用本次的 `-Wang` 或 `-WangExe`，其次取 `WANG_EXE`，最后只找同级仓的 `../wang/target/release/wang`，Windows 使用 `wang.exe`。显式路径无效或缺少 Release 时直接报错。不会搜索 PATH、debug、其他工作区或历史的 `build/toolchain`。需要检查 C++ 导出能力的入口仍用 `-CppEmitter`，在同一份编译器上探测能力。
+源码树中的命令通过 [Get-Wang](../scripts/guard.ps1) 选择同一份编译器。支持显式参数的入口优先使用本次的 `-Wang` 或 `-WangExe`，其次取 `WANG_EXE`，未指定时从 PATH 的绝对目录查找最新全局 Wang。macOS 也支持 `~/.local/bin/wang`。显式路径无效时直接报错，不自动切换到兄弟仓或工程内的编译器。
 
 安装版按[随包清单](bootstrap.md)核验用户目录中的编译器与 GUI，外部参数和环境变量都不能替换它。校验失败时检查安装内容。开发版的 Release 路径本身不能证明源码版本，复现实验时请记录实际文件的 SHA-256。
 

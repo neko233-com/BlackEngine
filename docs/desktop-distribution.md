@@ -34,7 +34,7 @@ pwsh -NoProfile -File ./tools/desktop-distribution.ps1 -Action Stage -Profile Fu
 pwsh -NoProfile -File ./tools/desktop-distribution.ps1 -Action Verify -Profile Full -WithModel -WithDownloader -Out ../BlackEngine-stage
 ```
 
-Stage 需要已验证的 GUI Git 缓存和匹配的 Wang 原生编译器。源码树优先采用显式 `-WangExe`，其次为 `WANG_EXE`，最后只查同级 `../wang/target/release/wang`，Windows 使用 `wang.exe`。指定文件失效或默认 Release 缺失时停止，不自动换用其他编译器。下层 `bootstrap.ps1 -Action Stage` 要求显式 `-Wang`。安装版按[随包清单](bootstrap.md)校验和选择工具链。
+Stage 需要已验证的 GUI Git 缓存和匹配的 Wang 原生编译器。源码树优先采用显式 `-WangExe`，其次为 `WANG_EXE`，默认使用 PATH 上的全局 Wang。指定文件失效或缺少编译器时停止，不自动换用其他编译器。下层 `bootstrap.ps1 -Action Stage` 要求显式 `-Wang`。安装版按[随包清单](bootstrap.md)校验和选择工具链。
 
 在与仓库同卷的现有父目录下选择全新目标目录。先在私有临时目录生成文件，再核对暂存前后的编译器和随包副本。三者的 SHA-256 必须一致才会整体移动到目标目录。如果构建期间编译器变化，待编译器稳定后重试。生成目录不会执行系统安装或创建玩家发行包。
 

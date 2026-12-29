@@ -4,6 +4,8 @@
 # DXC (HLSL 6/DXIL), iOS Simulator Swift BEM3, Android emulator C++ BEM3.
 $ErrorActionPreference = 'Stop'
 $root = Split-Path -Parent $PSScriptRoot
+. "$PSScriptRoot/wang.ps1"
+$compiler=Get-Wang
 Push-Location $root
 try {
     $dev = '/Applications/Xcode.app/Contents/Developer'
@@ -11,7 +13,7 @@ try {
     $env:DEVELOPER_DIR = $dev
     $out = 'build/native-kernels'
     if (Test-Path -LiteralPath $out) { Remove-Item -LiteralPath $out -Recurse -Force }
-    $null = & "$root/../wang/target/release/wang" run src/tools/NativeGpuKernelTool.wang -- $out 2>&1
+    $null = & $compiler run src/tools/NativeGpuKernelTool.wang -- $out 2>&1
     $metal = xcrun -sdk macosx metal --version 2>&1 | Select-Object -First 1
     $msl = 0
     foreach ($f in @(Get-ChildItem -LiteralPath $out -Filter '*_msl.*' | Where-Object { $_.Extension -eq '.metal' })) {

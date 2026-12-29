@@ -14,11 +14,11 @@ import shader_graph;
 @Version("1")
 
 fn Main() {
-    let g = shader_graph.Compile(shader_graph.Rim());
+    const g = shader_graph.Compile(shader_graph.Rim());
     Assert(g.ok);
-    let wgsl = g.Wgsl();
-    let glsl = g.Glsl();
-    let msl = g.Msl();
+    const wgsl = g.Wgsl();
+    const glsl = g.Glsl();
+    const msl = g.Msl();
     Assert(wgsl.ok && glsl.ok && msl.ok);
 }
 ```

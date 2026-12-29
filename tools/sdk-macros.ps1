@@ -243,7 +243,7 @@ try {
     $lines.Add("pub fn Canonical() -> string { return `"$canonicalText`"; }")
     $lines.Add('')
     $lines.Add('pub fn Enabled() -> List<string> {')
-    $lines.Add('    let names: List<string> = List.New();')
+    $lines.Add('    const names: List<string> = List.New();')
     foreach ($name in $selected) { $lines.Add("    names.Push(`"$name`");") }
     $lines.Add('    return names;')
     $lines.Add('}')
@@ -254,7 +254,7 @@ try {
     $lines.Add('}')
     $lines.Add('')
     $lines.Add('pub fn Has(name: string) -> bool {')
-    $lines.Add('    let bit: int64 = BitOf(name);')
+    $lines.Add('    const bit: int64 = BitOf(name);')
     $lines.Add('    if (bit <= 0) { return false; }')
     $lines.Add('    return (Mask() % (bit * 2)) >= bit;')
     $lines.Add('}')

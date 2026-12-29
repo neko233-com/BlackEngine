@@ -88,7 +88,7 @@ pwsh -NoProfile -File ./tools/be.ps1 goals pending
 
 ### 开发环境
 
-从源码构建时，使用 pwsh 7.7+ 和同级 `../wang/target/release/` 下的当前 Wang 编译器。首次使用或缺少 GUI 缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [编辑器锁文件](editor/wang.lock) 指定的 wang-gui 源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
+从源码构建时，使用 pwsh 7.7+ 和PATH 上的最新全局 Wang 编译器。首次使用或缺少 GUI 缓存时，从仓库根目录运行 `pwsh -NoProfile -File tools/prepare-gui.ps1`，准备 [编辑器锁文件](editor/wang.lock) 指定的 wang-gui 源码和编辑器字体。日常构建只核验本地缓存。运行 `pwsh -NoProfile -File ./tools/be.ps1 build-all` 联合编译，再运行 `pwsh -NoProfile -File ./tools/be.ps1 editor` 选择工程。开发检查无需安装。详见[工作区指南](docs/unified-editor.md)。
 
 ## Player 构建（pwsh 7.7+）
 
@@ -127,7 +127,7 @@ pwsh -NoProfile -File ./tools/be.ps1 update check
 使用 [Layout 文件](editor/docs/layout-groups.md#跨项目使用同一套工作区)共享当前工作区，保留个人快照。用 `pwsh -NoProfile -File ./tools/be.ps1 cui layout FILE.bel matrix` 在隔离的 2D 与 3D 工程检查布局，查看[逐帧证据和复验方法](editor/docs/layout-replay.md#复用关键帧布局)。
 
 旧版 GDI 工作台保留在 `sandbox` 命令下，F1 和 F2 切换工作台与后台布局。生产编辑器入口为 `editor` 或 `studio`。
-通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
+源码开发默认使用 PATH 上的最新全局 Wang。显式指定的 `WANG_EXE` 必须有效。macOS 也可使用 `~/.local/bin/wang`。
 
 ## 关联独立仓库（Unity UPM 风格可选包）
 
@@ -151,7 +151,7 @@ pwsh -NoProfile -File ./tools/be.ps1 sdk ensure SDK_TAPTAP   # 单个包
 | `SDK_TEAMVOICE` | `../BlackEngine-TeamVoice` | `https://github.com/neko233-com/BlackEngine-TeamVoice.git` |
 | `SDK_TENCENT` | `../BlackEngine-SDK-Tencent` | `https://github.com/neko233-com/BlackEngine-SDK-Tencent.git` |
 
-详见[可选 SDK 宏系统](docs/sdk-macros.md)、[TapTap 小游戏](docs/taptap-minigame.md)与[TeamVoice](docs/team-voice.md)。语言编译器按 `Get-Wang` 解析（安装版 / `WANG_EXE` / `../wang/target/release`），官方 Wang 库由 `be libraries` 从当前编译器位置解析，不假设固定兄弟路径；独立 GUI 库 `../wang-gui` 按标签/锁文件解析。
+详见[可选 SDK 宏系统](docs/sdk-macros.md)、[TapTap 小游戏](docs/taptap-minigame.md)与[TeamVoice](docs/team-voice.md)。语言编译器按 `Get-Wang` 解析（安装版 / `WANG_EXE` / 全局 PATH），官方 Wang 库由 `be libraries` 从当前编译器位置解析，不假设固定兄弟路径；独立 GUI 库 `../wang-gui` 按标签/锁文件解析。
 
 ## 可选游戏 / 平台框架包
 

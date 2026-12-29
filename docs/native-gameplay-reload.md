@@ -9,7 +9,8 @@ Android 另有[离线 A/B 预览](android-code-preview.md)，手动切换 APK �
 在同级 BlackEngine-Editor 中打开官方 GPU 实战模板，保存场景及游戏设置。点击「代码热更」，检查工程后点击右下「信任并启动本次预览」。Esc 取消；停止后下次要重新确认。也可从引擎根目录运行（PowerShell 7.5、Wang release、MSVC x64）：
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 # 仅在创建新工程时执行第一条，目标目录不能已存在
 pwsh -NoProfile -File tools/templates.ps1 -Action Create -Id demo3d -ScenePreset gameplay -Project build/my-islands
 pwsh -NoProfile -File tools/live-graph.ps1 -Project build/my-islands -Launch -WatchCode
@@ -47,7 +48,8 @@ pwsh -NoProfile -File tools/test-game-snapshot.ps1
 已有工程先按[项目框架](project-framework.md)安装。也可以用以下命令创建一次性示例。Windows 编辑器中选择 **Code Live** 并确认信任，或从 BlackEngine 根目录执行：
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $p="build/controls-$([guid]::NewGuid().ToString('N'))"
 pwsh -NoProfile -File tools/new-framework-game.ps1 -Project $p -Template demo3d
 pwsh -NoProfile -File tools/live-graph.ps1 -Project $p -Launch -WatchCode -GraphicsBackend d3d12

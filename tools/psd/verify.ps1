@@ -22,17 +22,17 @@ import fs;
 @Version("1")
 @Test
 fn consume_real_psd() {
-    let doc = psd.Load("$dir/cooked");
+    const doc = psd.Load("$dir/cooked");
     AssertEq(doc.error, "");
     AssertEq(doc.layers.Len(), 3);
-    let sc = scene.SceneNew();
-    let mgr = assets.ManagerNew();
-    let inst = pref.PrefabInstantiate(doc.prefab, sc, mgr, 200);
+    const sc = scene.SceneNew();
+    const mgr = assets.ManagerNew();
+    const inst = pref.PrefabInstantiate(doc.prefab, sc, mgr, 200);
     AssertEq(inst.entries.Len(), 2);
     AssertEq(sc.entities.Get(1 as int32).name, "按钮 改");
     Assert(!sc.entities.Get(1 as int32).visible);
     Assert(fs.exists(pref.PrefabAsset(doc.prefab, 55)));
-    let raw = psd.Load("$dir/raw");
+    const raw = psd.Load("$dir/raw");
     AssertEq(raw.error, "");
     AssertEq(raw.layers.Get(0 as int32).name, "RGB");
     Assert(raw.layers.Get(0 as int32).id > 4294967295);

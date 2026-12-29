@@ -24,14 +24,14 @@ import "src/SkinPose.wang" as animation;
 @Version("1")
 
 fn Preview(data:bytes) {
-    let asset=glb.Read(data);
+    const asset=glb.Read(data);
     if (!asset.ok) { Io.Println(asset.error); return; }
-    let pose=animation.TryNew(asset);
+    const pose=animation.TryNew(asset);
     if (!pose.ok) { Io.Println(pose.error); return; }
     if (!pose.Sample(asset,0,0.125,1.0)) { return; }
     pose.Hold();
     if (!pose.Sample(asset,-1,0.0,0.5)) { return; }
-    let x=pose.Coordinate(asset,0,0);
+    const x=pose.Coordinate(asset,0,0);
     Io.Println("first vertex x={x}");
 }
 ```

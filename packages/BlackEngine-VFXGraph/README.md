@@ -19,9 +19,9 @@ import graph;
 
 @Test
 fn Hit(){
-    let edit=graph.Edit(graph.Sparks(),2,"count",20);
+    const edit=graph.Edit(graph.Sparks(),2,"count",20);
     Assert(edit.ok);
-    let effect=graph.Read(edit.text);
+    const effect=graph.Read(edit.text);
     Assert(effect.ok && effect.Send("Hit",1,1,0,0,0));
     Assert(effect.Step(12) && effect.Draw(1000));
     AssertEq(effect.Active(),20);

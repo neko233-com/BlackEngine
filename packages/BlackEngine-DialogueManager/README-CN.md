@@ -76,22 +76,22 @@ import dm;
 @Version("1")
 
 pub fn Example(scriptText: string) {
-    let mgr = dm.New(scriptText);
+    const mgr = dm.New(scriptText);
     if (dm.LastError(mgr) != "") { return; }
     dm.SetLocale(mgr, "zh");
     dm.Start(mgr, "");
     dm.Step(mgr, 0.25);              // dt_seconds 打字机，无墙钟与随机数
-    let shown: string = dm.VisibleText(mgr);
-    let speaker: string = dm.SpeakerName(mgr, dm.CurrentLine(mgr).Speaker);
+    const shown: string = dm.VisibleText(mgr);
+    const speaker: string = dm.SpeakerName(mgr, dm.CurrentLine(mgr).Speaker);
     dm.CompleteTyping(mgr);
     if (dm.CurrentChoicesCount(mgr) > 0) {
         dm.Choose(mgr, 0);
     } else {
         dm.Advance(mgr);
     }
-    let events = dm.DrainEvents(mgr);
-    let commands: List<string> = dm.DrainCommands(mgr);
-    let save: string = dm.Snapshot(mgr);
+    const events = dm.DrainEvents(mgr);
+    const commands: List<string> = dm.DrainCommands(mgr);
+    const save: string = dm.Snapshot(mgr);
     dm.Restore(mgr, save);
 }
 ```

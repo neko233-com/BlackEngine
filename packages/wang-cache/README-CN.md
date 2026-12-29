@@ -21,7 +21,7 @@ cache = { git = "https://github.com/neko233-com/wang-cache", tag = "v0.1.0" }
 import cache;
 
 fn main() {
-    let c = cache.new_cache();
+    const c = cache.new_cache();
     c.set("player:1", "Neko", 60000);
     io.println(c.get("player:1"));
     io.println(c.size());

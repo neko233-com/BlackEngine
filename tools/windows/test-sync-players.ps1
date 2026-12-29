@@ -31,7 +31,7 @@ if ($Particles) {
 import "src/particles/PlayerEmitter.wang" as emitter;
 @Version("1")
 fn main() {
-    let e = emitter.Create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
+    const e = emitter.Create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
     Io.Println(emitter.Hash(e));
     var i: int64 = 0;
     while (i < 512) {

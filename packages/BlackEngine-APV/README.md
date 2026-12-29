@@ -8,7 +8,7 @@
 import "src/ProbeVolume.wang" as apv;
 
 fn Room() -> apv.Volume {
-    let v=apv.New();
+    const v=apv.New();
     Assert(v.Bounds(0.0,0.0,0.0,8.0,8.0,8.0));
     Assert(v.Sky(0x353749,0x080c17));
     Assert(v.Box(3.9,0.0,0.0,4.1,8.0,8.0));

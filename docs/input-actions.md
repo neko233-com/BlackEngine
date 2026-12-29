@@ -7,12 +7,12 @@
 原先先建 `MapNew("game")`，再将实例传给 `RouterPush(router, map)` 的代码需要调整。现在先调用 `RouterPush(router, "game")`，路由器创建并持有动作表，返回该表在路由器中的索引。用 `router.maps.Get(mapSlot)` 取得活动实例，再配置绑定。单独使用的动作表仍可通过 `MapNew` 创建。
 
 ```wang
-let router = input.RouterNew();
-let mapSlot = input.RouterPush(router, "game");
-let map = router.maps.Get(mapSlot);
-let binding = input.BindKey("J");
-let slot = input.MapBind(map, "attack", binding);
-let changed = input.MapSetBindingScale(map, "attack", slot, 0.75);
+const router = input.RouterNew();
+const mapSlot = input.RouterPush(router, "game");
+const map = router.maps.Get(mapSlot);
+const binding = input.BindKey("J");
+const slot = input.MapBind(map, "attack", binding);
+const changed = input.MapSetBindingScale(map, "attack", slot, 0.75);
 ```
 
 `MapBind` 复制绑定配置，返回该动作内的绑定索引。注册后修改原始 `binding.scale` 不再影响已注册的绑定。请保存动作表、动作名和绑定索引，调用 `MapSetBindingScale` 更新倍率。下次 `RouterUpdate` 收到按下的 J 时，`RouterValue(router, "attack")` 返回 `0.75`。动作不存在或索引越界时，更新返回 `false` 且不修改动作表。

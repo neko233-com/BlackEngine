@@ -43,7 +43,8 @@ pwsh -NoProfile -File ./examples/ChronoArena/run.ps1 -Mode shared
 ```powershell
 . ./scripts/guard.ps1
 . ./tools/resolve-gui.ps1
-$w = (Resolve-Path ../wang/target/release/wang).Path
+. ./tools/wang.ps1
+$w = Get-Wang
 $sample = (Resolve-Path ./examples/ChronoArena).Path
 $oldHome = $env:WANG_HOME
 try {

@@ -33,27 +33,27 @@
 import "../src/lib/NetSync.wang" as net;
 
 // 启动：一次
-let cfg = net.ConfigNew(net.ModeFrameSync(), 60, 1, 0, 0, net.TransportLocalDuplex());
-let init = net.HostInitNew(cfg, 7, 2);   // protocol version=7, 2 clients
+const cfg = net.ConfigNew(net.ModeFrameSync(), 60, 1, 0, 0, net.TransportLocalDuplex());
+const init = net.HostInitNew(cfg, 7, 2);   // protocol version=7, 2 clients
 Assert(init.Ok);
-let host = init.Host;
-let stream = net.FrameSyncNew(2);
-let tx = net.TransportNew(net.TransportLocalDuplex(), 1, 2);
-let rx = net.TransportNew(net.TransportLocalDuplex(), 2, 1);
-let clients: List<int64> = List.New();   // 稳定 id 顺序：0,1
+const host = init.Host;
+const stream = net.FrameSyncNew(2);
+const tx = net.TransportNew(net.TransportLocalDuplex(), 1, 2);
+const rx = net.TransportNew(net.TransportLocalDuplex(), 2, 1);
+const clients: List<int64> = List.New();   // 稳定 id 顺序：0,1
 clients.Push(0);
 clients.Push(1);
 
 // 每 tick：玩法模拟代码不变，只做 (a) 提交输入 + (b) 应用 tick
-let f = net.InputNew(client_id, seq, submission_tick, 7, bits, axis_x, axis_y);
+const f = net.InputNew(client_id, seq, submission_tick, 7, bits, axis_x, axis_y);
 Assert(net.HostSubmitInput(host, f).Ok);
 net.FrameSyncSubmit(stream, f);                                   // 或来自 TransportRecv
 net.TransportSend(tx, 2, net.PacketInput(), net.InputEncode(f));
 net.TransportPump(tx, rx);
 
-let c = net.FrameSyncCollect(stream, tick, cfg.InputDelay, clients);
+const c = net.FrameSyncCollect(stream, tick, cfg.InputDelay, clients);
 net.HostNoteRetransmits(host, tick, c.Missing);                   // 缺口 -> 重传请求 id
-let r = net.HostStep(host, tick, c.Frames);                       // 唯一 tick 应用点
+const r = net.HostStep(host, tick, c.Frames);                       // 唯一 tick 应用点
 Assert(r.Ok);
 Assert(net.HostCheckFrameHash(host, tick, remote_hash).Ok);       // 不一致 -> 事件 + 错误
 ```
@@ -61,10 +61,10 @@ Assert(net.HostCheckFrameHash(host, tick, remote_hash).Ok);       // 不一致 -
 状态同步换配置即可，玩法侧不再提交输入：
 
 ```wang
-let cfg = net.ConfigNew(net.ModeStateSync(), 60, 0, 5, 2, net.TransportLocalDuplex());
-let snap = net.SnapshotNew(7, tick, fixed_point_values);   // int64 Q blob
+const cfg = net.ConfigNew(net.ModeStateSync(), 60, 0, 5, 2, net.TransportLocalDuplex());
+const snap = net.SnapshotNew(7, tick, fixed_point_values);   // int64 Q blob
 Assert(net.HostSnapshotPush(host, snap).Ok);
-let view = net.HostStateAt(host, tick - cfg.InterpDelay);  // 渲染插值，不喂物理 Step
+const view = net.HostStateAt(host, tick - cfg.InterpDelay);  // 渲染插值，不喂物理 Step
 Assert(view.Tick >= 0);
 ```
 

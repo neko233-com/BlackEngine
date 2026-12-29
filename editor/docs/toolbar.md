@@ -80,8 +80,8 @@ ui.Item("links","assets","neutral","Project","Project assets","项目资源");
 ## 验证
 
 ```powershell
-../wang/target/release/wang.exe test tests/Toolbar.test.wang -j 1
-../wang/target/release/wang.exe test tests/Toolbar.test.wang --native -j 1
+wang test tests/Toolbar.test.wang -j 1
+wang test tests/Toolbar.test.wang --native -j 1
 pwsh -NoProfile -File tests/view_tools.ps1
 
 # 以下验证会打开窗口，仅在允许前台测试时运行。

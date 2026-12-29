@@ -64,7 +64,7 @@ try {
     Assert-BeIdeArguments @('vscode',$fixture,$script,$recorder,'12','5') @('--goto',"${doc}:12:5")
     Assert-BeIdeArguments @('openidea',$fixture,$script,$ideaRecorder) @('--line','1','--column','1',$doc)
     # Use a real failing check, with one supplementary character before the error.
-    $broken="fn main(){`n    let star=`"🌟`"; MissingName();`n}"
+    $broken="fn main(){`n    const star=`"🌟`"; MissingName();`n}"
     [IO.File]::WriteAllText($doc,$broken)
     $report=Join-Path $fixture '错误 report.json'
     $log=[Collections.Generic.List[string]]::new()
@@ -78,13 +78,13 @@ try {
     }
     $diagnosis=$log[0] | ConvertFrom-Json -AsHashtable
     if (!$badCheck -or $diagnosis.format -cne 'wang-check/1' -or $diagnosis.ok -or
-        $diagnosis.diagnostics[0].line -ne 2 -or $diagnosis.diagnostics[0].column -ne 19) {
+        $diagnosis.diagnostics[0].line -ne 2 -or $diagnosis.diagnostics[0].column -ne 21) {
         throw 'Unexpected Wang error location'
     }
     [IO.File]::WriteAllText($report,$log[0])
     $jump=@('vscode',$fixture,$script,$recorder,'--diagnostic','错误 report.json')
-    Assert-BeIdeArguments $jump @('--goto',"${doc}:2:20")
-    Assert-BeIdeArguments @('openidea',$fixture,$script,$ideaRecorder,'--diagnostic','错误 report.json','1') @('--line','2','--column','19',$doc)
+    Assert-BeIdeArguments $jump @('--goto',"${doc}:2:22")
+    Assert-BeIdeArguments @('openidea',$fixture,$script,$ideaRecorder,'--diagnostic','错误 report.json','1') @('--line','2','--column','21',$doc)
     Assert-BeIdeRejected (@('open')+$jump+@('2'))
     Assert-BeIdeRejected @('open','tasks',$fixture,$script,$recorder)
     Assert-BeIdeRejected @('open','vscode',$fixture,$script,$recorder,'--diagnostic','../错误 report.json')

@@ -20,12 +20,12 @@ pwsh -NoProfile -File ./tools/test-shader2d.ps1 -Outline 2 -Flash 132 -Dissolve 
 ```wang
 import gui;
 import fx;
-@version("1")
+@Version("1")
 
 fn example(v:gui.Ui,t:gui.Texture){
-    let s=fx.create(v);
+    const s=fx.create(v);
     if(s.error!=""){Io.Println(s.error);return;}
-    let o=fx.options();
+    const o=fx.options();
     o.outline=1;
     o.outlineColor=0xa4ffde;
     o.flash=96;

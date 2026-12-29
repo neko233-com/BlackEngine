@@ -6,10 +6,10 @@
 
 ```powershell
 # 仓库任意本地包
-../wang/target/debug/wang package-graph . --json
-../wang/target/debug/wang package-graph packages/i18n --json
-../wang/target/debug/wang package-graph . --json --portable
-../wang/target/debug/wang package-graph . --json --declarations
+wang package-graph . --json
+wang package-graph packages/i18n --json
+wang package-graph . --json --portable
+wang package-graph . --json --declarations
 ```
 
 - `--json`：紧凑单行输出，否则 pretty JSON。

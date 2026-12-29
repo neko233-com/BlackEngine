@@ -11,7 +11,7 @@ import "src/RenderGraph.wang" as graph;
 @Version("1")
 
 fn Build()->graph.Plan{
-    let g=graph.New();
+    const g=graph.New();
     Assert(g.Import("source","rgba8",16,8));
     Assert(g.Target("color","rgba8",16,8));
     Assert(g.Pass("Present",true));
@@ -19,7 +19,7 @@ fn Build()->graph.Plan{
     Assert(g.Pass("Shade",false));
     Assert(g.Read("Shade","source"));
     Assert(g.Write("Shade","color"));
-    let plan=graph.Compile(g,512);
+    const plan=graph.Compile(g,512);
     Assert(plan.ok && plan.order.Join(",")=="Shade,Present");
     return plan;
 }

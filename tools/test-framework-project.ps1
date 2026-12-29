@@ -42,7 +42,7 @@ import "PlayerGeometry.wang" as player;
 @Version("1")
 @Test
 fn ProjectCopy() {
-    let session = player.project_create();
+    const session = player.project_create();
     player.project_frame(session, 0, 0);
     AssertEq(player.project_frame_value(session, 4), $spawn);
     player.project_frame(session, 1, 2);

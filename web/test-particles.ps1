@@ -30,7 +30,7 @@ try {
 import "src/particles/PlayerEmitter.wang" as fx;
 @Version("1")
 fn main() {
-    let e = fx.Create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
+    const e = fx.Create(233, false, 24, 48, 48, 0, -230, 0, 16758861);
     Io.Println(fx.Hash(e));
     var i: int64 = 0;
     while (i < 2200) {

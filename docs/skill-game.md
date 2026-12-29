@@ -3,7 +3,8 @@
 这是一个可选的项目代码示例，不是 Editor 系统按钮或引擎内置玩法。使用同级 Framework233-BlackEngine 工作副本、固定的 Demo3D 子模块和 Wang release CLI。在 BlackEngine 根目录用 pwsh 7.5+ 运行，父目录要存在，目标项目必须不存在：
 
 ```powershell
-$env:WANG_EXE=(Get-Item ../wang/target/release/wang.exe).FullName
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $p=Join-Path $PWD 'build/SkillArena'
 pwsh -NoProfile -File tools/new-skill-game.ps1 -Project $p
 pwsh -NoProfile -File tools/templates.ps1 -Action Test -Project $p

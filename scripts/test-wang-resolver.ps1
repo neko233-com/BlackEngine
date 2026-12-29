@@ -50,7 +50,7 @@ function Assert-CrossCompiler {
 }
 
 $lease=New-BeRunCache
-$before=@($env:WANG_EXE,$env:WANG_HOME,$env:PATH,$env:BLACKENGINE_BUNDLE,$env:BLACKENGINE_RUNTIME_ROOT,$env:BLACKENGINE_OFFLINE,$env:WANG_LINUX_EXE)
+$before=@($env:WANG_EXE,$env:WANG_HOME,$env:PATH,$env:BLACKENGINE_BUNDLE,$env:BLACKENGINE_RUNTIME_ROOT,$env:BLACKENGINE_OFFLINE,$env:WANG_LINUX_EXE,$env:HOME)
 try {
     $base=$lease.FullName
     $engine=Join-Path $base '引擎 tree'
@@ -78,31 +78,37 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
     $env:BLACKENGINE_RUNTIME_ROOT=Join-Path $base 'runtime'
     $env:BLACKENGINE_OFFLINE='1'
     $env:WANG_EXE=$null
+    $env:HOME="$base/profile"
     $env:PATH=[IO.Directory]::CreateDirectory("$base/bin").FullName
     $native=Get-BeExecutableName wang
     $wrong=if ($IsWindows) {'wang'} else {'wang.exe'}
-    $release=Join-Path $base "wang/target/release/$native"
+    $release=Join-Path $env:PATH $native
     $override=Join-Path $base "编译器 自选/$native"
     $demo=Join-Path $tools 'demo-repos.ps1'
-    foreach ($file in @($override,"$env:PATH/$native","$base/wang/target/debug/$native",
+    foreach ($file in @($override,"$base/wang/target/release/$native","$base/wang/target/debug/$native",
             "$base/wang/target/release/$wrong","$engine/build/toolchain/workflows/wang.exe","$engine/build/toolchain/wang.exe")) {
         $null=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($file))
         [IO.File]::WriteAllText($file,'not a compiler')
+        if (!$IsWindows) { [IO.File]::SetUnixFileMode($file,[IO.UnixFileMode]'UserRead,UserExecute') }
     }
     & {
         . "$editorTools/resolve-compiler.ps1"
-        Assert-CompilerRefusal {Get-Wang} 'target[/\\]release'
+        Assert-CompilerRefusal {Get-Wang} 'Missing global'
 
-        Assert-CompilerRefusal {& $demo -Action Check -Root $base} 'target[/\\]release'
-        Assert-CompilerRefusal {& "$tools/test-framework-project.ps1"} 'target[/\\]release'
+        Assert-CompilerRefusal {& $demo -Action Check -Root $base} 'Missing global'
+        Assert-CompilerRefusal {& "$tools/test-framework-project.ps1"} 'Missing global'
         if (!@(& $demo -Action List -Root $base).Count) {throw 'Demo listing must not require a compiler'}
-        [IO.File]::WriteAllText($release,'sibling')
+        [IO.File]::WriteAllText($release,'global')
+        if (!$IsWindows) { [IO.File]::SetUnixFileMode($release,[IO.UnixFileMode]'UserRead,UserExecute') }
         Assert-CompilerPath $release
+        $notExecutable=Join-Path $base 'not-a-compiler.txt'
+        [IO.File]::WriteAllText($notExecutable,'not executable')
+        Assert-CompilerRefusal {Get-Wang -WangExe $notExecutable} 'Invalid WANG_EXE'
         foreach ($probe in 'auto-gi-debug.ps1','test-auto-gi.ps1') {
             Assert-CompilerRefusal {& "$tools/$probe"} ('compiler-probe='+[regex]::Escape($release)+'$')
             if ($env:WANG_EXE) { throw "$probe leaked its compiler selection" }
         }
-        if ((Resolve-EditorCompiler) -cne $release) {throw 'Editor did not select the sibling release'}
+        if ((Resolve-EditorCompiler) -cne $release) {throw 'Editor did not select the global compiler'}
         Assert-CompilerRefusal {Get-Wang -WangExe $base} 'Invalid WANG_EXE'
         Assert-CrossCompiler
         $env:WANG_EXE=$override
@@ -187,6 +193,6 @@ if (!$Offline -or (Get-FileHash -LiteralPath $record.compiler).Hash -cne $record
     }
     @{resolver='ok';host=Get-BeHostTriple;demo=$true;editor=$true;authoring=$true;crossSelection=$true;installed='mock';compilerRuns=0} | ConvertTo-Json -Compress
 } finally {
-    $env:WANG_EXE,$env:WANG_HOME,$env:PATH,$env:BLACKENGINE_BUNDLE,$env:BLACKENGINE_RUNTIME_ROOT,$env:BLACKENGINE_OFFLINE,$env:WANG_LINUX_EXE=$before
+    $env:WANG_EXE,$env:WANG_HOME,$env:PATH,$env:BLACKENGINE_BUNDLE,$env:BLACKENGINE_RUNTIME_ROOT,$env:BLACKENGINE_OFFLINE,$env:WANG_LINUX_EXE,$env:HOME=$before
     Close-BeRunCache $lease
 }

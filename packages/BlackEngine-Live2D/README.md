@@ -19,17 +19,17 @@ import live2d;
 
 @Test
 fn FlagAtHalfSecond() {
-    let p=live2d.New();
-    let files:List<string> = List.New();
+    const p=live2d.New();
+    const files:List<string> = List.New();
     files.Push("kite.moc3");
     files.Push("cloth.png");
     files.Push("wind.motion3.json");
-    let manifest=r#"{"Version":3,"FileReferences":{"Moc":"kite.moc3","Textures":["cloth.png"],"Motions":{"Wind":[{"File":"wind.motion3.json"}]}}}"#;
+    const manifest=r#"{"Version":3,"FileReferences":{"Moc":"kite.moc3","Textures":["cloth.png"],"Motions":{"Wind":[{"File":"wind.motion3.json"}]}}}"#;
     Assert(p.LoadModel(manifest,files));
-    let wind=r#"{"Version":3,"Meta":{"Duration":1,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":1,"TotalPointCount":2},"Curves":[{"Target":"Parameter","Id":"Flag","Segments":[0,0,0,1,8]}]}"#;
+    const wind=r#"{"Version":3,"Meta":{"Duration":1,"Fps":30,"Loop":true,"CurveCount":1,"TotalSegmentCount":1,"TotalPointCount":2},"Curves":[{"Target":"Parameter","Id":"Flag","Segments":[0,0,0,1,8]}]}"#;
     Assert(p.LoadMotion(wind));
     Assert(p.LoadExpression(r#"{"Type":"Live2D Expression","Parameters":[{"Id":"Flag","Value":2}]}"#));
-    let pose=live2d.Parameters();
+    const pose=live2d.Parameters();
     Assert(pose.Sample(p.motion,0.5));
     Assert(pose.Apply(p.expression,0.5));
     AssertEq(pose.Get("Flag"),5.0);

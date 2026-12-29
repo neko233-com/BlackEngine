@@ -35,9 +35,9 @@ M4 原生窗口报告 OpenGL 2.1 Metal - 91.7，支持 `GL_ARB_sync`。可选 [S
 探针使用下列调用顺序。业务可选择在队满时延后下一次场景加载，避免立刻等待。每次服务前都要结束正在录制的绘制批次。
 
 ```wang
-let cache=gpu.Create(view);
-let deferred=cache.EnableDeferred(view,16,3);
-let host=new gpu.Host {view:view,cache:cache};
+const cache=gpu.Create(view);
+const deferred=cache.EnableDeferred(view,16,3);
+const host=new gpu.Host {view:view,cache:cache};
 // 将同一 host 用于 scene.Load 和 scene.Unload。
 // 每帧在完成绘制提交后执行以下分支。
 if (deferred) {

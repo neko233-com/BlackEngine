@@ -89,8 +89,8 @@ pwsh -NoProfile -File ./tools/be.ps1 package verify packages/asset-library/examp
 
 ```powershell
 $ErrorActionPreference='Stop'
-. ./scripts/guard.ps1
-$env:WANG_EXE=(Resolve-Path $(if ($IsWindows) {'../wang/target/release/wang.exe'} else {'../wang/target/release/wang'})).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 
 $lease=New-BeRunCache
 try {

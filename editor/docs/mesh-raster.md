@@ -11,7 +11,7 @@ Inspector 持有一个 `surface()` 返回的缓冲。装载模型后先调用 `d
 ```wang
 import "../src/MeshData.wang" as data;
 import "../src/MeshRaster.wang" as raster;
-@version("1")
+@Version("1")
 
 fn redraw(s:raster.Surface,m:data.Mesh)->bool{
     return raster.render(s,m,300,210,32.0,18.0,1.0,0);

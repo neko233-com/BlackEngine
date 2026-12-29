@@ -96,8 +96,8 @@ if 链名称解析：`BroadphaseId/NarrowphaseId/SolverIdOf/TransportId(name)`�
 2D：
 
 ```wang
-let w = phys.WorldNew(0, -20000000, 0, 1, 8);
-let b = phys.BodyNew(id, phys.BodyTypeDynamic(), phys.Dim2());
+const w = phys.WorldNew(0, -20000000, 0, 1, 8);
+const b = phys.BodyNew(id, phys.BodyTypeDynamic(), phys.Dim2());
 phys.BodySetMass(b, 2000000, 4000000);
 b.Position2X = xQ; b.Position2Y = yQ; b.ShapeId = circle.Id; b.MaterialId = mat.Id;
 w.Bodies.Push(b);
@@ -109,10 +109,10 @@ phys.Step(w, 1);   // 固定 tick；渲染另用 RenderAdvanceSeconds + Interpol
 3D：
 
 ```wang
-let w = phys.WorldNew(0, -9810000, 0, 1, 10);
+const w = phys.WorldNew(0, -9810000, 0, 1, 10);
 phys.WorldSetCollision(w, phys.BroadphaseSweepPrune(), phys.NarrowphaseGjkEpa(),
     phys.SolverSequentialImpulse());
-let b = phys.BodyNew(id, phys.BodyTypeDynamic(), phys.Dim3());
+const b = phys.BodyNew(id, phys.BodyTypeDynamic(), phys.Dim3());
 b.Position3X = xQ; b.Position3Y = yQ; b.Position3Z = zQ;
 b.Rotation3 = phys.QuatFixedNew(0, 0, 0, phys.QOne());
 ```
@@ -137,7 +137,8 @@ solver 车道：从 `ContactPoint.ImpulseN/ImpulseT` 读 warm-start，按 `Solve
 工具链：`C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`（新编译器，builtin 全 PascalCase 无别名）。工作目录：仓库根。所有命令用 **pwsh 7**（`pwsh -NoProfile -Command ...`），仅跑本车道两文件，不跑全量套件。
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\physics\PhysicsCore.wang
 & $w check tests\PhysicsCore.test.wang
 & $w test tests\PhysicsCore.test.wang -j 2

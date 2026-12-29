@@ -32,7 +32,7 @@ try {
         if ($staged.Schema -cne $initial.Schema -or $staged.Digest -cne $initial.Digest) { throw 'Staged layout/digest mismatch' }
         $addition=@'
 // var ignored = "unsafe"; class Ignored {}
-let TUNE: int64 = 7;
+const TUNE: int64 = 7;
 fn probe() {
 var local = "class var ptr"; /* import xyz; */
 }
@@ -44,7 +44,7 @@ var local = "class var ptr"; /* import xyz; */
         if ((Scan).Schema -ceq $initial.Schema) { throw 'Changed layout accepted' }
         Write-Source ('import fs;'+[char]10+$text)
         if ((Scan).Schema -ceq $initial.Schema) { throw 'Import not tracked' }
-        foreach ($unsafe in '   var hidden = 1;', 'let a=0; pub var b=1;', 'fn f(p:ptr) {}', 'async fn f() {}', 'fn f(){ task.spawn(f); }', 'class A { x: Thread; }', 'fn broken() {') {
+        foreach ($unsafe in '   var hidden = 1;', 'const a=0; pub var b=1;', 'fn f(p:ptr) {}', 'async fn f() {}', 'fn f(){ task.spawn(f); }', 'class A { x: Thread; }', 'fn broken() {') {
             Write-Source ($text+[char]10+$unsafe)
             Refuse { Scan } 'mutable reload global|unsupported reload construct|unbalanced reload source'
         }
@@ -88,10 +88,10 @@ var local = "class var ptr"; /* import xyz; */
     pub fn Apply(
         n: int64, values: List<int64>
     ) -> int64 {
-        let a = "escaped quote \" } ([ class Drop { ";
-        let b = r#"literal } class Fake { fn Break() { unsafe "#;
+        const a = "escaped quote \" } ([ class Drop { ";
+        const b = r#"literal } class Fake { fn Break() { unsafe "#;
         /* } class Ignored { import x; */
-        let other = new Session { speed: n, points: values };
+        const other = new Session { speed: n, points: values };
         var i: int64 = 0;
         while (i < n) {
             if (n > 0) { self.points.Push(values.Get(i as int32)); }

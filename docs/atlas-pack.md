@@ -7,15 +7,15 @@
 ```wang
 import "src/ui/AtlasPack.wang" as pack;
 
-let items: List<pack.PackItem> = List.New();
+const items: List<pack.PackItem> = List.New();
 items.Push(new pack.PackItem { id: 1, w: 48, h: 12 });
 items.Push(new pack.PackItem { id: 2, w: 32, h: 32 });
 
-let opts = pack.PackOptionsNew(1024, 1024);   // padding=1, border=0, allowRotate=true, maxPages=1
-let res = pack.Pack(items, opts);
+const opts = pack.PackOptionsNew(1024, 1024);   // padding=1, border=0, allowRotate=true, maxPages=1
+const res = pack.Pack(items, opts);
 if (res.ok) {
-    let r = pack.PackFind(res, 1);
-    let json = pack.PackToJson(res);
+    const r = pack.PackFind(res, 1);
+    const json = pack.PackToJson(res);
 }
 ```
 
@@ -53,10 +53,10 @@ if (res.ok) {
 ```wang
 import "src/ui/AtlasImage.wang" as atlasImg;
 
-let build = atlasImg.Compose(res, sprites);        // sprites: List<SpriteBitmap>
+const build = atlasImg.Compose(res, sprites);        // sprites: List<SpriteBitmap>
 if (build.ok) {
-    let pngBytes = atlasImg.PagePng(build.pages.Get(0));
-    let text = atlasImg.SpineAtlasText(res, names); // names: ["page0.png"]
+    const pngBytes = atlasImg.PagePng(build.pages.Get(0));
+    const text = atlasImg.SpineAtlasText(res, names); // names: ["page0.png"]
 }
 ```
 

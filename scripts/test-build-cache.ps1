@@ -170,7 +170,7 @@ if ($OwnershipInputs) {
     try {
         $folder=$run.FullName
         [IO.File]::WriteAllText("$folder/wang.toml","[package]`nname = `"owned-guard`"`nversion = `"0.1.0`"`nentry = `"main.wang`"`n")
-        [IO.File]::WriteAllText("$folder/main.wang",'@Version("1") class Box{n:int32;} fn Set(a:Box){a.n=2;} fn main(){let b=new Box{n:1};Set(b);AssertEq(b.n,2);}')
+        [IO.File]::WriteAllText("$folder/main.wang",'@Version("1") class Box{n:int32;} fn Set(a:Box){a.n=2;} fn main(){const b=new Box{n:1};Set(b);AssertEq(b.n,2);}')
         $options=@{Wang=(Get-Wang);Root=$folder;Entry='main.wang';OutDir="$folder/bin"
             ExtraArgs=@('--backend','native','--no-plugins');TimeoutSeconds=90;SlotWaitSeconds=30}
         Push-Location $folder
@@ -181,7 +181,7 @@ if ($OwnershipInputs) {
             try {Invoke-BeBuildBin @options -RequireOwnership | Out-Null}
             catch {if($_.Exception.Message -like '*E_BORROW_WRITE*'){$rejected=$true}else{throw}}
             Assert-True $rejected 'unchecked build served to an ownership request'
-            [IO.File]::WriteAllText("$folder/main.wang",'@Version("1") class Box{n:int32;fn Set(){self.n=2;}} fn main(){let b=new Box{n:1};b.Set();AssertEq(b.n,2);}')
+            [IO.File]::WriteAllText("$folder/main.wang",'@Version("1") class Box{n:int32;fn Set(){self.n=2;}} fn main(){const b=new Box{n:1};b.Set();AssertEq(b.n,2);}')
             $clean=Invoke-BeBuildBin @options -RequireOwnership
             $cached=Invoke-BeBuildBin @options -RequireOwnership
             Assert-True (!$clean.Cached -and $cached.Cached -and $cached.Key -ceq $clean.Key) 'strict build did not recover and cache'
@@ -201,7 +201,7 @@ if ($DemoInputs) {
         foreach ($name in 'wang.toml','wang.lock'){
             [IO.File]::Copy("$root/packages/BlackEngine-Dungeon2D/demo/$name","$sample/$name")
         }
-        [IO.File]::WriteAllText("$sample/main.wang",'import gui; import "Tone.wang" as tone; @Version("1") fn main(){let t=gui.blank();Assert(t.width==0);Io.Println(tone.Name());}')
+        [IO.File]::WriteAllText("$sample/main.wang",'import gui; import "Tone.wang" as tone; @Version("1") fn main(){const t=gui.blank();Assert(t.width==0);Io.Println(tone.Name());}')
         [IO.File]::WriteAllText("$sample/Tone.wang",'@Version("1") pub fn Name()->string{return "cyan";}')
         $options=@{Wang=(Get-Wang);Root=$sample;Entry="$sample/main.wang";OutDir="$($run.FullName)/out"
             CacheRoot="$($run.FullName)/cache";ExtraArgs=@('--backend','native','--no-plugins')

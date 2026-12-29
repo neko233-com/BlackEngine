@@ -17,12 +17,12 @@ import lipsync;
 
 @Test
 fn FirstWindow() {
-    let d=lipsync.New();
-    let cfg=lipsync.Defaults();
+    const d=lipsync.New();
+    const cfg=lipsync.Defaults();
     cfg.windowMs=1;
     cfg.attackMs=0;
     Assert(d.Open(8000,1,cfg));
-    let pcm=Bytes.New(16);
+    const pcm=Bytes.New(16);
     var i:int32=1;
     while (i<16) {pcm[i]=128;i+=2;}
     Assert(d.Push(pcm,0,6));
@@ -52,7 +52,7 @@ fn FirstWindow() {
 
 ## 离线对白与参数混合
 
-`let track=lipsync.ReadWav(wavBytes,cfg);` 复用 `wav.inspect_pcm16`。先检查 `track.ok`，失败时读 `track.error`。只接受非空 PCM16 WAV，拒绝压缩音频和损坏容器。上限为 64 MiB、256 个 RIFF 块、16,777,216 帧、65,536 窗。更长音频可在项目中解码并分块送给 `Driver`。
+`const track=lipsync.ReadWav(wavBytes,cfg);` 复用 `wav.inspect_pcm16`。先检查 `track.ok`，失败时读 `track.error`。只接受非空 PCM16 WAV，拒绝压缩音频和损坏容器。上限为 64 MiB、256 个 RIFF 块、16,777,216 帧、65,536 窗。更长音频可在项目中解码并分块送给 `Driver`。
 
 将从台词开头累计**实际播放**的音频帧数传给 `track.AtFrame(frame)`。首窗结束前为 0，之后取已完成窗口的开合值。播放完毕后继续传入经过的帧数即可收尾。暂停时复用同一游标，拖动时直接重采样。解码器预读量或画面帧数会使口型错位。
 

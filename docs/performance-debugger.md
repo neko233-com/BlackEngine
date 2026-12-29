@@ -102,7 +102,7 @@ frame_hash=5663604525547511
 ```
 
 树按录制顺序展示最近一帧；汇总表跨全部保留帧，按上述稳定排序。UI / 编辑器可直接：
-`let r = ReportBuild(p); let text = ReportExport(r); let rows = r.Entries;`
+`const r = ReportBuild(p); const text = ReportExport(r); const rows = r.Entries;`
 `rows` 已按展示顺序排好，字段可直接绑定表格；编辑器无运行预览也能出这份文本 + hash。
 
 ## 5. 验证证据（本机，2026-12-11）

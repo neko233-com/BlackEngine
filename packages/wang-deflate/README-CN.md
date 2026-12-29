@@ -29,17 +29,17 @@ v0.3.0 已实现完整解压与动态 Huffman 压缩：
 ```wang
 import deflate;
 
-let raw = deflate.InflateRaw(compressedHex, -1);
+const raw = deflate.InflateRaw(compressedHex, -1);
 if (!raw.Ok) {
     panic(raw.Error);
 }
 
-let z = deflate.InflateZlib(zlibHex);
-let g = deflate.InflateGzip(gzipHex);
+const z = deflate.InflateZlib(zlibHex);
+const g = deflate.InflateGzip(gzipHex);
 
-let rawPacked = deflate.CompressRaw(plainHex);
-let zlibPacked = deflate.PackZlib(plainHex);
-let gzipPacked = deflate.PackGzip(plainHex);
+const rawPacked = deflate.CompressRaw(plainHex);
+const zlibPacked = deflate.PackZlib(plainHex);
+const gzipPacked = deflate.PackGzip(plainHex);
 ```
 
 `InflateRaw` 的第二个参数是期望解压字节数；未知长度传 `-1`。返回的 `Hex` 是解压后的小写 hex，`ConsumedBytes` 是压缩流消耗字节数。
