@@ -1,0 +1,86 @@
+import "../src/ui/FontLibrary.wang" as library;
+import "../src/ui/TextRenderer.wang" as render;
+import "../src/ui/Typography.wang" as types;
+import "../src/ui/UiDocument.wang" as screen;
+import "../src/ui/CanvasAsset.wang" as asset;
+import "../src/ui/DynamicFont.wang" as font;
+import "../src/ui/CollectionView.wang" as collection;
+import "../src/ui/Canvas.wang" as canvas;
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/core/Image.wang" as image;
+@Version("1")
+const LIB=r#"{"format":"be.fonts/1","faces":[{"name":"math","path":"assets/fonts/STIXGeneral.otf"}],"styles":[{"name":"mathTitle","spec":"math|sans,24,center,fit,1,0,1,1","mode":"sdf","rich":"0,1,123456,1,1,1,000000,128"}],"fallback":"sans"}"#;
+fn Body()->string{
+    return "BECANVAS2\t320\t96\t0\t161616\t3\n"+
+        "Label\t-1\t2\t0\t300\t46\tFFFFFF\tAlpha 文字\t1\tLT\ttop\t1\tmathTitle\n"+
+        "Label\t-1\t2\t48\t300\t46\tFFFFFF\tAlpha 文字\t2\tLT\tbottom\t1\tmathTitle";
+}
+@Test
+fn ExplicitAliasesAndStablePresets(){
+    const lib=library.Decode(LIB.AsBytes());AssertEq(lib.error,"");
+    AssertEq(lib.names.Len(),1);AssertEq(lib.faces.Get("math"),"assets/fonts/STIXGeneral.otf");
+    Assert(lib.Supports(lib.Spec("mathTitle")));Assert(lib.Supports(lib.Spec("sdf:math|sans,20,left,fit")));
+    Assert(!lib.Supports("unknown,17,center,clip"));
+    const sample=library.Decode(library.Starter().AsBytes());AssertEq(sample.error,"");AssertEq(sample.styles.Len(),3);
+    AssertEq(sample.Spec("score"),"sans,26,right,fit,1,0,0,0");
+    const engine=render.New(types.New());Assert(engine.Configure(lib));
+    AssertEq(engine.Mode("mathTitle"),"sdf");AssertEq(engine.Mode("body"),"outline");
+    AssertEq(engine.Mode("sdf:sans,20,center,fit"),"sdf");
+    AssertEq(engine.Extra("mathTitle",""),lib.styles.Get(0).extra);
+    AssertEq(engine.Extra("mathTitle","manual"),"manual");
+}
+@Test
+fn BadDeclarationsNeverPublishPartialStyles(){
+    for raw in [LIB.Replace("fonts/STIXGeneral","../STIXGeneral"),LIB.Replace(".otf",".wang"),
+        LIB.Replace("STIXGeneral","/remote"),LIB.Replace("math|sans","missing|sans"),
+        LIB.Replace("math|sans","math|math"),LIB.Replace("sdf","unsupported"),
+        LIB.Replace("math","sans"),LIB.Replace("123456","zzzzzz"),
+        r#"{"format":"be.fonts/1","fallback":"unknown"}"#,
+        r#"{"format":"be.fonts/1","faces":[],"faces":[]}"#,
+        r#"{"format":"be.fonts/1","script":"x"}"#,
+        r#"{"format":"be.fonts/1","styles":[{"name":"x","spec":"sans,14,right,fit"},{"name":"x","spec":"sans,15,left,fit"}]}"#]{
+        const d=library.Decode(raw.AsBytes());Assert(d.error!="");AssertEq(d.styles.Len(),0);
+        const r=render.New(types.New());Assert(!r.Configure(d));AssertEq(r.fonts.Get().revision,0);
+    }
+}
+@Test
+fn SdfAndVectorMeshShareLocalizedSourceAndReload(){
+    const r=render.New(types.New());const b=r.fonts.Get();
+    Assert(r.Configure(library.Decode(LIB.AsBytes())));
+    Assert(b.Register("math",font.DynamicFontLoad("assets/fonts/STIXGeneral.otf")));
+    Assert(b.Register("sans",font.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf")));
+    const d=screen.Shared(asset.Decode(Body()),r);
+    const img=image.ImageNew(320,96);Assert(d.Draw(img));AssertEq(d.missing,0);
+    AssertEq(r.misses,1);AssertEq(r.hits,1);Assert(r.distance.builds>0);AssertEq(d.fallbacks,4);
+    const before=image.FrameHash(img);const made=r.distance.builds;
+    Assert(d.Sync());AssertEq(r.hits,1);AssertEq(r.distance.builds,made);
+    const moved=screen.Shared(asset.Decode(Body().Replace("\t2\t48","\t8\t48")),r);
+    Assert(moved.Sync());AssertEq(r.hits,3);AssertEq(r.misses,1);
+    const mesh=d.Solid("top",0.01,0.045);AssertEq(mesh.error,"");Assert(mesh.mesh.indices.Len()>0);AssertEq(mesh.fallbacks,2);
+    AssertEq(d.Solid("#1",0.01,0.045).mesh.indices.Len(),mesh.mesh.indices.Len());
+    Assert(d.Solid("absent",0.01,0.045).error!="");
+    Assert(d.Localize("top","Ready","开始","開始"));d.Language("zh-TW");
+    Assert(d.Draw(img));Assert(image.FrameHash(img)!=before);AssertEq(r.misses,2);
+    const text=d.Solid("top",0.01,0.045);AssertEq(text.error,"");AssertEq(text.glyphs,2);
+    Assert(r.Force("outline"));Assert(d.Sync());AssertEq(Json.AsString(Json.Get(d.Metrics(),"[0].mode")),"outline");
+    Assert(r.Force(""));Assert(d.Sync());AssertEq(Json.AsString(Json.Get(d.Metrics(),"[0].mode")),"sdf");
+    const previous=r.misses;Assert(b.Scale(125));Assert(d.Sync());AssertEq(r.misses,previous+2);
+    Assert(!r.Force("unknown"));Assert(!r.Softness(-1));
+}
+@Test
+fn EvictedLabelsRemainDrawableAndCollectionsShareCache(){
+    const r=render.New(types.New());const b=r.fonts.Get();
+    Assert(b.Register("math",font.DynamicFontLoad("assets/fonts/STIXGeneral.otf")));
+    Assert(r.Budget(1,4096));Assert(!r.Budget(-1,4096));
+    const style="math,20,left,fit";
+    const a=r.Raster(style,"AV",0xFFFFFF,100,40,"");
+    AssertEq(a.error,"");AssertEq(r.pixels,4000);
+    const before=Crypto.Sha256Hex(Crypto.HexEncode(a.picture.rgba));
+    AssertEq(r.Raster(style,"AV",0xFFFFFF,100,40,"").error,"");AssertEq(r.hits,1);
+    AssertEq(r.Raster(style,"To",0xFFFFFF,100,40,"").error,"");AssertEq(r.evictions,1);
+    AssertEq(Crypto.Sha256Hex(Crypto.HexEncode(a.picture.rgba)),before);
+    Assert(r.Budget(0,0));AssertEq(r.pixels,0);
+    const sys=ui.CanvasNew(160,90,1.0,0,"ScreenSpaceOverlay");
+    const view=collection.New(sys,0,-1,canvas.RtFill(),1,24,0);
+    Assert(view.UseRenderer(r,style));Assert(!view.UseRenderer(r,"unknown,18,left,fit"));
+}

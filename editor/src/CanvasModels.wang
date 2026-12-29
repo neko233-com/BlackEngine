@@ -3,6 +3,8 @@
 import "../../src/core/PngDecode.wang" as png;
 import "../../src/ui/Batch.wang" as batch;
 import "../../src/ui/RichLabel.wang" as rich;
+import "../../src/ui/TextRenderer.wang" as render;
+import "../../src/ui/FontLibrary.wang" as library;
 import "../../src/ui/Typography.wang" as typography;
 import "../../src/ui/DynamicFont.wang" as font;
 import "../../src/ui/UiDocument.wang" as screen;
@@ -32,48 +34,107 @@ fn Read(b:browser.View,path:string)->data.Mesh{
     else{mesh=obj.Decode(host.DecodeText(file,true));}
     Ptr.Free(file.data);return mesh;
 }
-// Only the editor installation supplies fonts. A project style cannot
-// substitute an arbitrary file. Keep glyph caches across draft revisions.
-pub class Fonts {
-    book:typography.Book;missing:int64;overflow:int64;
-    fn Face(alias:string)->bool{
-        if(self.book.index.Has(alias)){return true;}
-        var file="NotoSansSC-Regular.ttf";
-        if(alias=="serif"){file="NotoSerifSC-Regular.ttf";}else if(alias!="sans"){return false;}
-        const exe=host.ExecutablePath().Replace("\\","/");
-        const parts=exe.Split("/");
-        var dir=exe.Substr(0,exe.Len()-parts.Get(parts.Len()-1).Len());
-        if(host.Exists(dir+"distribution.json")){dir+="bootstrap/"+store.Target()+"/bin/";}
-        const path=dir+"fonts/"+file;
-        const blob=host.BoundedSnapshot(path,33554432,true,1);
-        if(Ptr.IsNull(blob.data)){return false;}
+// Fonts are declared by logical name in assets/fonts/ui.fonts.json. All
+// project reads are bounded, non-executable snapshots. No system font search.
+class ProjectSource implements typography.Source {
+    root:string;lib:Rc<library.Library>;
+    fn Fetch(name:string,language:string,remaining:int64)->font.DynamicFont{
+        const lib=self.lib.Get();var path="";
+        if(lib.faces.Has(name)){
+            path=self.root+"/"+lib.Asset(name,language);
+            if(self.root=="" || !store.Safe(path)){return font.ErrorFont("unsafe_path");}
+        }else{
+            var file="NotoSansSC-Regular.ttf";
+            if(name=="serif"){file="NotoSerifSC-Regular.ttf";}else if(name!="sans"){return font.ErrorFont("unknown_family");}
+            const exe=host.ExecutablePath().Replace("\\","/");const parts=exe.Split("/");
+            var dir=exe.Substr(0,exe.Len()-parts.Get(parts.Len()-1).Len());
+            if(host.Exists(dir+"distribution.json")){dir+="bootstrap/"+store.Target()+"/bin/";}
+            path=dir+"fonts/"+file;
+        }
+        const blob=host.BoundedSnapshot(path,Math.Imin(33554432,remaining),true,1);
+        if(Ptr.IsNull(blob.data)){return font.ErrorFont("missing_unsafe_or_over_budget");}
         const raw=Bytes.New(blob.size as int32);
         for i in 0..raw.Len(){raw[i as int32]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
-        Ptr.Free(blob.data);
-        return self.book.Register(alias,font.DynamicFontLoadBytes(raw));
-    }
-    fn Labels(a:asset.Asset)->string{
-        self.missing=0;self.overflow=0;
-        if(!a.kinds.Contains("Label")){return "";}
-        for style in a.styles{
-            if(style==""){continue;}
-            const spec=self.book.Resolve(style);
-            if(spec==""){return "Unknown label style "+style;}
-            const family=spec.Split(",").Get(0);
-            if(!self.Face(family) || !self.Face("sans")){return "Missing editor font for "+family;}
-        }
-        for extra in a.extras{
-            if(extra==""){continue;}
-            for name in rich.Families(extra){
-                if(!self.Face(name)){return "Missing editor font for "+name;}
-            }
-        }
-        const doc=screen.Attach(a,self.book);
-        if(!doc.Sync()){return doc.error;}
-        self.missing=doc.missing;self.overflow=doc.overflow;return "";
+        Ptr.Free(blob.data);return font.DynamicFontLoadBytes(raw);
     }
 }
-pub fn Fonts()->Fonts{return new Fonts{book:typography.New(),missing:0,overflow:0};}
+pub class Fonts {
+    book:typography.Book;lib:library.Library;renderer:render.Renderer;root:string;ready:bool;
+    missing:int64;overflow:int64;fallbacks:int64;glyphs:int64;loadedBytes:int64;metrics:json;
+    pub fn Init(root:string)->string{
+        const base=store.Path(root);
+        if(self.ready){
+            if(self.root!=base){return "Font library belongs to a different project";}
+            return "";
+        }
+        var lib=library.Empty();
+        if(base!=""){
+            const path=base+"/"+library.Location();
+            if(!host.Absent(path)){
+                if(!store.Safe(path)){return "Unsafe font library path";}
+                const blob=host.BoundedSnapshot(path,131072,true,1);
+                if(Ptr.IsNull(blob.data)){return "Cannot read assets/fonts/ui.fonts.json";}
+                const raw=Bytes.New(blob.size as int32);
+                for i in 0..raw.Len(){raw[i as int32]=Ptr.LoadU8(Ptr.Add(blob.data,i)) as int32;}
+                Ptr.Free(blob.data);
+                lib=library.Decode(raw);if(lib.error!=""){return lib.error;}
+            }
+        }
+        const source=new ProjectSource{root:base,lib:Rc.New(lib)};
+        if(!self.renderer.Mount(lib,source)){return "Invalid project font definitions";}
+        self.lib=lib;self.root=base;self.ready=true;return "";
+    }
+    pub fn Require(style:string,extra:string)->string{
+        const spec=self.book.Resolve(style);
+        if(spec=="" || !self.lib.Supports(spec)){return "Unknown label style or font "+style;}
+        if(!self.lib.SupportsRich(self.renderer.Extra(style,extra))){return "Invalid font run or unknown family";}
+        return "";
+    }
+    pub fn Prepare(a:asset.Asset)->string{
+        for i in 0..a.styles.Len(){
+            const style=a.styles.Get(i as int32);
+            if(style==""){continue;}
+            const issue=self.Require(style,a.extras.Get(i as int32));if(issue!=""){return issue;}
+        }
+        return "";
+    }
+    // Transactional hot reload. Nothing in the old renderer is changed
+    // while validating replacement paths, style definitions or font bytes.
+    pub fn Reload(root:string,a:asset.Asset)->string{
+        const candidate=Fonts();const issue=candidate.Init(root);if(issue!=""){return issue;}
+        candidate.renderer.Language(self.book.language);
+        candidate.book.Scale(self.book.percent);
+        candidate.renderer.Force(self.renderer.overrideMode);
+        const reason=candidate.Prepare(a);if(reason!=""){return reason;}
+        // Validate only visible glyphs. A broken unused locale must not
+        // block editing a different language or allocate its font files.
+        for i in 0..a.kinds.Len(){
+            const row=i as int32;const e=a.panel.sys.elements.Get(row);
+            if(a.kinds.Get(row)!="Label" || !e.eff_visible || e.draw_rect.w<=0.0 || e.draw_rect.h<=0.0){continue;}
+            const check=candidate.renderer.Raster(a.styles.Get(row),e.text,e.color,Math.Round(e.rect.w) as int64,
+                Math.Round(e.rect.h) as int64,a.extras.Get(row));
+            if(check.error!=""){return check.error;}
+        }
+        self.renderer=candidate.renderer;self.book=self.renderer.fonts.Get();
+        self.root=candidate.root;self.ready=true;self.lib=candidate.lib;self.loadedBytes=self.book.residentBytes;
+        return "";
+    }
+    fn Labels(a:asset.Asset,root:string)->string{
+        self.missing=0;self.overflow=0;self.fallbacks=0;self.glyphs=0;self.metrics=Json.Array();
+        const issue=self.Init(root);if(issue!=""){return issue;}
+        if(!a.kinds.Contains("Label")){return "";}
+        const reason=self.Prepare(a);if(reason!=""){return reason;}
+        const doc=screen.Shared(a,self.renderer);
+        if(!doc.Sync()){return doc.error;}
+        self.missing=doc.missing;self.overflow=doc.overflow;self.metrics=doc.Metrics();self.loadedBytes=self.book.residentBytes;
+        self.fallbacks=doc.fallbacks;self.glyphs=doc.glyphs;return "";
+    }
+}
+pub fn Fonts()->Fonts{
+    const renderer=render.New(typography.New());
+    return new Fonts{renderer:renderer,book:renderer.fonts.Get(),lib:library.Empty(),ready:false,root:"",
+        missing:0,overflow:0,fallbacks:0,glyphs:0,loadedBytes:0,metrics:Json.Array()};
+}
 pub fn Bind(a:asset.Asset,root:string)->string{return BindCached(a,root,Fonts());}
 pub fn BindCached(a:asset.Asset,root:string,fonts:Fonts)->string{
     if(a.error!=""){return a.error;}
@@ -110,5 +171,5 @@ pub fn BindCached(a:asset.Asset,root:string,fonts:Fonts)->string{
         scene.SceneAdd(view.world,scene.EntityNew(e.id+1,"ModelView",mesh,scene.MatSolid(e.color)));
         if(!sys.BindModel(e.id,view)){return "Cannot bind ModelView";}
     }
-    return fonts.Labels(a);
+    return fonts.Labels(a,root);
 }

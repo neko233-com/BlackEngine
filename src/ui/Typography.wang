@@ -11,13 +11,49 @@ pub fn Token(name:string)->bool{
     }
     return true;
 }
-pub fn Valid(style:string)->bool{
+
+// The legacy four fields have identical defaults. An explicit stack is
+// ordered, has no implicit filesystem lookups and must be fully registered.
+// family[|fallback...],size,align,overflow[,tracking,lineHeight,kern,liga]
+pub fn Families(stack:string)->List<string>{
+    const names:List<string> = List.New();
+    if(stack.Len()<1 || stack.Len()>783){return names;}
+    const f=(stack+"|!").Split("|");
+    if(f.Len()>17){return names;}
+    for i in 0..(f.Len()-1){
+        const name=f.Get(i as int32);
+        if(!Token(name) || names.Contains(name)){names.Clear();return names;}
+        names.Push(name);
+    }
+    return names;
+}
+pub fn ValidStack(stack:string)->bool{
+    if(!stack.Contains("|")){return Token(stack);}
+    return Families(stack).Len()>0;
+}
+fn Integer(s:string,low:int64,high:int64)->bool{
+    if(s.Len()<1 || s.Len()>3){return false;}
+    var i:int32=0;
+    for c in s.AsBytes(){
+        if(c==45 && i==0 && low<0 && s.Len()>1){i+=1;continue;}
+        if(c<48 || c>57){return false;}
+        i+=1;
+    }
+    const n=ParseI64(s);return n>=low && n<=high;
+}
+// The renderer consumes the optional mode prefix. It is never a font name.
+pub fn Inline(key:string)->string{
+    if(key.StartsWith("sdf:")){return key.Substr(4,key.Len()-4);}
+    return key;
+}
+pub fn Valid(key:string)->bool{
+    if(key.Len()>832){return false;}
+    const style=Inline(key);
     const f=(style+",!").Split(",");
-    if(f.Len()!=5 || !Token(f.Get(0)) || f.Get(1).Len()<1 || f.Get(1).Len()>3){return false;}
-    for c in f.Get(1).AsBytes(){if(c<48 || c>57){return false;}}
-    const n=ParseI64(f.Get(1));
-    return n>=8 && n<=160 && ["left","center","right"].Contains(f.Get(2)) &&
-        ["fit","wrap","ellipsis","clip"].Contains(f.Get(3));
+    if((f.Len()!=5 && f.Len()!=9) || !ValidStack(f.Get(0)) || !Integer(f.Get(1),8,160)){return false;}
+    if(!["left","center","right"].Contains(f.Get(2)) || !["fit","wrap","ellipsis","clip"].Contains(f.Get(3))){return false;}
+    return f.Len()==5 || (Integer(f.Get(4),-32,128) && Integer(f.Get(5),0,512) &&
+        (f.Get(6)=="0" || f.Get(6)=="1") && (f.Get(7)=="0" || f.Get(7)=="1"));
 }
 pub fn Preset(key:string)->string{
     if(key=="title"){return "serif,36,left,fit";}
@@ -26,46 +62,25 @@ pub fn Preset(key:string)->string{
     if(key=="caption"){return "sans,14,left,ellipsis";}
     if(key=="action"){return "sans,18,center,fit";}
     if(key=="number"){return "sans,22,right,fit";}
+    if(key=="sdf"){return "sans,32,center,fit";}
+    if(key=="display"){return "serif,54,center,fit,2,0,1,1";}
+    if(key=="subtitle"){return "sans,26,center,wrap,0,40,1,1";}
+    if(key=="label"){return "sans,16,left,clip";}
+    if(key=="counter"){return "sans,24,right,fit,1,0,0,0";}
+    if(key=="overline"){return "sans,14,left,ellipsis,2,0,1,0";}
     return "";
 }
-class Face {owner:Rc<font.DynamicFont>;}
+class Face {owner:Rc<font.DynamicFont>;alias:string;managed:bool;}
+// A provider belongs to the host. Parsing styles never touches a file.
+pub interface Source {
+    fn Fetch(name:string,language:string,remaining:int64)->font.DynamicFont;
+}
+class SourcePin {value:Source;}
+class Provider {owner:Rc<SourcePin>;}
 pub class Result {
     error:string;picture:batch.Picture;size:int64;lines:int64;missing:int64;
     overflow:bool;truncated:bool;measuredWidth:int64;measuredHeight:int64;
-    fn Paint(f:font.DynamicFont,run:font.DynamicRun,align:string,color:int64){
-        const p=self.picture;const w=p.w;const h=p.h;
-        self.lines=run.lines;self.missing=run.missing;
-        self.measuredWidth=run.width;self.measuredHeight=run.height;
-        self.overflow=run.width>w || run.height>h;
-        const top=Math.Imax(0,(h-run.height)/2)+run.ascent;
-        var first:int32=0;
-        while(first<run.glyphs.Len()){
-            const line=run.glyphs.Get(first).y;
-            if(line>=h){break;}
-            var end=first+1;
-            while(end<run.glyphs.Len() && run.glyphs.Get(end).y==line){end+=1;}
-            const tail=run.glyphs.Get(end-1);
-            const space=Math.Imax(0,w-tail.x-tail.advance);
-            var pad:int64=0;if(align=="right"){pad=space;}else if(align=="center"){pad=space/2;}
-            while(first<end){
-                const g=run.glyphs.Get(first);first+=1;
-                const key=f.BitmapKey(g.glyphId,self.size);if(key==""){continue;}
-                const glyph=f.bitmapCache.Get(key);if(!glyph.valid){continue;}
-                const x=pad+g.x+glyph.offsetX;const y=top+line+glyph.offsetY;
-                const l=Math.Imax(0,-x);const r=Math.Imin(glyph.width,w-x);
-                const t=Math.Imax(0,-y);const b=Math.Imin(glyph.height,h-y);
-                if(r<=l || b<=t){continue;}
-                for dy in t..b{for dx in l..r{
-                    const alpha=glyph.pixels.Get((dy*glyph.width+dx) as int32);
-                    if(alpha==0){continue;}
-                    const i=(((y+dy)*w+x+dx)*4) as int32;
-                    p.rgba[i]=(color/65536) as int32;p.rgba[i+1]=(color/256%256) as int32;
-                    p.rgba[i+2]=(color%256) as int32;
-                    p.rgba[i+3]=(alpha+((255-alpha)*p.rgba[i+3]+127)/255) as int32;
-                }}
-            }
-        }
-    }
+    fallbacks:int64;missingChars:string;glyphs:int64;
     // Source-over for glyphs and destination-over for the stroke and shadow.
     // Keep straight alpha so CanvasSystem can bind this directly as a picture.
     pub fn Blend(i:int32,rgb:int64,a:int64,behind:bool){
@@ -82,14 +97,97 @@ pub class Result {
     }
 }
 pub fn NewResult(value:string,color:int64,w:int64,h:int64)->Result{
-    const out=new Result{picture:new batch.Picture{w:w,h:h,rgba:Bytes.New(0)},error:"",size:0,lines:0,missing:0,
+    const out=new Result{picture:new batch.Picture{w:w,h:h,rgba:Bytes.New(0)},error:"",size:0,lines:0,missing:0,fallbacks:0,missingChars:"",glyphs:0,
         overflow:false,truncated:false,measuredWidth:0,measuredHeight:0};
     if(w<1 || h<1 || w>4096 || h>4096 || w*h>4194304 || value.Len()>4096 || color<0 || color>16777215){
         out.error="Invalid label dimensions, text or color";
     }
     return out;
 }
+pub class Span {end:int64;family:string;size:int64;rgb:int64;}
+pub class Spec {
+    ok:bool;runs:List<Span>;end:int64;
+    height:int64;stroke:int64;outline:int64;dx:int64;dy:int64;blur:int64;shadow:int64;alpha:int64;
+}
+pub fn Plain()->Spec{
+    return new Spec{ok:true,runs:List.New(),end:0,height:0,stroke:0,outline:0,
+        dx:0,dy:0,blur:0,shadow:0,alpha:0};
+}
+// Stack decisions include negative hits. Font registration or a change of the
+// default order invalidates the decisions without flushing rasterized glyphs.
+class Stack {
+    names:List<string>;faces:List<int32>;chosen:Map<string,int32>;
+    fn Pick(book:Book,ch:string)->int32{
+        if(self.chosen.Has(ch)){return self.chosen.Get(ch);}
+        var selected:int32= -1;
+        for i in 0..self.faces.Len(){
+            const at=i as int32;var index=self.faces.Get(at);
+            if(index<0){
+                index=book.Demand(self.names.Get(at));
+                if(index<0){return -1;}
+                self.faces.Set(at,index);
+            }
+            const f=book.faces.Get(index).owner.Get();
+            const id=font.DynamicFontGlyphIndex(f,ch);
+            if(id>0){
+                const key=f.OutlineKey(id);
+                if(key!="" && f.outlineCache.Get(key).valid){selected=index;break;}
+            }
+        }
+        if(self.chosen.Len()>=4096){self.chosen.Clear();}
+        self.chosen.Set(ch,selected);return selected;
+    }
+}
 pub class Book {
+    sources:Map<string,Provider>;language:string;residentBytes:int64;byteLimit:int64;
+    loads:int64;releases:int64;loadError:string;
+    pub fn Defer(name:string,source:Source)->bool{
+        if(!Token(name) || self.index.Has(name) || self.sources.Has(name) || self.sources.Len()>=64){return false;}
+        self.sources.Set(name,new Provider{owner:Rc.New(new SourcePin{value:source})});self.stacks.Clear();self.revision+=1;
+        return true;
+    }
+    pub fn HasFace(name:string)->bool{return self.index.Has(name) || self.sources.Has(name);}
+    fn BeginLayout(){self.loadError="";}
+    pub fn LimitBytes(limit:int64)->bool{
+        if(limit<1 || limit>536870912 || limit<self.residentBytes){return false;}
+        self.byteLimit=limit;return true;
+    }
+    fn Demand(name:string)->int32{
+        if(self.index.Has(name)){return self.index.Get(name);}
+        if(self.loadError!=""){return -1;}
+        if(!self.sources.Has(name)){self.loadError="Unbound font "+name;return -1;}
+        const room=self.byteLimit-self.residentBytes;
+        if(room<1){self.loadError="Font byte limit reached";return -1;}
+        const pin=self.sources.Get(name);const provider=pin.owner.Get().value;
+        const f=provider.Fetch(name,self.language,room);
+        if(!font.DynamicFontValid(f) || f.bytes<1 || f.bytes>room){
+            self.loadError="Cannot load font "+name+" ("+f.error+")";return -1;
+        }
+        // Deferred loads append to the table without invalidating the
+        // layout that requested them. Existing face indices never move.
+        const id=self.faces.Len();
+        self.index.Set(name,id);self.faces.Push(new Face{alias:name,managed:true,owner:Rc.New(f)});
+        self.residentBytes+=f.bytes;self.loads+=1;return id;
+    }
+    // Explicitly registered faces stay pinned across language changes.
+    pub fn ReleaseManaged(){
+        var i=self.faces.Len();var changed=false;
+        while(i>0){
+            i-=1;const f=self.faces.Get(i);if(!f.managed){continue;}
+            self.residentBytes-=f.owner.Get().bytes;self.index.Remove(f.alias);
+            const last=self.faces.Len()-1;
+            if(i!=last){self.faces.Swap(i,last);self.index.Set(self.faces.Get(i).alias,i);}
+            self.faces.Pop();self.releases+=1;changed=true;
+        }
+        self.loadError="";self.stacks.Clear();
+        if(changed){self.work=Empty();self.coverage=Bytes.New(0);self.blur=Bytes.New(0);self.revision+=1;}
+    }
+    pub fn Language(value:string){
+        if(self.language==value){return;}
+        self.language=value;
+        if(self.sources.Len()>0){self.ReleaseManaged();}
+    }
+    fallback:List<string>;stacks:Map<string,Stack>;work:Layout;
     faces:List<Face>;index:Map<string,int32>;styles:Map<string,string>;revision:int64;percent:int64;
     // Effect scratch only. Published RGBA pictures always own independent pixels.
     coverage:bytes;blur:bytes;
@@ -171,10 +269,15 @@ pub class Book {
     }
     pub fn Register(name:string,f:font.DynamicFont)->bool{
         if(!Token(name) || !font.DynamicFontValid(f)){return false;}
-        const face=new Face{owner:Rc.New(f)};
-        if(self.index.Has(name)){self.faces.Set(self.index.Get(name),face);}
+        const face=new Face{alias:name,managed:false,owner:Rc.New(f)};
+        if(self.index.Has(name)){
+            const old=self.faces.Get(self.index.Get(name));
+            if(old.managed){self.residentBytes-=old.owner.Get().bytes;}
+            self.faces.Set(self.index.Get(name),face);
+        }
         else{self.index.Set(name,self.faces.Len());self.faces.Push(face);}
-        self.revision+=1;return true;
+        if(self.sources.Has(name)){self.sources.Remove(name);}
+        self.stacks.Clear();self.revision+=1;return true;
     }
     pub fn Define(name:string,spec:string)->bool{
         if(!Token(name) || !Valid(spec)){return false;}
@@ -182,50 +285,333 @@ pub class Book {
         return true;
     }
     pub fn Resolve(key:string)->string{
-        if(self.styles.Has(key)){return self.styles.Get(key);}
-        if(Valid(key)){return key;}
+        if(self.styles.Has(key)){return Inline(self.styles.Get(key));}
+        if(Valid(key)){return Inline(key);}
         return Preset(key);
     }
-    pub fn Raster(key:string,value:string,color:int64,w:int64,h:int64)->Result{
-        const out=NewResult(value,color,w,h);if(out.error!=""){return out;}
+    pub fn FamiliesFor(key:string)->List<string>{
         const spec=self.Resolve(key);
-        if(spec==""){out.error="Unknown text style "+key;return out;}
-        const fields=spec.Split(",");const name=fields.Get(0);const mode=fields.Get(3);
-        if(!self.index.Has(name)){out.error="Unbound font "+name;return out;}
-        var f=self.faces.Get(self.index.Get(name)).owner.Get();
-        var size=Math.Imax(8,(ParseI64(fields.Get(1))*self.percent+50)/100);
-        var wrap:int64=0;if(mode=="wrap"){wrap=w;}
-        var run=font.DynamicFontLayout(f,value,size,wrap);
-        // Preserve kerning and ligature clusters. Prefer a complete fallback
-        // run over a row containing replacement glyphs.
-        if(run.missing>0 && name!="sans" && self.index.Has("sans")){
-            const alt=self.faces.Get(self.index.Get("sans")).owner.Get();
-            const fallback=font.DynamicFontLayout(alt,value,size,wrap);
-            if(fallback.missing<run.missing){f=alt;run=fallback;}
+        if(spec==""){return List.New();}
+        return Families(spec.Split(",").Get(0));
+    }
+    // Default fallbacks may be declared before their assets finish loading.
+    // Snapshot the ordered names. Never retain a mutable caller list.
+    pub fn Fallback(names:List<string>)->bool{
+        if(names.Len()>16){return false;}
+        const next:List<string> = List.New();
+        for name in names{
+            if(!Token(name) || next.Contains(name)){return false;}
+            next.Push(name);
         }
-        if(mode=="fit" && (run.width>w || run.height>h)){
-            var lo:int64=8;var hi=size-1;
-            while(lo<hi){
-                const mid=(lo+hi+1)/2;const fit=font.DynamicFontLayout(f,value,mid,0);
-                if(fit.width<=w && fit.height<=h){lo=mid;}else{hi=mid-1;}
+        if(next.Join("|")!=self.fallback.Join("|")){
+            self.fallback=next;self.stacks.Clear();self.revision+=1;
+        }
+        return true;
+    }
+    fn Ready(name:string)->string{
+        if(self.stacks.Has(name)){return "";}
+        const stack=new Stack{names:List.New(),faces:List.New(),chosen:Map.New()};
+        for family in Families(name){
+            if(!self.HasFace(family)){return "Unbound font "+family;}
+            stack.names.Push(family);stack.faces.Push(self.index.GetOr(family,-1));
+        }
+        if(stack.faces.Len()==0){return "Invalid font stack";}
+        const primary=self.Demand(stack.names.Get(0));if(primary<0){return self.loadError;}
+        stack.faces.Set(0,primary);
+        for family in self.fallback{
+            if(self.HasFace(family) && !stack.names.Contains(family)){
+                stack.names.Push(family);stack.faces.Push(self.index.GetOr(family,-1));
             }
-            size=lo;run=font.DynamicFontLayout(f,value,size,0);
         }
-        if(mode=="ellipsis" && (run.width>w || run.lines>1)){
-            const suffix="…";const dot=font.DynamicFontLayout(f,suffix,size,0);
-            const parts:List<string> = List.New();
-            for g in run.glyphs{
-                if(g.y>0 || g.x+g.advance+dot.width>w){break;}
-                parts.Push(g.ch);
-            }
-            const missing=run.missing;
-            parts.Push(suffix);out.truncated=true;run=font.DynamicFontLayout(f,parts.Join(""),size,0);
-            run.missing=Math.Imax(run.missing,missing);
-        }
-        out.size=size;out.picture.rgba=Bytes.New((w*h*4) as int32);
-        out.Paint(f,run,fields.Get(2),color);
+        if(self.stacks.Len()>=64){self.stacks.Clear();}
+        self.stacks.Set(name,stack);return "";
+    }
+    pub fn Raster(key:string,value:string,color:int64,w:int64,h:int64)->Result{
+        return self.RasterStyled(key,value,color,w,h,Plain());
+    }
+    fn RasterStyled(key:string,value:string,color:int64,w:int64,h:int64,s:Spec)->Result{
+        const p=self.work;p.Arrange(self,key,value,color,w,h,s);
+        const out=p.Result(w,h);
+        if(out.error=="" && p.count>0){p.Paint(self,out,w,h);}
         return out;
     }
 }
 pub fn New()->Book{return new Book{faces:List.New(),index:Map.New(),styles:Map.New(),revision:0,percent:100,
-    coverage:Bytes.New(0),blur:Bytes.New(0)};}
+    sources:Map.New(),language:"en",residentBytes:0,byteLimit:134217728,loads:0,releases:0,loadError:"",
+    fallback:["sans"],stacks:Map.New(),work:Empty(),coverage:Bytes.New(0),blur:Bytes.New(0)};}
+
+// Both atlas and direct bitmap consumers use these same integer origins.
+// start/end identify the source cluster in Unicode scalars, including LF.
+pub class Glyph {
+    face:int32;id:int64;point:int64;ink:int64;tab:bool;missing:bool;
+    start:int32;end:int32;row:int32;x:int64;advance:int64;size:int64;
+    left:int64;baseline:int64;span:int32;
+}
+class Line {
+    width:int64;up:int64;down:int64;baseline:int64;pad:int64;
+    fn Include(f:font.DynamicFont,size:int64){
+        const asc=font.DynamicFontAscent(f,size);
+        self.up=Math.Imax(self.up,asc);
+        self.down=Math.Imax(self.down,font.DynamicFontLineHeight(f,size)-asc);
+    }
+}
+fn Scale(size:int64,scale:int64)->int64{return Math.Imax(8,(size*scale+5000)/10000);}
+fn Gap(px:int64,scale:int64)->int64{
+    if(px<0){return -((-px*scale+5000)/10000);}
+    return (px*scale+5000)/10000;
+}
+pub class Layout {
+    glyphs:List<Glyph>;rows:List<Line>;count:int32;used:int32;missing:int64;
+    width:int64;height:int64;top:int64;error:string;size:int64;
+    lines:int64;missingChars:string;fallbacks:int64;overflow:bool;truncated:bool;
+    measuredWidth:int64;measuredHeight:int64;tracking:int64;kern:bool;liga:bool;
+    next:List<int64>;unseen:Map<string,bool>;paperW:int64;paperH:int64;
+    fn Emit(face:int32,id:int64,s:Span,tab:bool,missing:bool,start:int32,end:int32,segment:int32){
+        if(self.used==self.glyphs.Len()){
+            self.glyphs.Push(new Glyph{face:face,id:id,point:s.size,ink:s.rgb,tab:tab,missing:missing,
+                start:start,end:end,row:0,x:0,advance:0,size:0,left:0,baseline:0,span:segment});
+        }else{
+            const g=self.glyphs.Get(self.used);
+            g.face=face;g.id=id;g.point=s.size;g.ink=s.rgb;g.tab=tab;g.missing=missing;
+            g.start=start;g.end=end;g.row=0;g.x=0;g.advance=0;g.size=0;g.left=0;g.baseline=0;g.span=segment;
+        }
+        self.used+=1;
+    }
+    fn Character(book:Book,s:Span,ch:string,i:int32,segment:int32){
+        const stack=book.stacks.Get(s.family);const primary=stack.faces.Get(0);
+        var lookup=ch;const tab=ch=="\t";if(tab){lookup=" ";}
+        var face=stack.Pick(book,lookup);const absent=face<0;
+        if(absent){
+            self.missing+=1;
+            if(!self.unseen.Has(ch)){self.unseen.Set(ch,true);self.missingChars+=ch;}
+            lookup="?";face=stack.Pick(book,lookup);
+            if(face<0){face=primary;}
+        }else if(face!=primary){self.fallbacks+=1;}
+        const id=font.DynamicFontGlyphIndex(book.faces.Get(face).owner.Get(),lookup);
+        self.Emit(face,id,s,tab,absent,i,i+1,segment);
+    }
+    fn Resolve(book:Book,value:string,spec:Spec,base:Span)->string{
+        const chars=value.Split("");var i:int32=0;var at:int32=0;
+        while(i<chars.Len()){
+            while(at<spec.runs.Len() && i>=spec.runs.Get(at).end){at+=1;}
+            var s=base;if(at<spec.runs.Len()){s=spec.runs.Get(at);}
+            const reason=book.Ready(s.family);if(reason!=""){return reason;}
+            const face=book.stacks.Get(s.family).faces.Get(0);
+            while(i<chars.Len() && i<s.end){
+                const ch=chars.Get(i);
+                if(ch=="\r" || ch=="\n"){
+                    const start=i;i+=1;
+                    if(ch=="\r" && i<chars.Len() && chars.Get(i)=="\n"){i+=1;}
+                    self.Emit(face,-1,s,false,false,start,i,at);
+                }else{
+                    self.Character(book,s,ch,i,at);if(book.loadError!=""){return book.loadError;}i+=1;
+                }
+            }
+        }
+        while(self.glyphs.Len()>self.used){self.glyphs.Pop();}
+        if(self.liga){self.Ligatures(book);}
+        return "";
+    }
+    // Compact GSUB clusters in place. Boundaries, missing glyphs, tabs and
+    // font changes end a cluster. A fit search never repeats substitution.
+    fn Ligatures(book:Book){
+        var at:int32=0;var kept:int32=0;
+        while(at<self.used){
+            const g=self.glyphs.Get(at);var step:int32=1;
+            const f=book.faces.Get(g.face).owner.Get();
+            if(g.id>0 && !g.tab && !g.missing && font.DynamicFontHasLigatures(f)){
+                self.next.Clear();var k=at+1;
+                while(k<self.used && self.next.Len()<15){
+                    const n=self.glyphs.Get(k);
+                    if(g.face!=n.face || n.id<=0 || n.tab || n.missing || n.span!=g.span){break;}
+                    self.next.Push(n.id);k+=1;
+                }
+                if(self.next.Len()>0){
+                    const hit=font.DynamicFontMatchLigature(f,g.id,self.next);
+                    if(hit.found && hit.components>=2 && hit.components<=self.next.Len()+1 && hit.glyphId>0 && hit.glyphId<f.numGlyphs){
+                        step=hit.components as int32;g.id=hit.glyphId;g.end=self.glyphs.Get(at+step-1).end;
+                    }
+                }
+            }
+            if(kept!=at){self.glyphs.Swap(kept,at);}
+            kept+=1;at+=step;
+        }
+        self.used=kept;while(self.glyphs.Len()>kept){self.glyphs.Pop();}
+    }
+    fn AddLine(){
+        if(self.count==self.rows.Len()){
+            self.rows.Push(new Line{width:0,up:0,down:0,baseline:0,pad:0});
+        }
+        const line=self.rows.Get(self.count);line.width=0;line.up=0;line.down=0;line.pad=0;
+        self.count+=1;
+    }
+    fn Measure(book:Book,scale:int64,leading:int64,wrap:int64){
+        self.count=0;self.width=0;self.height=0;self.top=0;
+        if(self.glyphs.Len()==0){return;}
+        const gap=Gap(self.tracking,scale);
+        self.AddLine();var line=self.rows.Get(0);
+        var last:int64=0;var face:int32= -1;var size:int64=0;
+        for g in self.glyphs{
+            const f=book.faces.Get(g.face).owner.Get();
+            g.size=Scale(g.point,scale);
+            if(g.id<0){
+                if(line.up+line.down==0){line.Include(f,g.size);}
+                self.AddLine();line=self.rows.Get(self.count-1);last=0;continue;
+            }
+            var kern:int64=0;
+            if(self.kern && last>0 && face==g.face && size==g.size && !g.tab && !g.missing){
+                kern=font.DynamicFontKerningGidPx(f,last,g.id,g.size);
+            }
+            if(line.width>0){kern=Math.Imax(-line.width,kern+gap);}
+            g.advance=font.DynamicFontAdvanceGidPx(f,g.id,g.size);
+            if(g.tab){g.advance*=4;}
+            if(wrap>0 && line.width>0 && line.width+kern+g.advance>wrap){
+                self.AddLine();line=self.rows.Get(self.count-1);kern=0;
+            }
+            g.row=self.count-1;g.x=line.width+kern;
+            line.width=g.x+g.advance;line.Include(f,g.size);
+            self.width=Math.Imax(self.width,line.width);
+            face=g.face;size=g.size;last=g.id;if(g.tab || g.missing){last=0;}
+        }
+        if(line.up+line.down==0){
+            const tail=self.glyphs.Get(self.glyphs.Len()-1);
+            line.Include(book.faces.Get(tail.face).owner.Get(),tail.size);
+        }
+        var y:int64=0;
+        for i in 0..self.count{
+            const l=self.rows.Get(i as int32);const natural=l.up+l.down;
+            var step=natural;
+            if(leading>0){step=Math.Imax(1,(leading*scale+5000)/10000);}
+            const offset=(step-natural)/2;
+            l.baseline=y+offset+l.up;
+            self.top=Math.Imin(self.top,y+offset);
+            self.height=Math.Imax(self.height,y+offset+natural);
+            y+=step;
+        }
+        self.height=Math.Imax(y,self.height)-self.top;
+    }
+    fn Elide(book:Book,base:Span,space:int64,scale:int64){
+        // The stack may have been evicted while shaping many styled runs.
+        self.error=book.Ready(base.family);if(self.error!=""){return;}
+        self.Character(book,base,"…",base.end as int32,-1);
+        if(book.loadError!=""){self.error=book.loadError;return;}
+        const dot=self.glyphs.Pop();
+        const f=book.faces.Get(dot.face).owner.Get();const size=Scale(dot.point,scale);
+        const avail=space-font.DynamicFontAdvanceGidPx(f,dot.id,size);
+        const gap=Gap(self.tracking,scale);
+        while(self.glyphs.Len()>0){
+            const g=self.glyphs.Get(self.glyphs.Len()-1);var kern:int64=0;
+            if(self.kern && g.id>0 && g.face==dot.face && g.size==size && !g.tab && !g.missing && !dot.missing){
+                kern=font.DynamicFontKerningGidPx(f,g.id,dot.id,size);
+            }
+            if(g.id>0 && g.row==0 && g.x+g.advance+kern+gap<=avail){break;}
+            self.glyphs.Pop();
+        }
+        self.used=self.glyphs.Len();
+        self.Emit(dot.face,dot.id,base,false,dot.missing,base.end as int32,base.end as int32,-1);
+    }
+    fn Arrange(book:Book,key:string,value:string,color:int64,w:int64,h:int64,s:Spec){
+        self.paperW=w;self.paperH=h;self.error="";self.used=0;self.count=0;
+        self.size=0;self.lines=0;self.missing=0;self.fallbacks=0;self.missingChars="";self.unseen.Clear();
+        self.overflow=false;self.truncated=false;self.measuredWidth=0;self.measuredHeight=0;
+        if(w<1 || h<1 || w>4096 || h>4096 || w*h>4194304 || value.Len()>4096 || color<0 || color>16777215){
+            self.error="Invalid label dimensions, text or color";return;
+        }
+        if(!s.ok){self.error="Invalid Label effects or style runs";return;}
+        const style=book.Resolve(key);if(style==""){self.error="Unknown text style "+key;return;}
+        const fields=style.Split(",");const align=fields.Get(2);const mode=fields.Get(3);
+        self.tracking=0;self.kern=true;self.liga=true;var leading=s.height;
+        if(fields.Len()==8){
+            self.tracking=ParseI64(fields.Get(4));
+            if(leading==0){leading=ParseI64(fields.Get(5));}
+            self.kern=fields.Get(6)=="1";self.liga=fields.Get(7)=="1";
+        }
+        const base=new Span{end:value.Len(),family:fields.Get(0),size:ParseI64(fields.Get(1)),rgb:color};
+        book.BeginLayout();
+        if(value=="" && book.sources.Len()>0){
+            for name in Families(base.family){if(!book.HasFace(name)){self.error="Unbound font "+name;return;}}
+            self.glyphs.Clear();return;
+        }
+        if(s.runs.Len()==0 || value==""){
+            self.error=book.Ready(base.family);if(self.error!=""){return;}
+        }
+        self.error=self.Resolve(book,value,s,base);if(self.error!=""){return;}
+        var left=s.stroke;var top=s.stroke;var right=s.stroke;var bottom=s.stroke;
+        if(s.alpha>0){
+            left+=Math.Imax(0,s.blur-s.dx);right+=Math.Imax(0,s.blur+s.dx);
+            top+=Math.Imax(0,s.blur-s.dy);bottom+=Math.Imax(0,s.blur+s.dy);
+        }
+        const space=w-left-right;const room=h-top-bottom;
+        var wrap:int64=0;if(mode=="wrap"){wrap=Math.Imax(1,space);}
+        var scale=book.percent*100;
+        self.Measure(book,scale,leading,wrap);
+        if(mode=="fit" && (self.width>space || self.height>room)){
+            // Once the largest run has reached 8 px, shrinking just the
+            // leading would let overlapping lines masquerade as a fit.
+            var largest=base.size;for g in self.glyphs{largest=Math.Imax(largest,g.point);}
+            var lo=Math.Imin(scale,80000/largest);var hi=scale-1;
+            while(lo<hi){
+                const mid=(lo+hi+1)/2;self.Measure(book,mid,leading,0);
+                if(self.width<=space && self.height<=room){lo=mid;}else{hi=mid-1;}
+            }
+            scale=lo;self.Measure(book,scale,leading,0);
+        }
+        if(mode=="ellipsis" && (self.width>space || self.count>1) && self.glyphs.Len()>0){
+            self.Elide(book,base,space,scale);if(self.error!=""){return;}
+            self.Measure(book,scale,leading,0);self.truncated=true;
+        }
+        self.size=Scale(base.size,scale);self.lines=self.count;
+        if(self.count==0){return;}
+        self.measuredWidth=self.width+left+right;self.measuredHeight=self.height+top+bottom;
+        self.overflow=self.measuredWidth>w || self.measuredHeight>h;
+        for i in 0..self.count{
+            const line=self.rows.Get(i as int32);const extra=Math.Imax(0,space-line.width);
+            if(align=="right"){line.pad=extra;}else if(align=="center"){line.pad=extra/2;}
+        }
+        const y=top+Math.Imax(0,room-self.height)/2-self.top;
+        for g in self.glyphs{
+            if(g.id<0){continue;}
+            const row=self.rows.Get(g.row);g.left=left+row.pad+g.x;g.baseline=y+row.baseline;
+        }
+    }
+    pub fn Result(w:int64,h:int64)->Result{
+        const out=NewResult("",0,w,h);
+        if(self.error!=""){out.error=self.error;return out;}
+        if(w!=self.paperW || h!=self.paperH){out.error="Layout size changed";return out;}
+        if(out.error!=""){return out;}
+        out.size=self.size;out.lines=self.lines;out.missing=self.missing;out.missingChars=self.missingChars;
+        out.fallbacks=self.fallbacks;out.measuredWidth=self.measuredWidth;out.measuredHeight=self.measuredHeight;
+        out.overflow=self.overflow;out.truncated=self.truncated;
+        for g in self.glyphs{if(g.id>0){out.glyphs+=1;}}
+        out.picture.rgba=Bytes.New((w*h*4) as int32);return out;
+    }
+    fn Paint(book:Book,out:Result,w:int64,h:int64){
+        for g in self.glyphs{
+            if(g.id<=0 || g.left>w+2*g.size || g.baseline>h+3*g.size){continue;}
+            const f=book.faces.Get(g.face).owner.Get();
+            const key=f.BitmapKey(g.id,g.size);if(key==""){continue;}
+            const bmp=f.bitmapCache.Get(key);if(!bmp.valid){continue;}
+            const gx=g.left+bmp.offsetX;const gy=g.baseline+bmp.offsetY;
+            const l=Math.Imax(0,-gx);const r=Math.Imin(bmp.width,w-gx);
+            const t=Math.Imax(0,-gy);const b=Math.Imin(bmp.height,h-gy);
+            if(l>=r || t>=b){continue;}
+            for dy in t..b{for dx in l..r{
+                const a=bmp.pixels.Get((dy*bmp.width+dx) as int32);
+                if(a>0){out.Blend((((gy+dy)*w+gx+dx)*4) as int32,g.ink,a,false);}
+            }}
+        }
+    }
+}
+fn Empty()->Layout{
+    return new Layout{glyphs:List.New(),rows:List.New(),count:0,used:0,missing:0,width:0,height:0,top:0,
+        error:"",size:0,lines:0,missingChars:"",fallbacks:0,overflow:false,truncated:false,measuredWidth:0,
+        measuredHeight:0,tracking:0,kern:true,liga:true,next:List.New(),unseen:Map.New(),paperW:0,paperH:0};
+}
+// Explicitly returned layouts own their glyphs and remain independent of
+// subsequent calls to Book.Raster, whose private work buffer is reusable.
+pub fn ShapeStyled(book:Book,key:string,value:string,color:int64,w:int64,h:int64,s:Spec)->Layout{
+    const p=Empty();p.Arrange(book,key,value,color,w,h,s);return p;
+}
+pub fn Shape(book:Book,key:string,value:string,color:int64,w:int64,h:int64)->Layout{
+    return ShapeStyled(book,key,value,color,w,h,Plain());
+}

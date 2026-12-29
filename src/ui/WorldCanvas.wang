@@ -11,7 +11,7 @@ import "Event.wang" as event;
 pub class Surface {
     id:int64;sys:ui.CanvasSystem;texture:image.Image;
     center:m.Vec3;right:m.Vec3;up:m.Vec3;width:float64;height:float64;
-    billboard:bool;twoSided:bool;radius:int64;background:int64;colorKey:int64;
+    billboard:bool;twoSided:bool;smooth:bool;radius:int64;background:int64;colorKey:int64;
     opacity:int64;alpha:List<int64>;hitAlpha:int64;
     buttonsOnly:bool;dirty:bool;ids:List<int64>;rects:List<m.Rect>;
 
@@ -127,7 +127,7 @@ pub class Frame {
         self.submitted.Remove(s.id);self.surfaces.Pop();self.pins.Pop();return false;
     }
 
-    fn Paint(s:Surface,ticket:int64,depth:float64,x:int64,y:int64,tx:int64,ty:int64)->bool{
+    fn Paint(s:Surface,ticket:int64,depth:float64,x:int64,y:int64,tx:int64,ty:int64,u:int64,v:int64)->bool{
         const dst=self.img;const ix=(y*dst.w+x) as int32;
         const old=dst.depth.Get(ix);
         if(old!=1.0 && depth<=old){return false;}
@@ -136,8 +136,24 @@ pub class Frame {
         var coverage=s.opacity;
         if(s.alpha.Len()>0){coverage=(coverage*image.ClampByte(s.alpha.Get(pixel as int32))+127)/255;}
         if(coverage<=0){return false;}
-        const red=src.rgb.Get(k);const green=src.rgb.Get(k+1);const blue=src.rgb.Get(k+2);
+        var red=src.rgb.Get(k);var green=src.rgb.Get(k+1);var blue=src.rgb.Get(k+2);
         if(s.colorKey>=0 && red*65536+green*256+blue==s.colorKey){return false;}
+        // Filter only color. The original winning texel still owns the
+        // pointer and depth. Masked and keyed textures keep exact edges.
+        if(u>=0){
+            const a=Math.Imax(0,Math.Imin(u-128,(src.w-1)*256));
+            const b=Math.Imax(0,Math.Imin(v-128,(src.h-1)*256));
+            const fx=a%256;const fy=b%256;const left=a/256;const top=b/256;
+            const i=((top*src.w+left)*3) as int32;
+            var j=i;if(left+1<src.w){j+=3;}
+            var step:int32=0;if(top+1<src.h){step=(src.w*3) as int32;}
+            const colors=src.rgb;
+            const tl=(256-fx)*(256-fy);const tr=fx*(256-fy);
+            const bl=(256-fx)*fy;const br=fx*fy;
+            red=(colors.Get(i)*tl+colors.Get(j)*tr+colors.Get(i+step)*bl+colors.Get(j+step)*br+32768)/65536;
+            green=(colors.Get(i+1)*tl+colors.Get(j+1)*tr+colors.Get(i+step+1)*bl+colors.Get(j+step+1)*br+32768)/65536;
+            blue=(colors.Get(i+2)*tl+colors.Get(j+2)*tr+colors.Get(i+step+2)*bl+colors.Get(j+step+2)*br+32768)/65536;
+        }
         if(coverage==255){image.Plot(dst,x,y,red,green,blue);}
         else{image.Blend(dst,x,y,red,green,blue,coverage);}
         dst.StoreInverseDepth(ix,depth);
@@ -158,15 +174,17 @@ pub class Frame {
         // Reuse one source-column lookup per destination column across
         // every row. Opaque panels never need a per-sample mask or blend.
         while(cols.Len()<r){cols.Push(0);}
-        for x in l..r{cols.Set(x as int32,((x-s.pinX)*2+1)*src.w/(2*s.pinW));}
+        const filtered=s.smooth && s.colorKey<0 && s.alpha.Len()==0 && (s.pinW!=src.w || s.pinH!=src.h);
+        var units:int64=1;if(filtered){units=256;}
+        for x in l..r{cols.Set(x as int32,((x-s.pinX)*2+1)*src.w*units/(2*s.pinW));}
         const colors=src.rgb;const rgb=dst.rgb;const depths=dst.depth;const owners=self.owners;
         const hit=s.hitAlpha<=255;
         // Depth 1.0 denotes an untouched target in the shared mesh buffer.
         var stored=depth;if(depth==1.0){stored=1.0000000000000002;}
-        const opaque=s.radius==0 && s.colorKey<0 && s.opacity==255 && s.alpha.Len()==0;
+        const opaque=!filtered && s.radius==0 && s.colorKey<0 && s.opacity==255 && s.alpha.Len()==0;
         var written:int64=0;
         for y in t..b{
-            const ty=((y-s.pinY)*2+1)*src.h/(2*s.pinH);
+            const ty=((y-s.pinY)*2+1)*src.h*units/(2*s.pinH);
             if(opaque){
                 const row=ty*src.w;const start=y*dst.w;
                 for x in l..r{
@@ -182,7 +200,8 @@ pub class Frame {
                 }
             }else{
                 for x in l..r{
-                    if(self.Paint(s,ticket,depth,x,y,cols.Get(x as int32),ty)){written+=1;}
+                    const tx=cols.Get(x as int32);var u:int64= -1;if(filtered){u=tx;}
+                    if(self.Paint(s,ticket,depth,x,y,tx/units,ty/units,u,ty)){written+=1;}
                 }
             }
         }
@@ -292,7 +311,16 @@ pub class Frame {
                         }else{
                             tx=(su*(src.w as float64)) as int64;ty=(sv*(src.h as float64)) as int64;
                         }
-                        if(self.Paint(s,ticket,1.0/z,x,y,tx,ty)){written+=1;}
+                        var sampleX:int64= -1;var sampleY:int64=0;
+                        if(s.smooth && s.colorKey<0 && s.alpha.Len()==0){
+                            if(sw>0){
+                                sampleX=((x-sx)*2+1)*src.w*128/sw;sampleY=((y-sy)*2+1)*src.h*128/sh;
+                            }else{
+                                sampleX=Math.Round(su*(src.w as float64)*256.0) as int64;
+                                sampleY=Math.Round(sv*(src.h as float64)*256.0) as int64;
+                            }
+                        }
+                        if(self.Paint(s,ticket,1.0/z,x,y,tx,ty,sampleX,sampleY)){written+=1;}
                     }
                 }
                 x+=1;
@@ -329,7 +357,7 @@ pub fn Surface(id:int64,w:int64,h:int64)->Surface {
     if(id<0 || w<1 || h<1 || w>2048 || h>2048){Panic("world_canvas: invalid id or texture size");}
     return new Surface{id:id,sys:ui.CanvasNew(w,h,1.0,0,"WorldSpace"),texture:image.ImageNew(w,h),
         center:m.V3(0.0,0.0,0.0),right:m.V3(1.0,0.0,0.0),up:m.V3(0.0,1.0,0.0),
-        width:(w as float64)/100.0,height:(h as float64)/100.0,billboard:false,twoSided:false,
+        width:(w as float64)/100.0,height:(h as float64)/100.0,billboard:false,twoSided:false,smooth:false,
         radius:0,background:0x131c2b,colorKey: -1,opacity:255,alpha:List.New(),hitAlpha:1,
         pinX:0,pinY:0,pinW:0,pinH:0,pinDepth:0.0,buttonsOnly:true,dirty:true,ids:List.New(),rects:List.New()};
 }

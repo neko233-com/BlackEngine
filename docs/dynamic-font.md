@@ -1,5 +1,84 @@
 # 原生动态 TTF/OTF 字体与热加载
 
+## 先给标题加描边和阴影
+
+在画布设计器中选中 Label，进入「描边与投影」。点击「标题」「按钮」或「柔和」即可预览效果。两组开关独立，颜色支持色块和六位 RGB。宽度、横纵偏移、模糊和不透明度可直接输入或步进修改。「清除」只移除效果，保留行高和混排文字。排版页可以切换轮廓与 SDF，调整字距、行高、字偶距、连字、对齐和换行。使用「重载字库」检查项目字体文件，替换失败时保留当前画面和草稿。
+
+运行时使用同一份画布。以下示例用项目中已有的 `title` 标签，`body` 是画布文本，`language` 来自宿主。空清单使用游戏资源目录中的 `assets/fonts/NotoSansSC-Regular.ttf` 与 `NotoSerifSC-Regular.ttf`。只需随游戏提供会实际用到的字体及相应许可。字体按需读取，无需提前收集字形或生成图集。
+
+```wang
+import "../src/ui/UiDocument.wang" as screen;
+const doc=screen.OpenProject(body,Bytes.New(0),language);
+Assert(doc.error=="");
+Assert(doc.Effect("title","title"));
+Assert(doc.Draw(img));
+```
+
+也可以只改一个效果。下列操作不改变另一种效果或任何分段字体。传入 0 宽度或 0 不透明度可单独关闭。
+
+```wang
+doc.Stroke("title",2,0x142034);
+doc.Shadow("title",1,3,3,0x081325,160);
+doc.Effect("title","clear");
+```
+
+Agent 在同一条编辑操作中使用具名属性。先 `be ui inspect FILE.canvas`，再用 `be ui apply FILE.canvas edits.json --expect REVISION` 原地提交，也可以 `be ui patch FILE.canvas edits.json NEW.canvas` 输出新文件。
+
+```json
+[
+  {"target":"title","effect":"title","strokeWidth":2,"strokeColor":"142034","shadowAlpha":180},
+  {"target":"caption","effect":"soft","shadowX":1,"shadowY":2,"shadowBlur":3,"shadowColor":"081325"}
+]
+```
+
+## 项目字库与按需读取
+
+在存在 assets 目录的项目运行 `be ui fonts Game --init`，创建 `Game/assets/fonts/ui.fonts.json`。已有同名文件时会拒绝覆盖。运行 `be ui fonts Game` 查看可用字族、样式和回退顺序。列出字库不会读取字体文件。以下清单中示例文件名换成自己的字体，放到项目的 `assets/fonts/` 下。
+
+```json
+{
+  "format":"be.fonts/1",
+  "faces":[
+    {"name":"region","path":"assets/fonts/Latin.otf",
+     "locales":{"zh-CN":"assets/fonts/SC.ttf","zh-TW":"assets/fonts/TC.ttf","ja":"assets/fonts/JP.ttf"}}
+  ],
+  "fallback":"sans",
+  "styles":[
+    {"name":"hero","spec":"region,42,center,fit,1,0,1,1","mode":"sdf","effect":"title"},
+    {"name":"dialogue","spec":"region|sans,20,left,wrap,0,32,1,1","effect":"soft"}
+  ]
+}
+```
+
+控件只需选择 `hero` 或 `dialogue`。同一份清单可以直接作为 `OpenProject` 的第二个参数传入。每个标签优先查自己的字族栈，只有缺失字形才尝试后续字族和全局 fallback。隐藏、完全裁掉或空白字符串的标签不会加载新字体。语言切换会清掉按需持有的字库和派生缓存，下一次绘制按新语言加载。用 `Book.Register` 手工常驻的字体会继续保留。单个 Renderer 用于同一活动语言的多份文档，同时展示不同语言建议分别持有 Renderer。
+
+字体映射优先使用明确地区，然后回退到语言和默认路径。简繁中文沿用引擎的 zh-CN、zh-TW 规范。译文文件可在原有英文、简体和繁体字段之外增加 `translations`。例如以下配置在 fr-CA 下显示 Recruter。
+
+```json
+{"format":"be.ui/1","layers":[
+  {"target":"caption","en":"Recruit","zh-CN":"加入队伍","zh-TW":"加入隊伍","translations":{"fr":"Recruter","ja":"加入する"}}
+]}
+```
+
+四段规格依次为字族栈、字号、对齐和溢出策略。可选的后四段依次为字距、行高、GPOS 字偶距开关和 GSUB 连字开关。字距为 −32 到 128 像素，行高为 0 到 512 像素，0 使用自动度量。内联样式前加 `sdf:` 选择 SDF。样式库用 `mode` 字段。普通小字可用 outline，频繁变动字号的计数器和放大的标题可用 sdf。
+
+## UI、场景文字与检查
+
+- `doc.Draw(img)` 绘制屏幕 UI。`doc.Project(frame)` 将相同的多行、混排、描边和阴影投影到场景。含 Label 的画布默认平滑采样，仍用原始像素计算深度和命中。颜色键和独立透明度蒙版保持精确采样。
+- `doc.Solid("title",0.01,0.045)` 从当前语言的文字生成带孔洞、前后面及侧壁的实体网格。两个数字分别是每像素世界单位和挤出厚度。检查返回值的 error 后，用 mesh 创建场景实体。该路径保留基础字族栈、字距、对齐与显式换行，使用场景材质和灯光，不烘焙 UI 颜色分段、二维描边投影、自动换行或省略号。
+- 多份文档通过 `UiDocument.Shared(asset,renderer)` 复用同一个 TextRenderer。虚拟列表调用 `view.UseRenderer(renderer,style)`。归档或流式资源宿主可实现 `Typography.Source.Fetch`，用 `renderer.Mount` 绑定。调用 `renderer.ReleaseManaged()` 可在卸载场景时清掉托管字体、标签缓存与 SDF 图集。
+- `Book.LimitBytes` 限制按需字体的源数据字节数，默认合计 128 MiB，文件入口单个最大 32 MiB。`DynamicFont.Budget` 限制最近使用的位图数量和覆盖像素，总量超限时最多允许单个超大字形单独占用。轮廓与位图分别淘汰。SDF 图集按行增长，默认边长上限 2048，空图集不分配纹理。`Renderer.Budget` 设定完整标签的数量和像素预算，默认 128 个、合计 2,097,152 像素。
+
+```text
+be ui font-check Game/assets/Gear.canvas --profile strings.json --languages en,zh-CN,zh-TW,fr-CA --scale 125 --strict
+be ui render Game/assets/Gear.canvas flat.png --mode sdf
+be ui render Game/assets/Gear.canvas world.png --world --profile strings.json --lang fr-CA
+be ui render Game/assets/Gear.canvas solid.png --mesh title
+be ui verify-fonts
+```
+
+检查报告列出每个可见标签的实际字号、行数、回退字形数、缺失字符和溢出。严格模式在缺字或溢出时返回非零。sourceBytes 是当前托管字体的源文件字节数，labelBytes 是缓存标签的 RGBA 字节数，sdfBytes 是图集字节数。以上数值不包括整个进程的内存、网格和其它引擎数据。SDF 目前由 CPU 生成并采样到透明贴图。复杂文字的完整双向排版、上下文塑形、彩色 Emoji 和可变字体轴仍有限制。
+
 现有 `Text.wang`（5×7 ASCII 点阵）与 `FontAtlas.wang`（BEF1 预烘焙图集）保持不变。本模块不依赖预生成图集：直接从运行时 TrueType (`glyf`) 或 OpenType CFF (`CFF `) 字节解析轮廓、按需反走样光栅化并缓存字形，支持按区域/语言解析字体栈与事务式热替换。对应 TMP 的动态字体优势（任意字号清晰、不预烘焙静态图集），但实现为纯 Wang 运行时。
 
 ## 1. `src/ui/DynamicFont.wang`

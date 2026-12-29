@@ -4,25 +4,47 @@
 import "RichLabel.wang" as rich;
 import "CanvasAsset.wang" as asset;
 import "CanvasSystem.wang" as ui;
+import "TextRenderer.wang" as render;
+import "VectorText3D.wang" as vector;
 import "Typography.wang" as typeface;
 import "WorldCanvas.wang" as world;
 import "Event.wang" as event;
-import "DateTimePicker.wang" as locale;
+import "FontLibrary.wang" as library;
 import "../core/Image.wang" as image;
 @Version("1")
 
 class TextSlot {
     row:int32;extra:string;style:string;value:string;ink:int64;w:int64;h:int64;revision:int64;
-    missing:int64;overflow:bool;
-    en:string;cn:string;tw:string;localized:bool;
+    missing:int64;overflow:bool;fallbacks:int64;missingChars:string;glyphs:int64;
+    size:int64;lines:int64;measuredW:int64;measuredH:int64;renderVersion:int64;active:bool;
+    en:string;cn:string;tw:string;localized:bool;translations:Map<string,string>;
 }
+class SolidLabel {style:string;engine:Rc<vector.Cache>;}
 class Link {row:int32;property:string;}
 class Links {values:List<Link>;}
 pub class Document {
     owner:Rc<asset.Asset>;source:asset.Asset;fonts:Rc<typeface.Book>;
     rows:Map<string,int32>;labels:List<TextSlot>;labelIndex:Map<int32,int32>;
     actions:Map<int32,string>;bindings:Map<string,Links>;language:string;error:string;
+    solids:Map<int32,SolidLabel>;
+    renderer:Rc<render.Renderer>;fallbacks:int64;glyphs:int64;
     rasterized:int64;missing:int64;overflow:int64;
+    pub fn Metrics()->json{
+        const rows=Json.Array();const engine=self.renderer.Get();
+        for slot in self.labels{
+            if(!slot.active){continue;}
+            const item=Json.Object();Json.Put(item,"uid",Json.FromI64(asset.Uid(self.source,slot.row)));
+            Json.Put(item,"name",Json.FromString(self.source.names.Get(slot.row)));
+            Json.Put(item,"mode",Json.FromString(engine.Mode(slot.style)));Json.Put(item,"style",Json.FromString(slot.style));
+            Json.Put(item,"size",Json.FromI64(slot.size));Json.Put(item,"lines",Json.FromI64(slot.lines));
+            Json.Put(item,"glyphs",Json.FromI64(slot.glyphs));Json.Put(item,"missing",Json.FromI64(slot.missing));
+            Json.Put(item,"missingChars",Json.FromString(slot.missingChars));
+            Json.Put(item,"fallbacks",Json.FromI64(slot.fallbacks));Json.Put(item,"overflow",Json.FromBool(slot.overflow));
+            Json.Put(item,"width",Json.FromI64(slot.measuredW));Json.Put(item,"height",Json.FromI64(slot.measuredH));
+            Json.Push(rows,item);
+        }
+        return rows;
+    }
 
     fn Fail(why:string)->bool{self.error=why;return false;}
     pub fn Find(key:string)->int32{return self.rows.GetOr(key,-1);}
@@ -67,6 +89,35 @@ pub class Document {
         if(!self.labelIndex.Has(row) || !rich.ValidSpec(extra)){return self.Fail("Invalid text runs or effects");}
         self.source.extras.Set(row,extra);return true;
     }
+    fn EffectFields(key:string,start:int32,count:int32,values:string)->bool{
+        const row=self.Find(key);
+        if(!self.labelIndex.Has(row)){return self.Fail("Expected a Label");}
+        const prior=self.renderer.Get().Extra(self.source.styles.Get(row),self.source.extras.Get(row));
+        const extra=rich.WithEffect(prior,start,count,values);
+        if(extra==""){return self.Fail("Invalid text effect settings");}
+        return self.RichText(key,extra);
+    }
+    pub fn Effect(key:string,preset:string)->bool{
+        return self.EffectFields(key,1,7,rich.EffectPreset(preset));
+    }
+    pub fn Stroke(key:string,width:int64,rgb:int64)->bool{
+        return self.EffectFields(key,1,2,ToString(width)+","+rich.Hex(rgb));
+    }
+    pub fn Shadow(key:string,x:int64,y:int64,blur:int64,rgb:int64,alpha:int64)->bool{
+        return self.EffectFields(key,3,5,ToString(x)+","+ToString(y)+","+ToString(blur)+","+rich.Hex(rgb)+","+ToString(alpha));
+    }
+    // Resolve the very same localized caption for an extruded mesh.
+    // Each layer reuses geometry until the style, text, scale or font changes.
+    pub fn Solid(key:string,unitsPerPixel:float64,depth:float64)->vector.Result{
+        const row=self.Find(key);
+        if(!self.labelIndex.Has(row)){return vector.Empty("Expected a Label name or #UID");}
+        self.renderer.Get().Language(self.language);
+        const style=self.source.styles.Get(row);
+        if(!self.solids.Has(row) || self.solids.Get(row).style!=style){
+            self.solids.Set(row,new SolidLabel{style:style,engine:Rc.New(vector.FromBook(self.fonts.Get(),style))});
+        }
+        return self.solids.Get(row).engine.Get().BuildStyled(self.source.panel.sys.elements.Get(row).text,unitsPerPixel,depth);
+    }
     pub fn Tint(key:string,rgb:int64)->bool{
         const row=self.Find(key);
         if(row<0 || rgb<0 || rgb>16777215){return self.Fail("Invalid target or RGB");}
@@ -88,16 +139,34 @@ pub class Document {
         var text=slot.en;
         if(self.language=="zh-CN" && slot.cn!=""){text=slot.cn;}
         if(self.language=="zh-TW" && slot.tw!=""){text=slot.tw;}
+        var tag=self.language;
+        while(tag!=""){
+            if(slot.translations.Has(tag) && slot.translations.Get(tag)!=""){
+                text=slot.translations.Get(tag);break;
+            }
+            tag=library.Parent(tag);
+        }
         self.Caption(slot.row,text);
     }
     pub fn Localize(key:string,en:string,cn:string,tw:string)->bool{
         const row=self.Find(key);
         if(!self.labelIndex.Has(row) || en.Len()>4096 || cn.Len()>4096 || tw.Len()>4096){return self.Fail("Invalid localized label");}
         const slot=self.labels.Get(self.labelIndex.Get(row));
-        slot.en=en;slot.cn=cn;slot.tw=tw;slot.localized=true;self.Translate(slot);return true;
+        slot.translations.Clear();slot.en=en;slot.cn=cn;slot.tw=tw;slot.localized=true;self.Translate(slot);return true;
+    }
+    pub fn Translation(key:string,code:string,value:string)->bool{
+        const tag=library.Language(code);const row=self.Find(key);
+        if(tag=="" || !self.labelIndex.Has(row) || value.Len()>4096){return self.Fail("Invalid translation");}
+        const slot=self.labels.Get(self.labelIndex.Get(row));
+        if(!slot.localized){return self.Fail("Call Localize with a fallback first");}
+        if(slot.translations.Len()>=64 && !slot.translations.Has(tag)){return self.Fail("Too many translations");}
+        slot.translations.Set(tag,value);self.Translate(slot);return true;
     }
     pub fn Language(code:string){
-        self.language=locale.Locale(code);
+        var next=library.Language(code);if(next==""){next="en";}
+        if(next!=self.language){self.solids.Clear();}
+        self.language=next;
+        self.renderer.Get().Language(self.language);
         for slot in self.labels{if(slot.localized){self.Translate(slot);}}
     }
 
@@ -147,23 +216,29 @@ pub class Document {
     pub fn Sync()->bool{
         if(self.source.error!=""){return self.Fail(self.source.error);}
         const sys=self.source.panel.sys;ui.CanvasLayout(sys);
-        const book=self.fonts.Get();self.missing=0;self.overflow=0;self.error="";
+        const book=self.fonts.Get();const renderer=self.renderer.Get();
+        if(book.language!=self.language){renderer.Language(self.language);}
+        self.missing=0;self.overflow=0;self.fallbacks=0;self.glyphs=0;self.error="";
         var pixels:int64=0;
         for slot in self.labels{
-            const e=sys.elements.Get(slot.row);
+            const e=sys.elements.Get(slot.row);slot.active=false;
             if(!e.eff_visible || e.draw_rect.w<=0.0 || e.draw_rect.h<=0.0){continue;}
             const w=Math.Round(e.rect.w) as int64;const h=Math.Round(e.rect.h) as int64;
             const style=self.source.styles.Get(slot.row);const extra=self.source.extras.Get(slot.row);
             pixels+=w*h;if(pixels>8388608){return self.Fail("Label area budget exceeded");}
-            if(slot.revision!=book.revision || e.text!=slot.value || slot.style!=style ||
+            if(slot.renderVersion!=renderer.revision || slot.revision!=book.revision || e.text!=slot.value || slot.style!=style ||
                slot.ink!=e.color || slot.w!=w || slot.h!=h || slot.extra!=extra){
-                const result=rich.Raster(book,style,e.text,e.color,w,h,extra);
+                const result=renderer.Raster(style,e.text,e.color,w,h,extra);
                 if(result.error!=""){return self.Fail("Label "+ToString(asset.Uid(self.source,slot.row))+" "+result.error);}
                 if(!sys.BindImage(slot.row,result.picture)){return self.Fail("Cannot publish label");}
                 slot.extra=extra;slot.value=e.text;slot.revision=book.revision;slot.style=style;
                 slot.w=w;slot.h=h;slot.ink=e.color;slot.missing=result.missing;
+                slot.fallbacks=result.fallbacks;slot.missingChars=result.missingChars;slot.glyphs=result.glyphs;
+                slot.measuredW=result.measuredWidth;slot.measuredH=result.measuredHeight;
+                slot.size=result.size;slot.lines=result.lines;slot.renderVersion=renderer.revision;
                 slot.overflow=result.overflow || result.truncated;self.rasterized+=1;
             }
+            slot.active=true;self.fallbacks+=slot.fallbacks;self.glyphs+=slot.glyphs;
             self.missing+=slot.missing;if(slot.overflow){self.overflow+=1;}
         }
         return true;
@@ -195,10 +270,11 @@ pub class Document {
         const n=world.Draw(f,self.source.panel);if(n<0){self.error=f.error;}return n;
     }
 }
-pub fn Attach(a:asset.Asset,book:typeface.Book)->Document{
+pub fn Attach(a:asset.Asset,book:typeface.Book)->Document{return Shared(a,render.New(book));}
+pub fn Shared(a:asset.Asset,renderer:render.Renderer)->Document{
     const pin=Rc.New(a);
-    const doc=new Document{owner:pin,source:pin.Get(),fonts:Rc.New(book),rows:Map.New(),
-        labels:List.New(),labelIndex:Map.New(),actions:Map.New(),bindings:Map.New(),language:"en",
+    const doc=new Document{solids:Map.New(),owner:pin,source:pin.Get(),fonts:renderer.fonts.Clone(),renderer:Rc.New(renderer),fallbacks:0,glyphs:0,rows:Map.New(),
+        labels:List.New(),labelIndex:Map.New(),actions:Map.New(),bindings:Map.New(),language:renderer.fonts.Get().language,
         error:a.error,rasterized:0,missing:0,overflow:0};
     if(a.error!=""){return doc;}
     for i in 0..a.kinds.Len(){
@@ -210,9 +286,21 @@ pub fn Attach(a:asset.Asset,book:typeface.Book)->Document{
         if(a.kinds.Get(n)=="Label"){
             doc.labelIndex.Set(n,doc.labels.Len());
             doc.labels.Push(new TextSlot{row:n,extra:"",style:"",value:"",ink:0,w:0,h:0,revision: -1,
-                missing:0,overflow:false,en:"",cn:"",tw:"",localized:false});
+                size:0,lines:0,measuredW:0,measuredH:0,active:false,renderVersion:-1,
+                missing:0,overflow:false,fallbacks:0,missingChars:"",glyphs:0,en:"",cn:"",tw:"",localized:false,translations:Map.New()});
         }
     }
     return doc;
 }
 pub fn Open(text:string,book:typeface.Book)->Document{return Attach(asset.Decode(text),book);}
+// Zero pre-bake path. A blank manifest means the two standard Noto files.
+// Invalid data produces an inert, failed document rather than default styles.
+pub fn OpenProject(text:string,manifest:bytes,language:string)->Document{
+    const a=asset.Decode(text);const r=render.New(typeface.New());
+    if(a.error==""){
+        var lib=library.Empty();if(manifest.Len()>0){lib=library.Decode(manifest);}
+        if(lib.error!=""){a.error=lib.error;}
+        else if(!r.Mount(lib,new library.ProjectSource{catalog:Rc.New(lib)})){a.error="Invalid project font setup";}
+    }
+    const doc=Shared(a,r);doc.Language(language);return doc;
+}

@@ -1,0 +1,195 @@
+import "../src/ui/VectorText3D.wang" as vector;
+import "../src/ui/VectorOutline.wang" as solid;
+import "../src/ui/Typography.wang" as typeface;
+import "../src/ui/DynamicFont.wang" as font;
+import "../src/core/Scene.wang" as scene;
+import "../src/core/Image.wang" as image;
+import "../src/core/Bmath.wang" as m;
+import "../src/render/Pipeline.wang" as pipe;
+@Version("1")
+
+fn Sans()->font.DynamicFont{return font.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf");}
+fn Close(a:float64,b:float64){if(Math.Abs(a-b)>1.0e-8){Panic(ToString(a)+" differs from "+ToString(b));}}
+fn Outline()->font.GlyphOutline{
+    return new font.GlyphOutline{valid:true,glyphId:42,advance:1000,xMin:0,yMin:0,xMax:1000,yMax:1000,
+        points:List.New(),ends:List.New()};
+}
+class Path {
+    o:font.GlyphOutline;
+    fn Point(x:float64,y:float64,on:bool){self.o.points.Push(new font.OutlinePoint{x:x,y:y,on:on});}
+    fn End(){self.o.ends.Push(self.o.points.Len()-1);}
+    fn Box(l:float64,b:float64,r:float64,t:float64,reverse:bool){
+        self.Point(l,b,true);
+        if(reverse){self.Point(l,t,true);self.Point(r,t,true);self.Point(r,b,true);}
+        else{self.Point(r,b,true);self.Point(r,t,true);self.Point(l,t,true);}
+        self.End();
+    }
+}
+fn Pos(mesh:scene.Mesh,i:int32)->m.Vec3{
+    const p=mesh.indices.Get(i) as int32*3;
+    return m.V3(mesh.positions.Get(p),mesh.positions.Get(p+1),mesh.positions.Get(p+2));
+}
+// Weld by position for the manifold assertion. Normal and UV seams are
+// intentionally separate vertices in the render mesh.
+class Edges {
+    points:Map<string,int64>;oriented:Map<int64,int64>;all:List<int64>;
+    fn Id(p:m.Vec3)->int64{
+        const key=ToString(p.x)+"/"+ToString(p.y)+"/"+ToString(p.z);
+        if(!self.points.Has(key)){self.points.Set(key,self.points.Len());}
+        return self.points.Get(key);
+    }
+    fn Add(a:int64,b:int64){
+        const key=a*1000000+b;self.all.Push(key);self.oriented.Set(key,self.oriented.GetOr(key,0)+1);
+    }
+    fn Check(){
+        for key in self.all{
+            const back=(key%1000000)*1000000+key/1000000;
+            AssertEq(self.oriented.Get(key),1);AssertEq(self.oriented.GetOr(back,0),1);
+        }
+    }
+}
+fn Closed(mesh:scene.Mesh,depth:float64)->float64{
+    Assert(mesh.indices.Len()>0);AssertEq(mesh.indices.Len()%3,0);
+    AssertEq(mesh.normals.Len(),mesh.positions.Len());AssertEq(mesh.uvs.Len()*3,mesh.positions.Len()*2);
+    const edges=new Edges{points:Map.New(),oriented:Map.New(),all:List.New()};
+    var front=0.0;var back=0.0;var volume=0.0;var i:int32=0;var walls:int64=0;
+    while(i<mesh.indices.Len()){
+        const a=Pos(mesh,i);const b=Pos(mesh,i+1);const c=Pos(mesh,i+2);
+        const normal=m.V3Cross(m.V3Sub(b,a),m.V3Sub(c,a));
+        const j=mesh.indices.Get(i) as int32*3;
+        const n=m.V3(mesh.normals.Get(j),mesh.normals.Get(j+1),mesh.normals.Get(j+2));
+        Close(m.V3Len(n),1.0);Assert(m.V3Dot(normal,n)>0.0);
+        if(n.z>0.0){Close(a.z,0.0);front+=normal.z*0.5;}
+        else if(n.z<0.0){Close(a.z,-depth);back-=normal.z*0.5;}
+        else{walls+=1;}
+        const ia=edges.Id(a);const ib=edges.Id(b);const ic=edges.Id(c);
+        edges.Add(ia,ib);edges.Add(ib,ic);edges.Add(ic,ia);
+        volume+=m.V3Dot(a,m.V3Cross(b,c))/6.0;i+=3;
+    }
+    edges.Check();Close(front,back);Close(volume,front*depth);Assert(walls>0);return front;
+}
+@Test
+fn NestedCountersAndIslandsProduceAClosedSolid(){
+    const t=new Path{o:Outline()};
+    t.Box(0.0,0.0,1000.0,1000.0,false);t.Box(200.0,200.0,800.0,800.0,true);
+    t.Box(400.0,400.0,600.0,600.0,false);
+    const r=solid.Tessellate(t.o,1000,0.001);AssertEq(r.error,"");Close(Closed(r.mesh,1.0),0.68);
+    const overlap=new Path{o:Outline()};overlap.Box(0.0,0.0,700.0,600.0,true);overlap.Box(300.0,400.0,1000.0,1000.0,true);
+    const u=solid.Tessellate(overlap.o,1000,0.001);AssertEq(u.error,"");Close(Closed(u.mesh,1.0),0.76);
+    // Equal winding leaves no wall at a nested contour.
+    const nested=new Path{o:Outline()};nested.Box(0.0,0.0,1000.0,1000.0,true);nested.Box(250.0,250.0,750.0,750.0,true);
+    const n=solid.Tessellate(nested.o,1000,0.001);AssertEq(n.mesh.indices.Len(),36);Close(Closed(n.mesh,1.0),1.0);
+}
+@Test
+fn DiagonalCrossingsImplicitQuadraticsAndContourLimits(){
+    const p=new Path{o:Outline()};
+    p.Point(0.0,0.0,true);p.Point(800.0,1000.0,true);p.Point(200.0,1000.0,true);p.Point(1000.0,0.0,true);p.End();
+    const crossing=solid.Tessellate(p.o,1000,0.001);AssertEq(crossing.error,"");Assert(crossing.mesh.indices.Len()>0);
+    const q=new Path{o:Outline()};
+    q.Point(0.0,0.0,false);q.Point(1000.0,0.0,false);q.Point(1000.0,1000.0,false);q.Point(0.0,1000.0,false);q.End();
+    const coarse=solid.Tessellate(q.o,1000,0.04);const fine=solid.Tessellate(q.o,1000,0.001);
+    AssertEq(fine.error,"");Assert(fine.mesh.indices.Len()>coarse.mesh.indices.Len());
+    const area=Closed(fine.mesh,1.0);Assert(area>0.83 && area<0.835);
+    q.o.ends.Set(0,1000000);Assert(solid.Tessellate(q.o,1000,0.001).error!="");
+    q.o.ends.Set(0,2);Assert(solid.Tessellate(q.o,1000,0.001).error.Contains("Unterminated"));
+    q.o.points.Get(0).x=Math.Float64FromBits(0x7ff8000000000000);Assert(solid.Tessellate(q.o,1000,0.001).error.Contains("coordinate"));
+}
+@Test
+fn TrueTypeCjkAndCffCapsHaveMatchedWindingAndNoBitmapCache(){
+    const f=Sans();const cache=vector.New(f);const style=vector.Default();style.depth=0.035;
+    const r=cache.Build("回",style);AssertEq(r.error,"");AssertEq(r.missing,0);
+    const area=Closed(r.mesh,style.depth);Assert(area>0.1 && area<0.35);AssertEq(f.bitmapCache.Len(),0);
+    const cff=font.DynamicFontLoad("assets/fonts/STIXGeneral.otf");Assert(font.DynamicFontIsCff(cff));
+    const other=vector.New(cff);style.tolerance=0.006;
+    const serif=other.Build("A",style);AssertEq(serif.error,"");
+    Assert(Closed(serif.mesh,style.depth)>0.05);AssertEq(cff.bitmapCache.Len(),0);
+}
+@Test
+fn KerningLigaturesMultilineTabsAndReusableDepthIndependentGlyphs(){
+    const f=Sans();const cache=vector.New(f);const s=vector.Default();s.tolerance=0.01;
+    const a=cache.Build("AV",s);AssertEq(a.error,"");
+    Close(a.width,((font.DynamicFontAdvancePx(f,"A",1000)+font.DynamicFontAdvancePx(f,"V",1000)-18) as float64)/1000.0);
+    const count=cache.glyphBuilds;const first=a.mesh.positions.Get(5);
+    for i in 0..100{AssertEq(cache.Build("AV",s).glyphs,2);}
+    AssertEq(cache.builds,1);AssertEq(cache.reuses,100);
+    s.depth=0.35;s.em=2.0;s.tracking=0.1;s.align="right";
+    const scaled=cache.Build("AV",s);AssertEq(cache.glyphBuilds,count);AssertEq(cache.hits,2);
+    Close(scaled.width,(a.width+0.1)*2.0);Assert(scaled.maxX<0.01);
+    Close(scaled.mesh.positions.Get(5),-0.35);Close(a.mesh.positions.Get(5),first);
+    const lines=cache.Build("ffi\r\n\t中\n",s);AssertEq(lines.lines,3);AssertEq(lines.glyphs,3);Close(lines.height,6.8);
+    const miss=cache.Build("A😀",s);AssertEq(miss.missing,1);
+    cache.Clear();AssertEq(cache.vertices,0);Assert(a.mesh.positions.Len()>0);
+    AssertEq(cache.Build("",s).mesh.indices.Len(),0);
+    const spaces=cache.Build("   ",s);Assert(spaces.width>0.0);AssertEq(spaces.mesh.positions.Len(),0);
+}
+@Test
+fn SharedBookStacksRevisionAndEightFieldStyleDriveWorldText(){
+    const book=typeface.New();Assert(book.Register("latin",font.DynamicFontLoad("assets/fonts/STIXGeneral.otf")));
+    Assert(book.Register("sans",Sans()));Assert(book.Define("hero","latin|sans,50,center,wrap,5,75,1,1"));
+    const cache=vector.FromBook(book,"hero");const r=cache.BuildStyled("A回\nV",0.02,0.07);
+    AssertEq(r.error,"");AssertEq(r.fallbacks,1);AssertEq(r.missing,0);AssertEq(r.lines,2);Close(r.height,2.5);
+    Close(r.width,1.822);Assert(r.minX<0.0 && r.maxX>0.0);
+    Assert(book.Scale(150));const bigger=cache.BuildStyled("A回\nV",0.02,0.07);
+    AssertEq(cache.builds,2);Close(bigger.width,r.width*1.5);
+    Assert(book.Define("hero","sans,50,left,fit,0,0,0,0"));Assert(book.Scale(100));
+    const separate=cache.BuildStyled("ffi",0.02,0.07);AssertEq(separate.glyphs,3);
+    const unkerned=cache.BuildStyled("AV",0.02,0.07);
+    Assert(book.Define("hero","sans,50,left,fit,0,0,1,1"));
+    Close(cache.BuildStyled("AV",0.02,0.07).width,unkerned.width-0.018);
+    AssertEq(cache.BuildStyled("ffi",0.02,0.07).glyphs,1);
+    Assert(book.Define("hero","latin,50,left,fit"));
+    AssertEq(cache.BuildStyled("中",0.02,0.07).fallbacks,1);
+    Assert(book.Fallback(List.New()));AssertEq(cache.BuildStyled("中",0.02,0.07).missing,1);
+}
+@Test
+fn InvalidInputsNeverPublishPartialOrPoisonGeometry(){
+    const bad=vector.New(font.DynamicFontLoadBytes(Bytes.New(0)));const s=vector.Default();
+    Assert(bad.Build("A",s).error!="");
+    const cache=vector.New(Sans());const r=cache.Build("A",s);AssertEq(r.error,"");
+    for v in [0.0,-1.0,100000.0,Math.Float64FromBits(0x7ff8000000000000)]{
+        s.depth=v;const fail=cache.Build("A",s);Assert(fail.error!="");AssertEq(fail.mesh.positions.Len(),0);
+    }
+    s.depth=0.16;s.align="illegal";Assert(cache.Build("A",s).error!="");s.align="left";
+    var value="A";for i in 0..11{value+=value;}
+    Assert(cache.Build(value,s).error!="");AssertEq(cache.Build("A",s).error,"");AssertEq(cache.reuses,1);
+    AssertEq(cache.glyphBuilds,1);Assert(cache.BuildStyled("A",0.0,0.1).error!="");
+    Assert(vector.FromBook(typeface.New(),"unknown").Build("A",s).error!="");
+}
+@Test
+fn DelayedFontRegistrationAndLargeRunsKeepTheLastPublishedMesh(){
+    const book=typeface.New();Assert(book.Define("ui","sdf:late,48,center,fit"));
+    const cache=vector.FromBook(book,"ui");
+    Assert(cache.BuildStyled("回",0.02,0.12).error!="");
+    Assert(book.Register("late",Sans()));
+    const first=cache.BuildStyled("回",0.02,0.12);AssertEq(first.error,"");
+    const count=first.mesh.positions.Len();Assert(count>0);
+    var long="影";for i in 0..8{long+=long;}
+    const denied=cache.BuildStyled(long,0.02,0.12);
+    Assert(denied.error.Contains("budget"));AssertEq(denied.mesh.positions.Len(),0);
+    AssertEq(cache.BuildStyled("回",0.02,0.12).mesh.positions.Len(),count);
+    AssertEq(cache.builds,1);AssertEq(cache.reuses,1);AssertEq(cache.glyphBuilds,2);
+    Assert(cache.hits>100);AssertEq(first.mesh.positions.Len(),count);
+}
+@Test
+fn RealWorldLambertAndDepthKeepTheCounterOpenAndOccludeFarGeometry(){
+    const cache=vector.New(Sans());const s=vector.Default();s.tolerance=0.003;
+    const result=cache.Build("O",s);AssertEq(result.error,"");
+    const letter=scene.EntityNew(1,"O",result.mesh,scene.MatSolid(0x4288ff));
+    const behind=scene.EntityNew(2,"Behind",scene.MeshCube(),scene.MatSolid(0xe5461a));
+    const cam=scene.CameraDefault();const size=vector.Frame(letter,cam,96,96,1.2);Assert(size>0.0);
+    behind.SetPosition(cam.target.x,cam.target.y,-0.5);behind.SetScale(0.9,0.9,0.1);
+    const world=scene.SceneNew();world.light.dir=m.V3(0.0,0.0,-1.0);world.ambient=0.2;world.light.casts_shadow=false;
+    scene.SceneAdd(world,letter);scene.SceneAdd(world,behind);const img=image.ImageNew(96,96);
+    const stats=pipe.RenderStatsNew();Assert(pipe.RenderOrtho(world,cam,img,stats,size));
+    AssertEq(image.GetPixel(img,48,48),0xe5461a);AssertEq(image.GetPixel(img,48,11),0x4288ff);
+    Assert(img.depth.Get(11*96+48)>img.depth.Get(48*96+48));
+    const stamp=image.FrameHash(img);world.entities.Swap(0,1);image.Clear(img,0,0,0);image.ClearDepth(img,1.0);
+    Assert(pipe.RenderOrtho(world,cam,img,stats,size));AssertEq(image.FrameHash(img),stamp);
+    letter.SetRotation(-0.3,0.51,0.15);behind.SetVisible(false);world.light.dir=m.V3(-1.0,-0.5,-0.5);
+    const adjusted=vector.Frame(letter,cam,96,96,1.15);Assert(adjusted>0.0);
+    image.Clear(img,0,0,0);image.ClearDepth(img,1.0);Assert(pipe.RenderOrtho(world,cam,img,stats,adjusted));
+    Assert(stats.pixels>300);Assert(image.FrameHash(img)!=stamp);
+    for i in 0..96{AssertEq(image.GetPixel(img,i,0),0);AssertEq(image.GetPixel(img,95,i),0);}
+    const empty=scene.EntityNew(3,"Empty",solid.EmptyMesh(),scene.MatSolid(0));
+    const z=cam.position.z;Close(vector.Frame(empty,cam,96,96,1.0),0.0);Close(cam.position.z,z);
+}

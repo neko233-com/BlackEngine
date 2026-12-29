@@ -121,7 +121,52 @@ class CffTopInfo {
     hasPrivate: bool;
 }
 
+// A face owns two independent LRU lists. Relinking a hot glyph does not
+// allocate a list or search all glyphs. A single large glyph may temporarily
+// occupy the entire budget so callers can still borrow its coverage.
+class Item {previous:string;next:string;cost:int64;}
+class Recency {
+    first:string;last:string;items:Map<string,Item>;used:int64;
+    fn Unlink(key:string,node:Item){
+        if(node.previous==""){self.first=node.next;}else{self.items.Get(node.previous).next=node.next;}
+        if(node.next==""){self.last=node.previous;}else{self.items.Get(node.next).previous=node.previous;}
+    }
+    fn Touch(key:string,cost:int64){
+        if(self.last==key){return;}
+        if(self.items.Has(key)){self.Unlink(key,self.items.Get(key));}
+        else{
+            self.items.Set(key,new Item{previous:"",next:"",cost:cost});self.used+=cost;
+        }
+        const n=self.items.Get(key);n.previous=self.last;n.next="";
+        if(self.last!=""){self.items.Get(self.last).next=key;}else{self.first=key;}
+        self.last=key;
+    }
+    fn Drop()->string{
+        const key=self.first;const n=self.items.Get(key);self.used-=n.cost;self.Unlink(key,n);
+        self.items.Remove(key);return key;
+    }
+    fn Clear(){self.first="";self.last="";self.items.Clear();self.used=0;}
+}
+fn Recent()->Recency{return new Recency{first:"",last:"",items:Map.New(),used:0};}
+
 pub class DynamicFont {
+    bitmaps:Recency;outlines:Recency;
+    bitmapLimit:int64;pixelBudget:int64;bitmapHits:int64;bitmapMisses:int64;evictions:int64;
+    fn Trim(){
+        while(self.bitmapCache.Len()>1 &&
+              (self.bitmapCache.Len()>self.bitmapLimit || self.bitmaps.used>self.pixelBudget)){
+            self.bitmapCache.Remove(self.bitmaps.Drop());self.evictions+=1;
+        }
+    }
+    pub fn Budget(glyphs:int64,pixels:int64)->bool{
+        if(glyphs<1 || glyphs>65536 || pixels<1 || pixels>67108864){return false;}
+        self.bitmapLimit=glyphs;self.pixelBudget=pixels;self.Trim();return true;
+    }
+    pub fn CachedPixels()->int64{return self.bitmaps.used;}
+    pub fn ClearGlyphs(){
+        self.bitmapCache.Clear();self.outlineCache.Clear();self.indexCache.Clear();self.kernCache.Clear();
+        self.bitmaps.Clear();self.outlines.Clear();
+    }
     valid: bool;
     error: string;
     data: bytes;
@@ -582,6 +627,7 @@ pub class DynamicFont {
     fn GlyphIndex(ch: string) -> int64 {
         if (!self.valid) { return 0; }
         if (self.indexCache.Has(ch)) { return self.indexCache.Get(ch); }
+        if (self.indexCache.Len()>=65536){self.indexCache.Clear();}
         const cp = DynamicFontCodepoint(ch);
         if (cp < 0) { self.indexCache.Set(ch, 0); return 0; }
         var gid: int64 = 0;
@@ -630,6 +676,7 @@ pub class DynamicFont {
         if (!self.valid || self.unitsPerEm <= 0 || leftGid <= 0 || rightGid <= 0) { return 0; }
         const key = ToString(leftGid) + ":" + ToString(rightGid);
         if (self.kernCache.Has(key)) { return self.kernCache.Get(key); }
+        if (self.kernCache.Len()>=65536){self.kernCache.Clear();}
         var total: int64 = 0;
         var i: int64 = 0;
         while (i < self.kernLookups.Len() as int64) {
@@ -651,6 +698,10 @@ pub class DynamicFont {
                 self.outlineCache.Set(key, ParseGlyph(self, gid, 0));
             }
         }
+        self.outlines.Touch(key,self.outlineCache.Get(key).points.Len());
+        while(self.outlineCache.Len()>1 && (self.outlineCache.Len()>4096 || self.outlines.used>524288)){
+            self.outlineCache.Remove(self.outlines.Drop());
+        }
         return key;
     }
 
@@ -662,8 +713,9 @@ pub class DynamicFont {
             const outline = self.outlineCache.Get(glyph);
             const bmp = RasterizeOutline(outline, (size as float64) / (self.unitsPerEm as float64));
             bmp.size = size;
-            self.bitmapCache.Set(key, bmp);
-        }
+            self.bitmapCache.Set(key, bmp);self.bitmapMisses+=1;
+            self.bitmaps.Touch(key,bmp.pixels.Len());self.Trim();
+        }else{self.bitmaps.Touch(key,0);self.bitmapHits+=1;}
         return key;
     }
 
@@ -696,6 +748,8 @@ pub class DynamicFont {
 
 fn ErrorFont(reason: string) -> DynamicFont {
     return new DynamicFont {
+        bitmaps:Recent(),outlines:Recent(),bitmapLimit:2048,pixelBudget:4194304,
+        bitmapHits:0,bitmapMisses:0,evictions:0,
         valid: false, error: reason, data: Bytes.New(0), bytes: 0, checksum: 0,
         unitsPerEm: 0, ascender: 0, descender: 0, lineGap: 0,
         numGlyphs: 0, numHMetrics: 0, locFormat: 0,
@@ -2473,12 +2527,13 @@ fn RasterizeOutline(outline: GlyphOutline, scale: float64) -> GlyphBitmap {
     const subY: int64 = 8;
     const inv = 1.0 / (subY as float64);
     const edgeCount = edges.Len() / 4;
+    const hits: List<RasterHit> = List.New();
     var row: int64 = 0;
     while (row < h) {
         var sy: int64 = 0;
         while (sy < subY) {
             const y = (row as float64) + ((sy as float64) + 0.5) * inv;
-            const hits: List<RasterHit> = List.New();
+            var used:int32=0;
             var e: int64 = 0;
             while (e < edgeCount) {
                 const base = e * 4;
@@ -2492,23 +2547,21 @@ fn RasterizeOutline(outline: GlyphOutline, scale: float64) -> GlyphBitmap {
                 else if (y1 <= y && y < y0) { crosses = true; dir = -1; }
                 if (crosses) {
                     const x = x0 + (y - y0) * (x1 - x0) / (y1 - y0);
-                    // Insertion sort by x: grow list, then shift right.
-                    const size = hits.Len();
-                    hits.Push(new RasterHit { x: x, dir: dir });
-                    var at = size;
+                    // Retain scanline storage up to the high-water mark.
+                    if(used==hits.Len()){hits.Push(new RasterHit{x:x,dir:dir});}
+                    else{const slot=hits.Get(used);slot.x=x;slot.dir=dir;}
+                    var at = used;used+=1;
                     while (at > 0 && hits.Get((at - 1) as int32).x > x) {
-                        const prev = hits.Get((at - 1) as int32);
-                        hits.Set(at as int32, prev);
+                        hits.Swap(at,at-1);
                         at -= 1;
                     }
-                    hits.Set(at as int32, new RasterHit { x: x, dir: dir });
                 }
                 e += 1;
             }
             var winding: int64 = 0;
             var spanStart: float64 = 0.0;
             var k: int64 = 0;
-            while (k < hits.Len() as int64) {
+            while (k < used) {
                 const hit = hits.Get(k as int32);
                 const before = winding;
                 winding += hit.dir;

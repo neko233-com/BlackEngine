@@ -1,0 +1,253 @@
+// One R8 signed-distance atlas per text renderer. Each real glyph is baked
+// once per resident font face, independently of point size, tint and run.
+// Repacking never changes a previously published RGBA label.
+import binary;
+import "DistanceField.wang" as field;
+import "DynamicFont.wang" as font;
+import "Typography.wang" as typeface;
+import "RichLabel.wang" as rich;
+@Version("1")
+
+pub class Tile {
+    face:int32;id:int64;
+    x:int32;y:int32;w:int32;h:int32;dx:int64;dy:int64;
+}
+class Pin {owner:Rc<font.DynamicFont>;}
+class Shelf {y:int32;h:int32;next:int32;}
+
+fn FloorRatio(v:int64,d:int64)->int64{
+    if(v>=0){return v/d;}
+    return -((-v+d-1)/d);
+}
+fn Coordinate(pixel:int64,offset:int64,limit:int32,size:int64,em:int64,n:int32,sample:int32)->int32{
+    // Map a subpixel center to Q8 atlas space. Clamp the complete 2x2
+    // footprint to this glyph, including at a page or shelf boundary.
+    const pos=((pixel*em-offset*size)*2*n+(2*sample+1)*em)*256;
+    return Math.Imax(0,Math.Imin((limit-1)*256-1,(pos+size*n)/(size*2*n)-128)) as int32;
+}
+
+pub class Cache {
+    edge:int32;em:int64;spread:int32;softness:int64;valid:bool;error:string;
+    pixels:bytes;tiles:List<Tile>;revision:int64;generation:int64;
+    hits:int64;misses:int64;builds:int64;resets:int64;used:int64;samples:int64;
+    sources:List<Pin>;index:Map<int64,int32>;shelves:List<Shelf>;bottom:int32;
+    work:field.Field;columns:List<int32>;outline:bytes;pending:int64;layout:typeface.Layout;
+    // Extra edge softness in atlas texels. It scales with the glyph.
+    pub fn Softness(px:int64)->bool{
+        if(!self.valid || px<0 || px>=self.spread){return false;}
+        if(px!=self.softness){self.softness=px;self.revision+=1;}
+        return true;
+    }
+    fn Repack(){
+        self.tiles.Clear();self.index=Map.New();self.shelves.Clear();
+        self.used=0;self.bottom=0;self.generation+=1;self.resets+=1;self.revision+=1;
+    }
+    pub fn Clear(){
+        self.Repack();self.sources.Clear();self.work=field.New();
+        self.pixels=Bytes.New(0);self.outline=Bytes.New(0);self.columns=List.New();
+        if(self.valid){self.error="";}
+    }
+    fn Bind(book:typeface.Book)->bool{
+        if(!self.valid){return false;}
+        self.error="";self.pending=0;self.samples=0;
+        // Font identity survives a style edit or an accessibility scale
+        // change. Replacing the data at the same family index invalidates
+        // all old UVs, even across two books with identical revisions.
+        for i in 0..self.sources.Len(){
+            if(i>=book.faces.Len() || self.sources.Get(i).owner.Get()!=book.faces.Get(i).owner.Get()){
+                self.Repack();self.sources.Clear();break;
+            }
+        }
+        while(self.sources.Len()<book.faces.Len()){
+            const face=book.faces.Get(self.sources.Len());
+            self.sources.Push(new Pin{owner:face.owner.Clone()});
+        }
+        return true;
+    }
+    // Keep a fixed stride so existing tile coordinates never move. Grow
+    // the committed height independently of the maximum atlas extent.
+    fn ReserveRows(required:int32){
+        const before=self.pixels.Len();if(before>=required*self.edge){return;}
+        var height:int32=64;
+        while(height<required){height*=2;}
+        if(height>self.edge){height=self.edge;}
+        const grown=Bytes.New(height*self.edge);
+        if(before>0){Assert(binary.copy(grown,0,self.pixels,0,before));}
+        self.pixels=grown;
+    }
+    fn Position(w:int32,h:int32)->int32{
+        var best:int32= -1;var height=self.edge+1;
+        for i in 0..self.shelves.Len(){
+            const row=self.shelves.Get(i);
+            if(row.h>=h && row.h<height && row.next+w<=self.edge){best=i;height=row.h;}
+        }
+        if(best<0){
+            if(self.bottom+h>self.edge){return -1;}
+            const size=Math.Imin((h+3)/4*4,self.edge-self.bottom) as int32;
+            best=self.shelves.Len();
+            self.shelves.Push(new Shelf{y:self.bottom,h:size,next:0});self.bottom+=size;
+        }
+        return best;
+    }
+    fn Fail(message:string)->int32{self.error=message;return -1;}
+    fn Load(face:int32,id:int64)->int32{
+        if(face<0 || face>=self.sources.Len() || id<1 || id>65535){return self.Fail("Invalid SDF face or glyph");}
+        const code=(face as int64)*65536+id;
+        const slot=self.index.GetOr(code,-1);
+        if(slot>=0){self.hits+=1;return slot;}
+        self.misses+=1;
+        const f=self.sources.Get(face).owner.Get();
+        const key=f.OutlineKey(id);
+        if(key=="" || f.unitsPerEm<1){return self.Fail("Invalid SDF glyph index");}
+        const outline=f.outlineCache.Get(key);
+        if(!outline.valid){return self.Fail("Invalid SDF outline");}
+        const pad=self.spread+1;
+        const limit=Math.Imin(512,self.edge);
+        // Reject pathological extents before allocating any coverage.
+        if(outline.points.Len()>0 && ((outline.xMax-outline.xMin)*self.em>(limit-2*pad-2)*f.unitsPerEm ||
+           (outline.yMax-outline.yMin)*self.em>(limit-2*pad-2)*f.unitsPerEm)){
+            return self.Fail("SDF glyph exceeds tile limit");
+        }
+        // Keep the outline cache but do not retain a second bitmap cache
+        // for the entire lifetime of a large CJK face.
+        const bmp=font.RasterizeOutline(outline,(self.em as float64)/(f.unitsPerEm as float64));
+        if(!bmp.valid){return self.Fail("Cannot rasterize SDF glyph");}
+        const tile=new Tile{face:face,id:id,x:0,y:0,w:0,h:0,dx:0,dy:0};
+        if(self.tiles.Len()>=16384){self.Repack();}
+        if(bmp.width>0 && bmp.height>0){
+            const w=(bmp.width as int32)+2*pad;const h=(bmp.height as int32)+2*pad;
+            if(w>limit || h>limit){return self.Fail("SDF glyph exceeds tile limit");}
+            self.pending+=w*h;if(self.pending>16777216){return self.Fail("SDF glyph work limit");}
+            if(!self.work.Bake(bmp,self.spread)){return self.Fail("Cannot build SDF glyph");}
+            var shelf=self.Position(w,h);
+            if(shelf<0){self.Repack();shelf=self.Position(w,h);}
+            const row=self.shelves.Get(shelf);
+            tile.x=row.next;row.next+=w;tile.y=row.y;tile.w=w;tile.h=h;
+            tile.dx=bmp.offsetX-pad;tile.dy=bmp.offsetY-pad;
+            self.ReserveRows(tile.y+h);
+            for j in 0..h{
+                Assert(binary.copy(self.pixels,(tile.y+j)*self.edge+tile.x,self.work.data,j*w,w));
+            }
+            self.used+=w*h;self.builds+=1;self.revision+=1;
+        }
+        const next=self.tiles.Len();self.tiles.Push(tile);self.index.Set(code,next);return next;
+    }
+    // A slot remains valid until generation changes. Atlas UVs include a
+    // saturated border. A whitespace glyph may legitimately have no tile.
+    pub fn Ensure(book:typeface.Book,face:int32,id:int64)->int32{
+        if(!self.Bind(book)){return -1;}return self.Load(face,id);
+    }
+    fn Draw(g:typeface.Glyph,tile:Tile,out:typeface.Result,stroke:int64)->bool{
+        if(tile.w==0){return true;}
+        const size=g.size;const em=self.em;const p=out.picture;
+        const l=Math.Imax(0,g.left+FloorRatio(tile.dx*size,em));
+        const r=Math.Imin(p.w,g.left-FloorRatio(-(tile.dx+tile.w)*size,em));
+        const t=Math.Imax(0,g.baseline+FloorRatio(tile.dy*size,em));
+        const b=Math.Imin(p.h,g.baseline-FloorRatio(-(tile.dy+tile.h)*size,em));
+        if(l>=r || t>=b){return true;}
+        // Small glyphs need area coverage. Supersample only minification,
+        // keeping the common magnification path at one bilinear lookup.
+        var n:int32=1;
+        if(em>size*4){n=4;}else if(em>size*2){n=2;}
+        const count=n*n;self.samples+=(r-l)*(b-t)*count;
+        if(self.samples>67108864){self.error="SDF label sample limit";return false;}
+        const width=Math.Imax(em,2*self.softness*size*n);
+        const gain=Math.Imax(256,(size*self.spread*255*256*n+width*63)/(width*127));
+        const grow=(stroke*255*em*n+width/2)/width;
+        const cols=self.columns;const data=self.pixels;const end=((r-l)*n) as int32;
+        while(cols.Len()<end+n){cols.Push(0);}
+        var k:int32=0;
+        for x in l..r{for s in 0..n{
+            cols.Set(k,Coordinate(x-g.left,tile.dx,tile.w,size,em,n,s));k+=1;
+        }}
+        for y in t..b{
+            var base=((p.w*y+l)*4) as int32;var at:int32=0;
+            for sy in 0..n{
+                cols.Set(end+sy,Coordinate(y-g.baseline,tile.dy,tile.h,size,em,n,sy));
+            }
+            for x in l..r{
+                var alpha:int64=0;var outer:int64=0;
+                for sy in 0..n{
+                    const v=cols.Get(end+sy);
+                    const iy=(tile.y+v/256)*self.edge+tile.x;const fy=v%256;
+                    for sx in 0..n{
+                        const u=cols.Get(at+sx);const ix=iy+u/256;const fx=u%256;
+                        const top=data[ix]*(256-fx)+data[ix+1]*fx;
+                        const bottom=data[ix+self.edge]*(256-fx)+data[ix+self.edge+1]*fx;
+                        const dist=top*(256-fy)+bottom*fy-8388608;
+                        const coverage=128+dist*gain/16777216;
+                        if(coverage>0){alpha+=Math.Imin(255,coverage);}
+                        if(stroke>0 && coverage+grow>0){outer+=Math.Imin(255,coverage+grow);}
+                    }
+                }
+                if(alpha>0){out.Blend(base,g.ink,(alpha+count/2)/count,false);}
+                if(outer>0){
+                    const a=(outer+count/2)/count;
+                    if(a>self.outline[base/4]){self.outline[base/4]=a as int32;}
+                }
+                base+=4;at+=n;
+            }
+        }
+        return true;
+    }
+    fn Paint(out:typeface.Result,stroke:int64)->bool{
+        const w=out.picture.w;const h=out.picture.h;
+        if(stroke>0){
+            const area=(w*h) as int32;
+            if(self.outline.Len()<area){self.outline=Bytes.New(area);}
+            else{for i in 0..area{self.outline[i]=0;}}
+        }
+        for g in self.layout.glyphs{
+            if(g.id<=0 || g.left>w+2*g.size || g.baseline>h+3*g.size){continue;}
+            const slot=self.Load(g.face,g.id);if(slot<0){return false;}
+            if(!self.Draw(g,self.tiles.Get(slot),out,stroke)){return false;}
+        }
+        return true;
+    }
+    pub fn Raster(book:typeface.Book,key:string,value:string,color:int64,w:int64,h:int64)->typeface.Result{
+        return self.Rich(book,key,value,color,w,h,"");
+    }
+    pub fn Rich(book:typeface.Book,key:string,value:string,color:int64,w:int64,h:int64,extras:string)->typeface.Result{
+        if(!self.valid){
+            const failed=typeface.NewResult(value,color,w,h);failed.error=self.error;return failed;
+        }
+        const spec=rich.Parse(extras);
+        self.layout.Arrange(book,key,value,color,w,h,spec);
+        // Resolving a fallback stack may append lazy font faces. Pin the
+        // final registry only after shaping, before the first glyph lookup.
+        self.Bind(book);
+        const out=self.layout.Result(w,h);
+        if(out.error!="" || out.lines==0){self.error=out.error;return out;}
+        // A stroke wider than the signed-distance range uses the shared
+        // text coverage pass. The glyphs are still sampled from this atlas.
+        var stroke=spec.stroke;
+        if(stroke>0){for g in self.layout.glyphs{
+            if(g.id>0 && (self.spread-1-self.softness)*g.size<stroke*self.em){stroke=0;break;}
+        }}
+        if(!self.Paint(out,stroke)){
+            const failed=typeface.NewResult(value,color,w,h);failed.error=self.error;return failed;
+        }
+        if(stroke>0){
+            const data=out.picture.rgba;
+            for i in 0..((w*h) as int32){
+                const a=data[i*4+3];const full=self.outline[i];
+                if(full>a){out.Blend(i*4,spec.outline,((full-a)*255+(255-a)/2)/(255-a),true);}
+            }
+            spec.stroke=0;
+        }
+        rich.Effects(book,out,w as int32,h as int32,spec);return out;
+    }
+}
+
+pub fn New(edge:int64,em:int64,spread:int64)->Cache{
+    var issue="";
+    if(edge<64 || edge>4096 || em<16 || em>192 || spread<2 || spread>32 || edge<em+2*spread+4){
+        issue="Invalid SDF atlas dimensions, em size or spread";
+    }
+    var side:int32=0;var dist:int32=0;if(issue==""){side=edge as int32;dist=spread as int32;}
+    return new Cache{edge:side,em:em,spread:dist,softness:0,valid:issue=="",error:issue,
+        pixels:Bytes.New(0),tiles:List.New(),revision:0,generation:0,hits:0,misses:0,builds:0,
+        resets:0,used:0,samples:0,sources:List.New(),index:Map.New(),shelves:List.New(),bottom:0,
+        work:field.New(),columns:List.New(),outline:Bytes.New(0),pending:0,layout:typeface.Empty()};
+}
+pub fn Default()->Cache{return New(2048,64,8);}

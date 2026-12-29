@@ -1,0 +1,198 @@
+// A declarative font palette. Parsing has no filesystem effects. Hosts
+// explicitly supply trusted faces before displaying a document.
+import "DateTimePicker.wang" as locale;
+import "DynamicFont.wang" as font;
+import "Typography.wang" as typeface;
+import "RichLabel.wang" as rich;
+import "../render/CinematicAssetJson.wang" as jsoncheck;
+@Version("1")
+
+// Normalize language tags used by profiles and per-language font files.
+pub fn Language(tag:string)->string{
+    if(tag=="" || tag.Len()>48){return "";}
+    const code=tag.ToLower().Replace("_","-");
+    if(code.StartsWith("-") || code.EndsWith("-") || code.Contains("--")){return "";}
+    for c in code.AsBytes(){if(!(c>=97 && c<=122 || c>=48 && c<=57 || c==45)){return "";}}
+    if(code=="zh" || code.StartsWith("zh-")){return locale.Locale(code);}
+    return code;
+}
+pub fn Parent(tag:string)->string{
+    var n=tag.Len();
+    while(n>0){n-=1;if(tag.Substr(n,1)=="-"){return tag.Substr(0,n);}}
+    return "";
+}
+pub fn Location()->string{return "assets/fonts/ui.fonts.json";}
+pub fn Starter()->string{
+    return r#"{
+  "format":"be.fonts/1",
+  "faces":[],
+  "fallback":"sans",
+  "styles":[
+    {"name":"hero","spec":"serif|sans,46,center,fit,1,0,1,1","mode":"sdf","effect":"title"},
+    {"name":"dialogue","spec":"sans,20,left,wrap,0,32,1,1","mode":"outline"},
+    {"name":"score","spec":"sans,26,right,fit,1,0,0,0","mode":"sdf"}
+  ]
+}"#;
+}
+fn Field(o:json,k:string)->string{
+    const value=Json.Get(o,k);if(Json.Type(value)=="string"){return Json.AsString(value);}return "";
+}
+pub fn Path(path:string)->bool{
+    if(!path.StartsWith("assets/fonts/") || path.Len()>180 || path.Contains("..") ||
+        path.Contains(":") || path.Contains("\\") || path.Contains("//")){return false;}
+    const low=path.ToLower();
+    if(!low.EndsWith(".otf") && !low.EndsWith(".ttf")){return false;}
+    for c in path.AsBytes(){if(c<32 || c==127){return false;}}
+    for part in path.Split("/"){
+        if(part=="" || part.StartsWith(".") || part.EndsWith(".") || part.Trim()!=part){return false;}
+    }
+    return true;
+}
+pub class Style {name:string;spec:string;mode:string;extra:string;}
+pub class Library {
+    error:string;faces:Map<string,string>;localized:Map<string,string>;names:List<string>;styles:List<Style>;fallback:List<string>;
+    pub fn Asset(alias:string,language:string)->string{
+        var tag=Language(language);
+        while(tag!=""){
+            const key=alias+"/"+tag;if(self.localized.Has(key)){return self.localized.Get(key);}
+            tag=Parent(tag);
+        }
+        return self.faces.GetOr(alias,"");
+    }
+    pub fn Known(alias:string)->bool{return alias=="sans" || alias=="serif" || self.faces.Has(alias);}
+    pub fn Extra(name:string)->string{
+        for style in self.styles{if(style.name==name){return style.extra;}}
+        return "";
+    }
+    pub fn Spec(name:string)->string{
+        for style in self.styles{if(style.name==name){return style.spec;}}
+        if(typeface.Valid(name)){
+            if(name.StartsWith("sdf:")){return name.Substr(4,name.Len()-4);}
+            return name;
+        }
+        return typeface.Preset(name);
+    }
+    pub fn Supports(spec:string)->bool{
+        if(!typeface.Valid(spec)){return false;}
+        var raw=spec;if(raw.StartsWith("sdf:")){raw=raw.Substr(4,raw.Len()-4);}
+        for name in typeface.Families(raw.Split(",").Get(0)){if(!self.Known(name)){return false;}}
+        return true;
+    }
+    pub fn SupportsRich(extra:string)->bool{
+        if(!rich.ValidSpec(extra)){return false;}
+        for name in rich.Families(extra){if(!self.Known(name)){return false;}}
+        return true;
+    }
+    pub fn Define(book:typeface.Book)->bool{
+        if(self.error!=""){return false;}
+        if(!book.Fallback(self.fallback)){return false;}
+        for item in self.styles{if(!book.Define(item.name,item.spec)){return false;}}
+        return true;
+    }
+    fn Fail(issue:string)->bool{self.error=issue;return false;}
+    fn Parse(data:json)->bool{
+        if(Json.Type(data)!="object" || Field(data,"format")!="be.fonts/1"){return self.Fail("Expected be.fonts/1");}
+        for key in Json.Keys(data){
+            if(!["format","faces","styles","fallback"].Contains(key)){return self.Fail("Unknown font library property "+key);}
+        }
+        if(Json.Has(data,"faces")){
+            const faces=Json.Get(data,"faces");
+            if(Json.Type(faces)!="array" || Json.Len(faces)>16){return self.Fail("Expected up to 16 project faces");}
+            for i in 0..Json.Len(faces){
+                const item=Json.Get(faces,"["+ToString(i)+"]");
+                if(Json.Type(item)!="object"){return self.Fail("Expected a name and path");}
+                for property in Json.Keys(item){
+                    if(!["name","path","locales"].Contains(property)){return self.Fail("Unexpected font property "+property);}
+                }
+                const name=Field(item,"name");const file=Field(item,"path");
+                if(!typeface.Token(name) || self.Known(name) || name=="-" || !Path(file)){
+                    return self.Fail("Invalid or duplicate face "+name+" under assets/fonts");
+                }
+                if(Json.Has(item,"locales")){
+                    const overrides=Json.Get(item,"locales");
+                    if(Json.Type(overrides)!="object" || Json.Keys(overrides).Len()>64){return self.Fail("Expected a language map");}
+                    for code in Json.Keys(overrides){
+                        const tag=Language(code);const path=Field(overrides,code);const id=name+"/"+tag;
+                        if(tag=="" || !Path(path) || self.localized.Has(id)){return self.Fail("Invalid or duplicate font locale "+code);}
+                        self.localized.Set(id,path);
+                    }
+                }
+                self.names.Push(name);self.faces.Set(name,file);
+            }
+        }
+        if(Json.Has(data,"fallback")){
+            const list=Field(data,"fallback");
+            if(Json.Type(Json.Get(data,"fallback"))!="string" || (list!="" && !typeface.ValidStack(list))){
+                return self.Fail("Invalid fallback stack");
+            }
+            self.fallback.Clear();
+            if(list!=""){
+                for name in typeface.Families(list){
+                    if(!self.Known(name)){return self.Fail("Undeclared fallback face "+name);}
+                    self.fallback.Push(name);
+                }
+            }
+        }
+        if(!Json.Has(data,"styles")){return true;}
+        const styles=Json.Get(data,"styles");
+        if(Json.Type(styles)!="array" || Json.Len(styles)>128){return self.Fail("Expected up to 128 type styles");}
+        const used:Map<string,bool> = Map.New();
+        for i in 0..Json.Len(styles){
+            const row=Json.Get(styles,"["+ToString(i)+"]");
+            if(Json.Type(row)!="object"){return self.Fail("Expected a style object");}
+            for key in Json.Keys(row){
+                if(!["name","spec","mode","rich","effect"].Contains(key) || Json.Type(Json.Get(row,key))!="string"){
+                    return self.Fail("Unexpected type style property "+key);
+                }
+            }
+            const name=Field(row,"name");const spec=Field(row,"spec");var extra=Field(row,"rich");
+            if(Json.Has(row,"effect")){
+                extra=rich.WithEffect(extra,1,7,rich.EffectPreset(Field(row,"effect")));
+                if(extra==""){return self.Fail("Invalid effect preset for "+name);}
+            }
+            var mode=Field(row,"mode");if(!Json.Has(row,"mode")){mode="outline";}
+            if(!typeface.Token(name) || used.Has(name) || name=="-" || spec.StartsWith("sdf:") || !self.Supports(spec) ||
+               (mode!="sdf" && mode!="outline") || !self.SupportsRich(extra)){
+                return self.Fail("Invalid or duplicate type style "+name);
+            }
+            self.styles.Push(new Style{name:name,spec:spec,mode:mode,extra:extra});used.Set(name,true);
+        }
+        return true;
+    }
+}
+pub fn Empty()->Library{
+    return new Library{error:"",faces:Map.New(),localized:Map.New(),names:List.New(),styles:List.New(),fallback:["sans"]};
+}
+pub fn Decode(data:bytes)->Library{
+    const lib=Empty();
+    if(!jsoncheck.Valid(data,131072,6,8192,12,false)){lib.error="Invalid font library JSON or duplicate property";return lib;}
+    if(!lib.Parse(Json.Parse(data.AsString()))){
+        const bad=Empty();bad.error=lib.error;return bad;
+    }
+    return lib;
+}
+
+// For games that mount a read-only assets/ tree at their Wang filesystem
+// root. Archives and streaming hosts can instead implement Typography.Source.
+pub class ProjectSource implements typeface.Source {
+    catalog:Rc<Library>;
+    fn Fetch(name:string,language:string,remaining:int64)->font.DynamicFont{
+        var path=self.catalog.Get().Asset(name,language);
+        if(name=="sans"){path="assets/fonts/NotoSansSC-Regular.ttf";}
+        if(name=="serif"){path="assets/fonts/NotoSerifSC-Regular.ttf";}
+        if(!Path(path)){return font.ErrorFont("invalid_asset");}
+        var current="";
+        for item in path.Split("/"){
+            if(current!=""){current+="/";}current+=item;
+            const info=Sys.FsStat(current,false);
+            if(!Json.AsBool(Json.Get(info,"ok")) || Json.AsBool(Json.Get(info,"value.is_symlink"))){
+                return font.ErrorFont("missing_or_linked_asset");
+            }
+            if(current==path && (!Json.AsBool(Json.Get(info,"value.is_file")) ||
+                Json.AsI64(Json.Get(info,"value.size"))>Math.Imin(33554432,remaining))){
+                return font.ErrorFont("invalid_asset_or_budget");
+            }
+        }
+        return font.DynamicFontLoad(path);
+    }
+}

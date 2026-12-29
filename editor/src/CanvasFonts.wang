@@ -1,0 +1,105 @@
+// Diagnostics and previews consume the same document, lazy face provider
+// and style table as the designer. Catalog inspection never opens a font.
+import "CanvasModels.wang" as models;
+import "DownloadStore.wang" as store;
+import "../../src/ui/FontLibrary.wang" as library;
+import "../../src/ui/UiDocument.wang" as screen;
+import "../../src/ui/CanvasAsset.wang" as asset;
+import "../../src/ui/UiProfile.wang" as profile;
+import "../../src/ui/VectorText3D.wang" as vector;
+import "../../src/core/Scene.wang" as scene;
+import "../../src/core/Bmath.wang" as m;
+import "../../src/core/Image.wang" as image;
+import "../../src/render/Pipeline.wang" as pipe;
+@Version("1")
+
+fn Num(obj:json,name:string,value:int64){Json.Put(obj,name,Json.FromI64(value));}
+fn Error(why:string)->json{
+    const r=Json.Object();Json.Put(r,"ok",Json.FromBool(false));store.Text(r,"error",why);return r;
+}
+fn Report()->json{const r=Json.Object();Json.Put(r,"ok",Json.FromBool(true));return r;}
+pub fn Stats(f:models.Fonts)->json{
+    const b=f.book;const r=f.renderer;const report=Json.Object();const faces=Json.Array();
+    for item in b.faces{
+        const face=item.owner.Get();const row=Json.Object();
+        store.Text(row,"name",item.alias);Num(row,"sourceBytes",face.bytes);Num(row,"glyphs",face.numGlyphs);
+        Num(row,"cachedBitmaps",face.bitmapCache.Len());Num(row,"cachedPixels",face.CachedPixels());
+        Num(row,"hits",face.bitmapHits);Num(row,"misses",face.bitmapMisses);Num(row,"evictions",face.evictions);
+        Json.Push(faces,row);
+    }
+    Json.Put(report,"faces",faces);Num(report,"sourceBytes",b.residentBytes);
+    Num(report,"loads",b.loads);Num(report,"releases",b.releases);
+    Num(report,"labelHits",r.hits);Num(report,"labelMisses",r.misses);Num(report,"labelBytes",4*r.pixels);
+    Num(report,"sdfBytes",r.distance.pixels.Len());Num(report,"sdfGlyphs",r.distance.tiles.Len());
+    Num(report,"sdfBuilds",r.distance.builds);Num(report,"sdfHits",r.distance.hits);
+    return report;
+}
+pub fn Catalog(root:string)->json{
+    const f=models.Fonts();const why=f.Init(root);if(why!=""){return Error(why);}
+    const out=Report();const aliases=Json.Array();const rows=Json.Array();
+    for name in ["sans","serif"]{Json.Push(aliases,Json.FromString(name));}
+    for name in f.lib.names{Json.Push(aliases,Json.FromString(name));}
+    const names:List<string> = ["display","title","subtitle","heading","body","action","label","number","counter","overline","caption","sdf"];
+    for item in f.lib.styles{if(!names.Contains(item.name)){names.Push(item.name);}}
+    for name in names{
+        const row=Json.Object();store.Text(row,"name",name);store.Text(row,"spec",f.book.Resolve(name));
+        store.Text(row,"mode",f.renderer.Mode(name));store.Text(row,"rich",f.renderer.Extra(name,""));Json.Push(rows,row);
+    }
+    Json.Put(out,"faces",aliases);Json.Put(out,"styles",rows);store.Text(out,"fallback",f.lib.fallback.Join("|"));
+    store.Text(out,"library",library.Location());Json.Put(out,"cache",Stats(f));return out;
+}
+pub fn Audit(root:string,body:string,translations:string,codes:string,percent:int64,strict:bool)->json{
+    const f=models.Fonts();const init=f.Init(root);if(init!=""){return Error(init);}
+    if(!f.book.Scale(percent)){return Error("Invalid font scale");}
+    const a=asset.Decode(body);if(a.error!=""){return Error(a.error);}
+    const doc=screen.Shared(a,f.renderer);
+    if(translations!=""){
+        const error=profile.Configure(doc,translations.AsBytes(),"en");if(error!=""){return Error(error);}
+    }
+    const prepare=f.Prepare(a);if(prepare!=""){return Error(prepare);}
+    const out=Report();const values=Json.Array();var total:int64=0;var peak:int64=0;
+    const visited:Map<string,bool> = Map.New();
+    if(codes.Len()>2048 || codes.EndsWith(",")){return Error("Invalid language list");}
+    for raw in codes.Split(","){
+        const code=library.Language(raw);
+        if(code=="" || visited.Has(code) || visited.Len()>=64){return Error("Expected up to 64 unique languages");}
+        visited.Set(code,true);doc.Language(code);
+        if(!doc.Sync()){return Error(code+" - "+doc.error);}
+        const row=Json.Object();store.Text(row,"language",code);Json.Put(row,"labels",doc.Metrics());
+        Num(row,"glyphs",doc.glyphs);Num(row,"missingGlyphs",doc.missing);Num(row,"overflow",doc.overflow);
+        Num(row,"fallbacks",doc.fallbacks);Json.Put(row,"cache",Stats(f));Json.Push(values,row);
+        total+=doc.missing+doc.overflow;peak=Math.Imax(peak,f.book.residentBytes);
+    }
+    if(visited.Len()==0){return Error("Missing language");}
+    Json.Put(out,"languages",values);Num(out,"peakSourceBytes",peak);Num(out,"fontScale",percent);
+    if(strict && total>0){Json.Put(out,"ok",Json.FromBool(false));store.Text(out,"error","Missing glyphs or overflowing labels");}
+    return out;
+}
+// Mesh preview uses actual front, back and side geometry. Camera fitting
+// uses the rotated mesh, never pixel dimensions from a 2D label.
+pub fn Mesh(f:models.Fonts,a:asset.Asset,key:string,img:image.Image)->json{
+    const doc=screen.Shared(a,f.renderer);var name=key;
+    if(doc.Find(name)<0){name="#"+key;}
+    const row=doc.Find(name);
+    if(row<0 || a.kinds.Get(row)!="Label"){return Error("Choose a Label by UID or unique name");}
+    const e=a.panel.sys.elements.Get(row);const spec=f.book.Resolve(a.styles.Get(row));
+    if(spec==""){return Error("Unknown 3D font style");}
+    const depth=(ParseI64(spec.Split(",").Get(1)) as float64)*0.0016;
+    const result=doc.Solid(name,0.01,depth);if(result.error!=""){return Error(result.error);}
+    const model=scene.EntityNew(1,"Text",result.mesh,scene.MatSolid(e.color));
+    model.SetRotation(-0.28,0.22,0.035);
+    const camera=scene.CameraDefault();const view=vector.Frame(model,camera,img.w,img.h,1.22);
+    if(view<=0.0){return Error("Label contains no visible contours");}
+    const sc=scene.SceneNew();sc.light.dir=m.V3(-0.32,-0.66,-0.86);sc.light.casts_shadow=false;
+    sc.ambient=0.31;sc.light.intensity=1.0;scene.SceneAdd(sc,model);
+    const stats=pipe.RenderStatsNew();const bg=a.panel.background;
+    image.Clear(img,bg/65536,bg/256%256,bg%256);
+    if(!pipe.RenderOrtho(sc,camera,img,stats,view) || stats.pixels==0){return Error("Vector mesh draw failed");}
+    const r=Report();store.Text(r,"mode","mesh");Num(r,"uid",asset.Uid(a,row));
+    Num(r,"triangles",result.mesh.indices.Len()/3);Num(r,"glyphs",result.glyphs);
+    Num(r,"fallbacks",result.fallbacks);Num(r,"missingGlyphs",result.missing);Num(r,"pixels",stats.pixels);
+    if(f.renderer.Extra(a.styles.Get(row),a.extras.Get(row))!=""){
+        store.Text(r,"warning","Solid text uses the base style and color. Screen effects and rich spans are omitted.");
+    }
+    return r;
+}

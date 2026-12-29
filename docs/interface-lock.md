@@ -6,6 +6,10 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 内置 UI、分层设计稿与字体
 
+- `FontLibrary.Decode(bytes)` 读取 be.fonts/1。清单声明项目字族、地区文件、回退顺序、共享样式及效果。文件由宿主提供的 `Typography.Source.Fetch(name,language,remaining)` 按需读取。`Book.Defer` 延迟装载，`Register` 保持常驻。可通过 `LimitBytes`、`DynamicFont.Budget` 和 `ClearGlyphs` 配置或清理缓存。
+- `UiDocument.OpenProject(body,manifest,language)` 在游戏资源目录下按需使用字体。`Shared(asset,renderer)` 复用 TextRenderer。`Effect`、`Stroke` 和 `Shadow` 调整文字效果，`Translation` 补充语言，`Metrics` 报告当前可见排版，`Solid` 按标签生成实体网格。保留旧四段样式，八段规格另带字距、行高、kern、liga。字族栈用竖线分隔。
+- `DistanceFont.Default()` 延迟分配 R8 图集，纹理按固定步长和实际行数增长。`VectorText3D.FromBook(book,key)` 共享同一字体选择和字形排版。使用 `BuildStyled` 构建实体字，`Frame` 可为旋转后的网格配置预览相机。`WorldCanvas.Surface.smooth` 只改变颜色采样。详见[字体工作流](dynamic-font.md)。
+
 - `PsdReader` 的 Layer 带有 persistent、masked 和 style，`PsdText` 解析分段文字，`PsdEffects` 烘焙像素层效果。Label 的可选第十四列由 `RichLabel.ValidSpec` 校验。运行时调用 `Document.RichText(key,extra)`，编辑器使用 `CanvasDraft.SetRich(d,extra)`。多行内容只在扩展行转义百分号与换行。
 - `CanvasImport.Reimport(input,destination)` 对照不可变基线、现行画布和新 PSD 合并，`Upgrade(input,destination,original)` 支持无修订号的旧资产。V2 表头可附加 r 与 12 位小写十六进制字符组成的修订号。按上次源值保留本地改动，孤立节点保留 UID。写入流程和回退见 [PSD 导入](psd.md)。
 

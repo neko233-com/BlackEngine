@@ -1,0 +1,114 @@
+// Share a renderer between documents, collections and editor revisions.
+// Results and their RGBA planes are immutable once returned. Eviction only
+// drops this renderer's reference. Published canvas pictures remain valid.
+import "Typography.wang" as typeface;
+import "RichLabel.wang" as rich;
+import "DistanceFont.wang" as sdf;
+import "FontLibrary.wang" as library;
+@Version("1")
+
+class Entry {key:string;owner:Rc<typeface.Result>;area:int64;used:int64;}
+pub class Renderer {
+    fonts:Rc<typeface.Book>;distance:sdf.Cache;revision:int64;
+    modes:Map<string,string>;effects:Map<string,string>;overrideMode:string;
+    entries:List<Entry>;index:Map<string,int32>;bookVersion:int64;
+    hits:int64;misses:int64;pixels:int64;evictions:int64;
+    maxEntries:int32;pixelBudget:int64;tick:int64;
+    fn DropLabels(){
+        self.index.Clear();self.entries.Clear();self.pixels=0;
+        self.bookVersion=self.fonts.Get().revision;
+    }
+    fn Invalidate(){self.DropLabels();self.revision+=1;}
+    pub fn Clear(){self.Invalidate();self.distance.Clear();}
+    pub fn ReleaseManaged(){self.fonts.Get().ReleaseManaged();self.Clear();}
+    pub fn Language(code:string){
+        const tag=library.Language(code);const book=self.fonts.Get();
+        if(tag=="" || tag==book.language){return;}
+        book.Language(tag);if(book.sources.Len()>0){self.Clear();}
+    }
+    pub fn Budget(count:int32,area:int64)->bool{
+        if(count<0 || count>2048 || area<0 || area>33554432){return false;}
+        self.maxEntries=count;self.pixelBudget=area;
+        while(self.pixels>area || self.entries.Len()>count){self.Evict();}
+        return true;
+    }
+    pub fn Configure(lib:library.Library)->bool{
+        if(!lib.Define(self.fonts.Get())){return false;}
+        self.modes.Clear();self.effects.Clear();
+        for item in lib.styles{self.modes.Set(item.name,item.mode);self.effects.Set(item.name,item.extra);}
+        self.Invalidate();return true;
+    }
+    pub fn Mount(lib:library.Library,provider:typeface.Source)->bool{
+        const book=self.fonts.Get();
+        if(lib.error!="" || book.sources.Len()!=0){return false;}
+        for name in lib.names{if(book.HasFace(name)){return false;}}
+        if(!self.Configure(lib)){return false;}
+        for name in ["sans","serif"]{
+            if(!book.HasFace(name) && !book.Defer(name,provider)){return false;}
+        }
+        for name in lib.names{if(!book.Defer(name,provider)){return false;}}
+        return true;
+    }
+    pub fn Force(mode:string)->bool{
+        if(mode!="" && mode!="sdf" && mode!="outline"){return false;}
+        if(self.overrideMode!=mode){self.overrideMode=mode;self.Invalidate();}
+        return true;
+    }
+    pub fn Softness(px:int64)->bool{
+        const old=self.distance.softness;
+        if(!self.distance.Softness(px)){return false;}
+        if(px!=old){self.Invalidate();}return true;
+    }
+    pub fn Mode(key:string)->string{
+        if(self.overrideMode!=""){return self.overrideMode;}
+        if(self.modes.Has(key)){return self.modes.Get(key);}
+        if(key=="sdf" || key.StartsWith("sdf:")){return "sdf";}return "outline";
+    }
+    pub fn Extra(key:string,value:string)->string{
+        if(value!=""){return value;}return self.effects.GetOr(key,"");
+    }
+    fn Evict(){
+        var k:int32=0;const last=self.entries.Len()-1;
+        for i in 1..self.entries.Len(){
+            if(self.entries.Get(i).used<self.entries.Get(k).used){k=i as int32;}
+        }
+        const old=self.entries.Get(k);self.index.Remove(old.key);self.pixels-=old.area;
+        if(k!=last){
+            self.entries.Swap(k,last);self.index.Set(self.entries.Get(k).key,k);
+        }
+        self.entries.Pop();self.evictions+=1;
+    }
+    pub fn Raster(style:string,value:string,color:int64,w:int64,h:int64,extra:string)->typeface.Result{
+        const book=self.fonts.Get();
+        // Consumers already check the book revision. Do not count the
+        // same style edit again on the next collection/viewport update.
+        if(self.bookVersion!=book.revision){self.DropLabels();}
+        const fx=self.Extra(style,extra);const mode=self.Mode(style);
+        // Neither valid style names nor serialized effects contain tabs.
+        // Text is last, so arbitrary user text cannot alias another key.
+        const cacheable=self.maxEntries>0 && w>0 && h>0 && w<=4096 && h<=4096 && w*h<=self.pixelBudget &&
+            style.Len()<=832 && !style.Contains("\t") && fx.Len()<=32768 && !fx.Contains("\t") && value.Len()<=4096;
+        var key="";self.tick+=1;
+        if(cacheable){
+            key=mode+"\t"+style+"\t"+ToString(w)+"x"+ToString(h)+"\t"+ToString(color)+"\t"+fx+"\t"+value;
+            if(self.index.Has(key)){
+                const hit=self.entries.Get(self.index.Get(key));hit.used=self.tick;
+                self.hits+=1;return hit.owner.Get();
+            }
+        }
+        self.misses+=1;
+        var result=typeface.NewResult("",0,1,1);
+        if(mode=="sdf"){result=self.distance.Rich(book,style,value,color,w,h,fx);}
+        else{result=rich.Raster(book,style,value,color,w,h,fx);}
+        if(result.error!="" || !cacheable){return result;}
+        while(self.entries.Len()>=self.maxEntries || self.pixels+w*h>self.pixelBudget){self.Evict();}
+        const item=new Entry{key:key,used:self.tick,area:w*h,owner:Rc.New(result)};
+        self.pixels+=item.area;self.index.Set(key,self.entries.Len());self.entries.Push(item);
+        return item.owner.Get();
+    }
+}
+pub fn New(book:typeface.Book)->Renderer{
+    return new Renderer{fonts:Rc.New(book),distance:sdf.Default(),revision:0,modes:Map.New(),effects:Map.New(),overrideMode:"",
+        entries:List.New(),index:Map.New(),bookVersion:book.revision,hits:0,misses:0,pixels:0,evictions:0,
+        maxEntries:128,pixelBudget:2097152,tick:0};
+}

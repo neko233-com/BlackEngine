@@ -1,0 +1,228 @@
+// Vector text shares the engine's dynamic font and Typography registry.
+// Baseline is y=0, the front faces +Z and the back lies at -depth. em and
+// depth are world units. Tracking, line spacing and tolerance are em ratios.
+import "DynamicFont.wang" as font;
+import "Typography.wang" as typeface;
+import "VectorOutline.wang" as outline;
+import "../core/Scene.wang" as scene;
+import "../core/Bmath.wang" as math;
+@Version("1")
+
+pub class Style {
+    em:float64;depth:float64;tolerance:float64;tracking:float64;leading:float64;align:string;
+}
+pub fn Default()->Style{
+    return new Style{em:1.0,depth:0.16,tolerance:0.001,tracking:0.0,leading:1.2,align:"left"};
+}
+fn Valid(s:Style)->bool{
+    return outline.Finite(s.em) && outline.Finite(s.depth) && outline.Finite(s.tolerance) &&
+        outline.Finite(s.tracking) && outline.Finite(s.leading) &&
+        s.em>=0.00001 && s.em<=10000.0 && s.depth>=0.000001 && s.depth<=10000.0 &&
+        s.tolerance>=0.00001 && s.tolerance<=0.05 && s.tracking>= -4.0 && s.tracking<=16.0 &&
+        s.leading>=0.003 && s.leading<=64.0 && ["left","center","right"].Contains(s.align);
+}
+fn Bits(x:float64)->string{return ToString(Math.Float64ToBits(x));}
+fn Key(s:Style)->string{
+    return [s.align,Bits(s.em),Bits(s.depth),Bits(s.tolerance),Bits(s.tracking),Bits(s.leading)].Join("/");
+}
+
+pub class Result {
+    error:string;mesh:scene.Mesh;glyphs:int64;lines:int64;missing:int64;fallbacks:int64;
+    width:float64;height:float64;minX:float64;minY:float64;maxX:float64;maxY:float64;
+    fn Append(src:scene.Mesh,x:float64,y:float64,s:Style)->bool{
+        const m=self.mesh;const base=m.positions.Len()/3;
+        if(base+src.positions.Len()/3>262144 || m.indices.Len()+src.indices.Len()>786432){return false;}
+        var k:int32=0;var uv:int32=0;
+        while(k<src.positions.Len()){
+            const px=x+src.positions.Get(k)*s.em;const py=y+src.positions.Get(k+1)*s.em;
+            if(k==0 && base==0){self.minX=px;self.maxX=px;self.minY=py;self.maxY=py;}
+            else{
+                self.minX=Math.Min(self.minX,px);self.maxX=Math.Max(self.maxX,px);
+                self.minY=Math.Min(self.minY,py);self.maxY=Math.Max(self.maxY,py);
+            }
+            m.positions.Push(px);m.positions.Push(py);m.positions.Push(src.positions.Get(k+2)*s.depth);
+            m.normals.Push(src.normals.Get(k));m.normals.Push(src.normals.Get(k+1));m.normals.Push(src.normals.Get(k+2));
+            m.uvs.Push(src.uvs.Get(uv));m.uvs.Push(src.uvs.Get(uv+1));k+=3;uv+=2;
+        }
+        for i in src.indices{m.indices.Push(base+i);}
+        return true;
+    }
+}
+pub fn Empty(error:string)->Result{
+    return new Result{error:error,mesh:outline.EmptyMesh(),glyphs:0,lines:0,missing:0,fallbacks:0,
+        width:0.0,height:0.0,minX:0.0,minY:0.0,maxX:0.0,maxY:0.0};
+}
+class Placement {line:int32;x:float64;shape:Rc<scene.Mesh>;}
+class Stored {key:string;stamp:int64;shape:Rc<scene.Mesh>;}
+
+pub class Cache {
+    book:Rc<typeface.Book>;key:string;revision:int64;
+    lookup:Map<string,int32>;pool:List<Stored>;vertices:int64;clock:int64;
+    last:Rc<Result>;lastKey:string;lastValue:string;
+    glyphBuilds:int64;hits:int64;builds:int64;reuses:int64;
+
+    pub fn Clear(){
+        self.lookup=Map.New();self.pool=List.New();self.vertices=0;self.clock=0;
+        self.last=Rc.New(Empty(""));self.lastKey="";self.lastValue="";
+    }
+    fn Trim(vertices:int64){
+        while(self.pool.Len()>0 && (self.pool.Len()>=256 || self.vertices+vertices>131072)){
+            var oldest:int32=0;
+            for i in 1..self.pool.Len(){
+                if(self.pool.Get(i).stamp<self.pool.Get(oldest).stamp){oldest=i;}
+            }
+            const entry=self.pool.Get(oldest);
+            self.lookup.Remove(entry.key);self.vertices-=entry.shape.Get().positions.Len()/3;
+            const last=self.pool.Len()-1;
+            if(last!=oldest){
+                self.pool.Swap(last,oldest);self.lookup.Set(self.pool.Get(oldest).key,oldest);
+            }
+            self.pool.Pop();
+        }
+    }
+    fn Glyph(face:int32,gid:int64,tolerance:float64)->int32{
+        self.clock+=1;
+        const key=ToString(face)+"/"+ToString(gid)+"/"+Bits(tolerance);
+        const slot=self.lookup.GetOr(key,-1);
+        if(slot>=0){self.pool.Get(slot).stamp=self.clock;self.hits+=1;return slot;}
+        const f=self.book.Get().faces.Get(face).owner.Get();
+        const glyph=font.DynamicFontOutlineGid(f,gid);
+        const solid=outline.Tessellate(glyph,f.unitsPerEm,tolerance);
+        if(solid.error!=""){return -1;}
+        const count=solid.mesh.positions.Len()/3;
+        if(count>131072){return -1;}
+        self.Trim(count);self.vertices+=count;self.glyphBuilds+=1;
+        self.lookup.Set(key,self.pool.Len());
+        self.pool.Push(new Stored{key:key,stamp:self.clock,shape:Rc.New(solid.mesh)});
+        return self.pool.Len()-1;
+    }
+    // Reuse Typography's font stack and GSUB clusters. This is unbounded
+    // world text: explicit line breaks only, no 2D wrapping or elision.
+    // Measure advances and GPOS in font units to avoid screen rounding.
+    fn Shape(value:string,s:Style,spec:string)->Result{
+        const b=self.book.Get();const fields=spec.Split(",");
+        var key=fields.Get(0)+","+fields.Get(1)+","+fields.Get(2)+",clip";
+        if(fields.Len()==8){key+=",0,0,"+fields.Get(6)+","+fields.Get(7);}
+        const shaped=typeface.Shape(b,key,value,0,2048,2048);
+        if(shaped.error!=""){return Empty(shaped.error);}
+        // Ready may have registered a lazy face while resolving this run.
+        // Adopt that revision before looking up glyph slots.
+        if(self.revision!=b.revision){self.Clear();self.revision=b.revision;}
+        const run=Empty("");if(value==""){return run;}
+        run.missing=shaped.missing;run.fallbacks=shaped.fallbacks;
+        const layout:List<Placement> = List.New();const lengths:List<float64> = List.New();
+        var x=0.0;var prev:int64=0;var previous:int32= -1;var first=true;
+        var points:int64=0;var indices:int64=0;
+        for cp in shaped.glyphs{
+            if(cp.id<0){lengths.Push(x);x=0.0;prev=0;previous= -1;first=true;continue;}
+            if(cp.id==0){return Empty("Missing replacement glyph");}
+            const f=b.faces.Get(cp.face).owner.Get();const gid=cp.id;
+            const unit=s.em/(f.unitsPerEm as float64);
+            var gap=0.0;if(!first){gap=s.tracking*s.em;}
+            if(shaped.kern && previous==cp.face && prev>0 && !cp.tab && !cp.missing){
+                gap+=(font.DynamicFontKerningGid(f,prev,gid) as float64)*unit;
+            }
+            x=Math.Max(0.0,x+gap);
+            // Check the complete geometry cost before allocating the merged
+            // mesh. Pin placements so the glyph LRU can evict independently.
+            const slot=self.Glyph(cp.face,gid,s.tolerance);
+            if(slot<0){return Empty("Unable to tessellate vector glyph "+ToString(gid));}
+            const entry=self.pool.Get(slot);const shape=entry.shape.Get();
+            points+=shape.positions.Len()/3;indices+=shape.indices.Len();
+            if(points>262144 || indices>786432){return Empty("Vector text mesh budget exceeded");}
+            layout.Push(new Placement{line:lengths.Len(),x:x,shape:entry.shape.Clone()});
+            var advance=font.DynamicFontAdvanceGidPx(f,gid,f.unitsPerEm);if(cp.tab){advance*=4;}
+            x+=(advance as float64)*unit;
+            first=false;previous=cp.face;prev=gid;if(cp.tab || cp.missing){prev=0;}
+        }
+        lengths.Push(x);run.lines=lengths.Len();run.glyphs=layout.Len();
+        for line in 0..lengths.Len(){run.width=Math.Max(lengths.Get(line),run.width);}
+        run.height=s.em*(1.0+((run.lines-1) as float64)*s.leading);
+        for p in layout{
+            var left=p.x;
+            if(s.align=="center"){left-=lengths.Get(p.line)*0.5;}
+            else if(s.align=="right"){left-=lengths.Get(p.line);}
+            const y= -(p.line as float64)*s.leading*s.em;
+            if(!run.Append(p.shape.Get(),left,y,s)){return Empty("Vector text mesh budget exceeded");}
+        }
+        return run;
+    }
+    // The most recent result is shared like a scene mesh. Treat it as an
+    // immutable asset. A changed string produces independent vertex buffers,
+    // so entities still displaying the previous result stay unchanged.
+    pub fn Build(value:string,s:Style)->Result{
+        if(!Valid(s) || value.Len()>1024){return Empty("Invalid vector style or text length");}
+        const b=self.book.Get();
+        if(self.revision!=b.revision){self.Clear();self.revision=b.revision;}
+        const spec=b.Resolve(self.key);if(spec==""){return Empty("Unknown vector type style");}
+        const key=spec+"/"+Key(s);const normalized=value.Replace("\r\n","\n").Replace("\r","\n");
+        if(self.lastKey==key && self.lastValue==normalized){self.reuses+=1;return self.last.Get();}
+        const result=self.Shape(normalized,s,spec);
+        if(result.error!=""){return result;}
+        self.builds+=1;self.lastKey=key;self.lastValue=normalized;self.last=Rc.New(result);
+        return self.last.Get();
+    }
+    pub fn BuildStyled(value:string,unitsPerPixel:float64,depth:float64)->Result{
+        if(!outline.Finite(unitsPerPixel) || unitsPerPixel<=0.0 || unitsPerPixel>10000.0){return Empty("Invalid vector scale");}
+        const b=self.book.Get();const spec=b.Resolve(self.key);
+        if(spec==""){return Empty("Unknown vector type style");}
+        const fields=spec.Split(",");const s=Default();s.align=fields.Get(2);
+        s.em=(Math.Imax(8,(ParseI64(fields.Get(1))*b.percent+50)/100) as float64)*unitsPerPixel;s.depth=depth;
+        if(fields.Len()==8){
+            const size=ParseI64(fields.Get(1)) as float64;
+            s.tracking=(ParseI64(fields.Get(4)) as float64)/size;
+            const leading=ParseI64(fields.Get(5));
+            if(leading>0){s.leading=(leading as float64)/size;}
+        }
+        return self.Build(value,s);
+    }
+}
+pub fn FromBook(book:typeface.Book,key:string)->Cache{
+    return new Cache{book:Rc.New(book),key:key,revision:book.revision,
+        lookup:Map.New(),pool:List.New(),vertices:0,clock:0,
+        last:Rc.New(Empty("")),lastKey:"",lastValue:"",glyphBuilds:0,hits:0,builds:0,reuses:0};
+}
+pub fn New(f:font.DynamicFont)->Cache{
+    const b=typeface.New();b.Register("sans",f);return FromBook(b,"body");
+}
+
+fn Bounded(p:math.Vec3)->bool{
+    return outline.Finite(p.x) && outline.Finite(p.y) && outline.Finite(p.z) &&
+        Math.Abs(p.x)<=1.0e9 && Math.Abs(p.y)<=1.0e9 && Math.Abs(p.z)<=1.0e9;
+}
+class Lens {
+    owner:Rc<scene.Camera>;
+    fn Place(x:float64,y:float64,near:float64,far:float64){
+        const camera=self.owner.Get();const margin=Math.Max(1.0,near-far);
+        camera.position=math.V3(x,y,near+margin);camera.target=math.V3(x,y,(near+far)*0.5);
+        camera.up=math.V3(0.0,1.0,0.0);camera.near=0.01;camera.far=near-far+2.0*margin;
+    }
+}
+// Fit the already transformed geometry from +Z. A padding factor of 1.15
+// adds 15% total space. Failure leaves the caller's camera unchanged.
+pub fn Frame(e:scene.Entity,camera:scene.Camera,w:int64,h:int64,padding:float64)->float64{
+    const t=e.transform;const positions=e.mesh.positions;
+    if(w<1 || h<1 || w>65536 || h>65536 || !outline.Finite(padding) || padding<1.0 || padding>100.0 ||
+        positions.Len()==0 || positions.Len()%3!=0 || positions.Len()>786432 ||
+        !Bounded(t.position) || !Bounded(t.rotation) || !Bounded(t.scale)){return 0.0;}
+    const matrix=math.Mat4Trs(t.position,t.rotation,t.scale);
+    var left=0.0;var right=0.0;var top=0.0;var bottom=0.0;var near=0.0;var far=0.0;
+    var i:int32=0;
+    while(i<positions.Len()){
+        const p=math.V3(positions.Get(i),positions.Get(i+1),positions.Get(i+2));
+        if(!Bounded(p)){return 0.0;}
+        const q=math.Mat4Point(matrix,p);
+        if(i==0){left=q.x;right=q.x;top=q.y;bottom=q.y;near=q.z;far=q.z;}
+        else{
+            left=Math.Min(left,q.x);right=Math.Max(right,q.x);
+            bottom=Math.Min(bottom,q.y);top=Math.Max(top,q.y);
+            near=Math.Max(near,q.z);far=Math.Min(far,q.z);
+        }
+        i+=3;
+    }
+    const size=padding*Math.Max(top-bottom,(right-left)*(h as float64)/(w as float64));
+    if(size<=0.0){return 0.0;}
+    const lens=new Lens{owner:Rc.New(camera)};
+    lens.Place((left+right)*0.5,(bottom+top)*0.5,near,far);
+    return size;
+}

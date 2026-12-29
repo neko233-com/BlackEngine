@@ -1,0 +1,92 @@
+// Two separable squared Euclidean transforms. Each scanline is the lower
+// envelope of parabolas from the preceding pass. A site is inserted once
+// and removed at most once, so runtime is linear in the padded glyph area.
+import "DynamicFont.wang" as font;
+@Version("1")
+
+pub class Field {
+    grid:List<float64>;line:List<float64>;sites:List<int32>;cuts:List<float64>;
+    data:bytes;
+    fn Reserve(area:int32,side:int32){
+        if(self.data.Len()<area){self.data=Bytes.New(area);}
+        while(self.grid.Len()<area){self.grid.Push(0.0);}
+        while(self.line.Len()<side){
+            self.line.Push(0.0);self.sites.Push(0);self.cuts.Push(0.0);
+        }
+    }
+    fn Transform(lines:int32,n:int32,stride:int32,pitch:int32){
+        const f=self.line;const sites=self.sites;const cuts=self.cuts;const grid=self.grid;
+        for row in 0..lines{
+            const start=row*pitch;
+            var last:int32= -1;
+            for x in 0..n{
+                const seed=grid.Get(start+x*stride);
+                if(seed>=100000000.0){continue;}
+                f.Set(x,seed);var boundary= -1000000000.0;
+                while(last>=0){
+                    const prev=sites.Get(last);
+                    boundary=(seed-f.Get(prev)+((x*x-prev*prev) as float64))/(2.0*((x-prev) as float64));
+                    if(boundary>cuts.Get(last)){break;}
+                    last-=1;
+                }
+                last+=1;sites.Set(last,x);cuts.Set(last,boundary);
+            }
+            // With no finite seed the line remains at the sentinel.
+            if(last<0){continue;}
+            var k:int32=0;
+            for x in 0..n{
+                while(k<last && cuts.Get(k+1)<(x as float64)){k+=1;}
+                const q=sites.Get(k);const delta=x-q;
+                grid.Set(start+x*stride,f.Get(q)+((delta*delta) as float64));
+            }
+        }
+    }
+    fn Seeds(bmp:font.GlyphBitmap,w:int32,h:int32,pad:int32,inside:bool){
+        const grid=self.grid;
+        var empty=100000000.0;if(inside){empty=0.0;}
+        for i in 0..w*h{grid.Set(i,empty);}
+        for y in 0..bmp.height{
+            var i=(y*bmp.width) as int32;var dst=((y as int32)+pad)*w+pad;
+            for x in 0..bmp.width{
+                var a=bmp.pixels.Get(i);if(inside){a=255-a;}
+                if(a==0){grid.Set(dst,100000000.0);}
+                else if(a>=128){grid.Set(dst,0.0);}
+                else{
+                    // Seed a subpixel boundary from the source coverage.
+                    const d=0.5-(a as float64)/255.0;
+                    grid.Set(dst,d*d);
+                }
+                dst+=1;i+=1;
+            }
+        }
+        self.Transform(h,w,1,w);
+        self.Transform(w,h,w,1);
+    }
+    // R8. 128 is the edge, larger values are inside. One additional
+    // saturated texel isolates packed neighbors under bilinear sampling.
+    pub fn Bake(bmp:font.GlyphBitmap,spread:int32)->bool{
+        if(!bmp.valid || spread<2 || spread>32 || bmp.width<1 || bmp.height<1 ||
+           bmp.width>512 || bmp.height>512 || bmp.width*bmp.height!=bmp.pixels.Len()){return false;}
+        const pad=spread+1;
+        const w=(bmp.width as int32)+2*pad;const h=(bmp.height as int32)+2*pad;
+        if(w>512 || h>512){return false;}
+        self.Reserve(w*h,Math.Imax(w,h) as int32);
+        const factor=127.0/(spread as float64);const limit=(spread*spread) as float64;
+        self.Seeds(bmp,w,h,pad,false);
+        for i in 0..w*h{
+            const dist=self.grid.Get(i);
+            if(dist>=limit){self.data[i]=0;}
+            else{self.data[i]=128-(Math.Sqrt(dist)*factor+0.5) as int32;}
+        }
+        self.Seeds(bmp,w,h,pad,true);
+        for i in 0..w*h{
+            const dist=self.grid.Get(i);
+            if(dist>=limit){self.data[i]=255;}
+            else if(dist>0.0){self.data[i]=128+(Math.Sqrt(dist)*factor+0.5) as int32;}
+        }
+        return true;
+    }
+}
+pub fn New()->Field{
+    return new Field{grid:List.New(),line:List.New(),sites:List.New(),cuts:List.New(),data:Bytes.New(0)};
+}

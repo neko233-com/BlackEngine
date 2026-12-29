@@ -1,0 +1,239 @@
+import "../src/ui/DistanceField.wang" as field;
+import "../src/ui/DistanceFont.wang" as sdf;
+import "../src/ui/DynamicFont.wang" as font;
+import "../src/ui/Typography.wang" as typeface;
+import "../src/ui/RichLabel.wang" as rich;
+import "../src/ui/Canvas.wang" as rt;
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/ui/WorldCanvas.wang" as world;
+import "../src/core/Image.wang" as image;
+import "../src/core/Scene.wang" as scene;
+@Version("1")
+
+fn Book()->typeface.Book{
+    const book=typeface.New();
+    Assert(book.Register("sans",font.DynamicFontLoad("assets/fonts/NotoSansSC-Regular.ttf")));
+    return book;
+}
+fn Check(a:typeface.Result,b:typeface.Result){
+    AssertEq(a.error,"");AssertEq(b.error,"");
+    AssertEq(a.measuredWidth,b.measuredWidth);AssertEq(a.measuredHeight,b.measuredHeight);
+    AssertEq(a.size,b.size);AssertEq(a.lines,b.lines);AssertEq(a.fallbacks,b.fallbacks);
+    AssertEq(a.missing,b.missing);AssertEq(a.missingChars,b.missingChars);
+    AssertEq(a.glyphs,b.glyphs);AssertEq(a.overflow,b.overflow);AssertEq(a.truncated,b.truncated);
+}
+fn AlphaSum(data:bytes)->int64{
+    var sum:int64=0;for i in 0..data.Len()/4{sum+=data[4*i+3];}return sum;
+}
+fn Same(a:bytes,b:bytes)->bool{
+    if(a.Len()!=b.Len()){return false;}
+    for i in 0..a.Len(){if(a[i]!=b[i]){return false;}}return true;
+}
+
+@Test
+fn RealGlyphDistanceMatchesABruteForceReference(){
+    const book=Book();const f=book.faces.Get(0).owner.Get();
+    const glyph=font.DynamicFontBitmap(f,"S",18);
+    const a=field.New();Assert(a.Bake(glyph,4));
+    const w=glyph.width+10;const h=glyph.height+10;
+    // Compare both sides of the contour, including partially covered seeds.
+    for y in 0..h{for x in 0..w{
+        if((x+7*y)%19!=0){continue;}
+        var inner=16.0;var outer=16.0;
+        for row in 0..glyph.height{for col in 0..glyph.width{
+            const delta=(((row+5-y)*(row+5-y)+(col+5-x)*(col+5-x)) as float64);
+            const value=glyph.pixels.Get((row*glyph.width+col) as int32);
+            const v=0.5-(value as float64)/255.0;
+            if(value>0){const d=Math.Max(0.0,v);outer=Math.Min(outer,delta+d*d);}
+            if(value<255){const d=Math.Max(0.0,-v);inner=Math.Min(inner,delta+d*d);}
+        }}
+        if(x<5 || y<5 || x>=w-5 || y>=h-5){inner=0.0;}
+        var expected=128+(Math.Round((Math.Sqrt(inner)-Math.Sqrt(outer))*127.0/4.0) as int64);
+        if(outer==16.0){expected=0;}
+        AssertEq(a.data[(y*w+x) as int32],expected);
+    }}
+    Assert(!a.Bake(glyph,0));Assert(!a.Bake(glyph,33));
+}
+
+@Test
+fn ScalableFontSharesMetricsAndCoverageAcrossScales(){
+    const book=Book();const cache=sdf.Default();
+    AssertEq(cache.pixels.Len(),0);
+    for size in [18,64,132]{
+        const style="sans,"+ToString(size)+",center,clip";
+        const label="林 AV";const w=size*4;const h=size*2;
+        const a=cache.Raster(book,style,label,0xcadbea,w,h);
+        const b=book.Raster(style,label,0xcadbea,w,h);Check(a,b);
+        var error:int64=0;var worst:int64=0;
+        for i in 0..w*h{
+            const delta=Math.Iabs(a.picture.rgba[4*i+3]-b.picture.rgba[4*i+3]);
+            error+=delta;worst=Math.Imax(worst,delta);
+        }
+        const sum=AlphaSum(b.picture.rgba);Assert(sum>0 && error*10<sum);
+        if(size==64){Assert(worst<=8);}
+        AssertEq(cache.builds,3);AssertEq(cache.tiles.Len(),4);
+    }
+    AssertEq(cache.hits,8);AssertEq(cache.resets,0);
+    Assert(cache.pixels.Len()>=cache.used && cache.pixels.Len()<=2048*256);
+    for t in cache.tiles{
+        Assert(t.x>=0 && t.x+t.w<=cache.edge && t.y>=0 && t.y+t.h<=cache.edge);
+        for x in 0..t.w{
+            AssertEq(cache.pixels[t.y*cache.edge+t.x+x],0);
+            AssertEq(cache.pixels[(t.y+t.h-1)*cache.edge+t.x+x],0);
+        }
+        for other in cache.tiles{
+            if(t.id==other.id || t.w==0 || other.w==0){continue;}
+            Assert(t.x+t.w<=other.x || other.x+other.w<=t.x || t.y+t.h<=other.y || other.y+other.h<=t.y);
+        }
+    }
+}
+
+@Test
+fn GrowingAnAtlasPreservesPublishedTilesAndTileIndices(){
+    const book=Book();const cache=sdf.New(512,48,6);
+    const spec="sans,30,center,clip";
+    const a=cache.Raster(book,spec,"A",0xffffff,60,48);
+    const bytes=cache.pixels.Len();const first=cache.tiles.Get(0);
+    const original=cache.pixels.Slice(0,bytes);
+    const text=cache.Raster(book,spec,"ABCD中国装备小队凛冬角色风云",0xffffff,600,60);
+    AssertEq(text.error,"");AssertEq(cache.resets,0);Assert(cache.pixels.Len()>bytes);
+    for y in 0..first.h{
+        for x in 0..first.w{
+            const p=(first.y+y)*cache.edge+first.x+x;
+            AssertEq(original[p as int32],cache.pixels[p as int32]);
+        }
+    }
+    const b=cache.Raster(book,spec,"A",0xffffff,60,48);
+    Assert(Same(a.picture.rgba,b.picture.rgba));
+}
+
+@Test
+fn ShelfRecycleCannotCorruptEarlierGlyphsOrPublishedPictures(){
+    const book=Book();const small=sdf.New(64,40,6);const large=sdf.New(512,40,6);
+    const text="森林装备森林";const style="sans,30,left,clip";
+    const first=small.Raster(book,style,text,0xfefefe,192,48);
+    const match=large.Raster(book,style,text,0xfefefe,192,48);
+    Check(first,match);Assert(Same(first.picture.rgba,match.picture.rgba));Assert(small.resets>=3);
+    const again=small.Raster(book,style,"角色身份",0x101010,192,48);AssertEq(again.error,"");
+    Assert(Same(first.picture.rgba,match.picture.rgba));Assert(small.used<=4096);
+    AssertEq(small.pixels.Len(),4096);const gen=small.generation;
+    small.Clear();AssertEq(small.pixels.Len(),0);AssertEq(small.tiles.Len(),0);Assert(small.generation>gen);
+    Assert(Same(first.picture.rgba,match.picture.rgba));
+}
+
+@Test
+fn FaceIdentityInvalidatesOnlyReplacedFonts(){
+    const book=Book();const cache=sdf.New(256,40,5);
+    const a=cache.Raster(book,"heading","AH",0xffffff,110,54);AssertEq(a.error,"");
+    AssertEq(cache.builds,2);const rev=cache.revision;
+    Assert(book.Scale(135));Assert(book.Define("small","sans,16,center,clip"));
+    const changed=cache.Rich(book,"small","HA",0x00ff00,110,54,"-");AssertEq(changed.error,"");
+    AssertEq(cache.revision,rev);AssertEq(cache.builds,2);
+    Assert(book.Register("sans",font.DynamicFontLoad("assets/fonts/NotoSerifSC-Regular.ttf")));
+    const replaced=cache.Raster(book,"heading","AH",0xffffff,110,54);
+    AssertEq(replaced.error,"");AssertEq(cache.builds,4);AssertEq(cache.resets,1);
+    const fresh=Book();const original=cache.Raster(fresh,"heading","AH",0xffffff,110,54);
+    Assert(Same(original.picture.rgba,a.picture.rgba));AssertEq(cache.resets,2);
+    Assert(!Same(replaced.picture.rgba,a.picture.rgba));
+}
+
+@Test
+fn MixedFontsFallbackTrackingWrapFitAndElisionUseTheSharedLayout(){
+    const book=Book();Assert(book.Register("latin",font.DynamicFontLoad("assets/fonts/STIXGeneral.otf")));
+    const cache=sdf.New(512,40,6);
+    const extras="0,1,102030,1,2,1,000000,165;2,latin,26,FF9944;4,sans,24,00CCFF";
+    for mode in ["wrap","clip","fit","ellipsis"]{
+        const style="latin|sans,24,right,"+mode+",1,34,1,1";
+        const text="AV游侠\n風 A";
+        const a=cache.Rich(book,style,text,0xaaffaa,86,82,extras);
+        const b=rich.Raster(book,style,text,0xaaffaa,86,82,extras);Check(a,b);
+        Assert(a.fallbacks>0);AssertEq(a.missing,0);Assert(AlphaSum(a.picture.rgba)>0);
+        if(mode=="ellipsis"){Assert(a.truncated && a.lines==1);}
+    }
+    Assert(cache.hits>cache.misses && cache.resets==0);
+}
+
+@Test
+fn FillOutlineShadowAndSoftEdgesReuseOneGlyph(){
+    const book=Book();const cache=sdf.New(256,48,8);const style="sans,64,center,clip";
+    const clear=cache.Raster(book,style,"Q",0xffffff,110,124);AssertEq(clear.error,"");
+    const stroke=cache.Rich(book,style,"Q",0xffffff,110,124,"0,3,FF0000,0,0,0,000000,0");
+    const shadow=cache.Rich(book,style,"Q",0xffffff,110,124,"0,3,FF0000,5,5,3,0000FF,190");
+    AssertEq(stroke.error,"");AssertEq(shadow.error,"");
+    Assert(AlphaSum(stroke.picture.rgba)>AlphaSum(clear.picture.rgba));
+    Assert(AlphaSum(shadow.picture.rgba)>AlphaSum(stroke.picture.rgba));
+    var red=false;var blue=false;var white=false;const p=shadow.picture.rgba;
+    for i in 0..p.Len()/4{
+        const k=i*4;
+        if(p[k]>240 && p[k+1]<20 && p[k+2]<20 && p[k+3]>200){red=true;}
+        if(p[k]<20 && p[k+2]>240 && p[k+3]>50){blue=true;}
+        if(p[k+1]==255 && p[k+3]==255){white=true;}
+    }
+    Assert(red && blue && white);
+    Assert(cache.Softness(2));const soft=cache.Raster(book,style,"Q",0xffffff,110,124);
+    Assert(!Same(soft.picture.rgba,clear.picture.rgba));
+    Assert(cache.Softness(0));const reset=cache.Raster(book,style,"Q",0xffffff,110,124);
+    Assert(Same(reset.picture.rgba,clear.picture.rgba));
+    const thick=cache.Rich(book,style,"Q",0xffffff,110,124,"0,14,FF0000,0,0,0,000000,0");
+    AssertEq(thick.error,"");Assert(AlphaSum(thick.picture.rgba)>AlphaSum(stroke.picture.rgba));
+    AssertEq(cache.builds,1);AssertEq(cache.hits,5);
+}
+
+@Test
+fn FullHdCountersReuseTheSameTenDistanceTiles(){
+    const book=Book();const cache=sdf.New(256,32,5);
+    const sys=ui.CanvasNew(1920,1080,1.0,0,"ScreenSpaceOverlay");
+    const warm=cache.Raster(book,"number","0123456789",0xffffff,240,48);
+    AssertEq(warm.error,"");AssertEq(cache.builds,10);const revision=cache.revision;
+    // 128 independent labels with changing colors and sizes. Their source
+    // glyphs never allocate a per-point-size bitmap in DynamicFont.
+    for y in 0..16{
+        for x in 0..8{
+            const size=17+(y%4)*3;
+            const key="sans,"+ToString(size)+",right,clip";
+            const line=cache.Raster(book,key,ToString(12345000+y*8+x),0xd0c0a0+y,192,48);
+            AssertEq(line.error,"");Assert(!line.overflow);AssertEq(line.glyphs,8);
+            const rect=rt.RtPreset("LT",16+x*240,12+y*66,192,48);
+            const node=ui.CanvasAddElement(sys,0,-1,rect,"image",0xffffff,"",false);
+            Assert(sys.BindImage(node,line.picture));
+        }
+    }
+    AssertEq(cache.hits,1024);AssertEq(cache.builds,10);AssertEq(cache.revision,revision);
+    AssertEq(cache.resets,0);AssertEq(book.faces.Get(0).owner.Get().bitmapCache.Len(),0);
+    ui.CanvasPrepare(sys);ui.CanvasPrepare(sys);
+    AssertEq(sys.batch.quad_pool.Len(),128);AssertEq(sys.batch.quad_reuses,128);
+    AssertEq(sys.batch.quad_writes,0);AssertEq(sys.batch.run_rebuilds,1);
+}
+
+@Test
+fn LabelCacheSurvivesWorldProjectionAndReplaysStableFrames(){
+    const cache=sdf.New(256,32,5);const book=Book();
+    const text=cache.Raster(book,"sdf","装备",0xdac6ee,120,52);AssertEq(text.error,"");
+    const panel=world.Surface(10,120,52);
+    const id=ui.CanvasAddElement(panel.sys,0,-1,rt.RtFill(),"image",0xffffff,"",false);
+    Assert(panel.sys.BindImage(id,text.picture));
+    const frame=world.Frame(image.ImageNew(240,104));const cam=scene.CameraDefault();var hash:int64=0;
+    for i in 0..3{
+        image.Clear(frame.img,0,0,0);Assert(world.Begin(frame,cam));Assert(world.Pin(frame,panel,0,0,240,104,3.0));
+        AssertEq(world.Draw(frame,panel),240*104);const value=image.FrameHash(frame.img);
+        if(i==0){hash=value;}else{AssertEq(hash,value);}
+    }
+    AssertEq(panel.sys.batch.rebuilds,1);AssertEq(cache.builds,2);
+}
+
+@Test
+fn InvalidBoundsAndEmptyRunsNeverAllocateAnAtlas(){
+    const book=Book();
+    for edge in [-1,0,63,4097]{
+        const bad=sdf.New(edge,32,6);Assert(!bad.valid);
+        Assert(bad.Raster(book,"body","test",0,80,32).error!="");AssertEq(bad.pixels.Len(),0);
+    }
+    Assert(!sdf.New(512,12,4).valid);Assert(!sdf.New(512,192,33).valid);
+    const cache=sdf.Default();Assert(!cache.Softness(-1));Assert(!cache.Softness(8));
+    AssertEq(cache.Ensure(book,-1,1),-1);AssertEq(cache.Ensure(book,0,999999),-1);
+    Assert(cache.Rich(book,"body","test",0,80,32,"bogus").error!="");
+    Assert(cache.Raster(book,"body","test",0,4096,4096).error!="");
+    Assert(cache.Raster(book,"missing","test",0,20,60).error!="");
+    const blank=cache.Raster(book,"body","",0,120,40);AssertEq(blank.error,"");
+    AssertEq(AlphaSum(blank.picture.rgba),0);AssertEq(cache.pixels.Len(),0);
+}

@@ -1,0 +1,254 @@
+// Turn TrueType/CFF outlines into a closed, indexed mesh in em units.
+// Rows are exact contour events, not a pixel grid. Splitting at crossings
+// supports overlapping components as well as nested holes and islands.
+import "DynamicFont.wang" as font;
+import "../core/Scene.wang" as scene;
+@Version("1")
+
+pub fn EmptyMesh()->scene.Mesh{
+    return new scene.Mesh{positions:List.New(),normals:List.New(),uvs:List.New(),indices:List.New()};
+}
+pub fn Finite(v:float64)->bool{
+    const b=Math.Float64ToBits(v);
+    return b<0x7ff0000000000000 || (b>=0x8000000000000000 && b<0xfff0000000000000);
+}
+const EPS:float64=1.0e-9;
+class Edge {
+    ax:float64;ay:float64;bx:float64;by:float64;wind:int32;
+    fn X(y:float64)->float64{
+        if(y==self.ay){return self.ax;}if(y==self.by){return self.bx;}
+        return self.ax+(self.bx-self.ax)*((y-self.ay)/(self.by-self.ay));
+    }
+}
+class Intercept {a:float64;b:float64;middle:float64;wind:int32;edge:int32;}
+class Row {
+    y:float64;xs:List<float64>;base:int64;cover:List<int32>;
+    fn Add(x:float64){
+        var i=self.xs.Len();
+        while(i>0 && self.xs.Get(i-1)>x+EPS){i-=1;}
+        if(i>0 && Math.Abs(self.xs.Get(i-1)-x)<=EPS){return;}
+        var k=self.xs.Len();self.xs.Push(x);self.cover.Push(0);
+        while(k>i){self.xs.Swap(k,k-1);k-=1;}
+    }
+    fn Find(x:float64)->int32{
+        var lo:int32=0;var hi=self.xs.Len();
+        while(lo<hi){
+            const mid=(lo+hi)/2;
+            if(self.xs.Get(mid)<x-EPS){lo=mid+1;}else{hi=mid;}
+        }
+        return lo;
+    }
+}
+fn At(y:float64)->Row{return new Row{y:y,xs:List.New(),base:0,cover:List.New()};}
+class Span {row:int32;top:int32;al:float64;ar:float64;bl:float64;br:float64;}
+
+pub class Solid {
+    mesh:scene.Mesh;error:string;
+    fn Point(x:float64,y:float64,z:float64,nx:float64,ny:float64,nz:float64,u:float64,v:float64){
+        const m=self.mesh;
+        m.positions.Push(x);m.positions.Push(y);m.positions.Push(z);
+        m.normals.Push(nx);m.normals.Push(ny);m.normals.Push(nz);
+        m.uvs.Push(u);m.uvs.Push(v);
+    }
+    fn Tri(a:int64,b:int64,c:int64){
+        self.mesh.indices.Push(a);self.mesh.indices.Push(b);self.mesh.indices.Push(c);
+    }
+    fn Cap(a:int64,b:int64,c:int64){
+        self.Tri(a,b,c);self.Tri(a+1,c+1,b+1);
+    }
+    // Directed boundary with the filled region on the left. Caps and
+    // walls have distinct vertices to preserve a hard lighting crease.
+    fn Wall(ax:float64,ay:float64,bx:float64,by:float64){
+        const dx=bx-ax;const dy=by-ay;const length=Math.Sqrt(dx*dx+dy*dy);
+        if(length<=EPS){return;}
+        const nx=dy/length;const ny= -dx/length;
+        const base=self.mesh.positions.Len()/3;
+        self.Point(ax,ay,0.0,nx,ny,0.0,0.0,1.0);
+        self.Point(ax,ay,-1.0,nx,ny,0.0,0.0,0.0);
+        self.Point(bx,by,-1.0,nx,ny,0.0,length,0.0);
+        self.Point(bx,by,0.0,nx,ny,0.0,length,1.0);
+        self.Tri(base,base+1,base+2);self.Tri(base,base+2,base+3);
+    }
+}
+
+class Sweep {
+    edges:List<Edge>;levels:List<float64>;rows:List<Row>;spans:List<Span>;
+    delta:float64;steps:int64;work:int64;out:Solid;last:Map<int64,int32>;
+    fn Fail(why:string)->bool{self.out.error=why;return false;}
+    fn Level(y:float64){
+        var i=self.levels.Len();
+        while(i>0 && self.levels.Get(i-1)>y+EPS){i-=1;}
+        if(i>0 && Math.Abs(self.levels.Get(i-1)-y)<=EPS){return;}
+        var k=self.levels.Len();self.levels.Push(y);
+        while(k>i){self.levels.Swap(k,k-1);k-=1;}
+    }
+    fn Line(ax:float64,ay:float64,bx:float64,by:float64)->bool{
+        self.steps+=1;
+        if(self.steps>2048){return self.Fail("Vector outline segment limit");}
+        // Horizontal segments are reconstructed exactly from the exposure
+        // of filled intervals above/below a row, never counted twice.
+        if(Math.Abs(ay-by)<=EPS){return true;}
+        self.Level(ay);self.Level(by);
+        if(ay<by){self.edges.Push(new Edge{ax:ax,ay:ay,bx:bx,by:by,wind:1});}
+        else{self.edges.Push(new Edge{ax:bx,ay:by,bx:ax,by:ay,wind: -1});}
+        return true;
+    }
+    fn Quad(ax:float64,ay:float64,cx:float64,cy:float64,bx:float64,by:float64,level:int32)->bool{
+        const dx=2.0*cx-ax-bx;const dy=2.0*cy-ay-by;
+        // The maximum difference from a linear interpolation is reached
+        // at the midpoint. Split by de Casteljau until within the bound.
+        if(dx*dx+dy*dy<=self.delta){return self.Line(ax,ay,bx,by);}
+        if(level>=12){return self.Fail("Vector curve subdivision limit");}
+        const lx=(ax+cx)*0.5;const ly=(ay+cy)*0.5;const rx=(bx+cx)*0.5;const ry=(by+cy)*0.5;
+        const mx=(lx+rx)*0.5;const my=(ly+ry)*0.5;
+        if(!self.Quad(ax,ay,lx,ly,mx,my,level+1)){return false;}
+        return self.Quad(mx,my,rx,ry,bx,by,level+1);
+    }
+    fn Contour(o:font.GlyphOutline,first:int32,last:int32,scale:float64)->bool{
+        const p=o.points;const a=p.Get(first);const b=p.Get(last);
+        var sx=a.x;var sy=a.y;var start=first;
+        if(a.on){start+=1;}
+        else if(b.on){sx=b.x;sy=b.y;}
+        else{sx=(a.x+b.x)*0.5;sy=(a.y+b.y)*0.5;}
+        sx*=scale;sy*=scale;
+        var x=sx;var y=sy;var cx=0.0;var cy=0.0;var control=false;
+        for i in start..(last+1){
+            const q=p.Get(i);const qx=q.x*scale;const qy=q.y*scale;
+            if(q.on){
+                if(control){if(!self.Quad(x,y,cx,cy,qx,qy,0)){return false;}}
+                else if(!self.Line(x,y,qx,qy)){return false;}
+                control=false;x=qx;y=qy;
+            }else{
+                if(control){
+                    const mx=(cx+qx)*0.5;const my=(cy+qy)*0.5;
+                    if(!self.Quad(x,y,cx,cy,mx,my,0)){return false;}
+                    x=mx;y=my;
+                }
+                cx=qx;cy=qy;control=true;
+            }
+        }
+        if(control){return self.Quad(x,y,cx,cy,sx,sy,0);}
+        if(x==sx && y==sy){return true;}
+        return self.Line(x,y,sx,sy);
+    }
+    fn Band(row:int32)->bool{
+        const y=self.levels.Get(row);const top=self.levels.Get(row+1);
+        const hits:List<Intercept> = List.New();
+        self.work+=self.edges.Len();
+        if(self.work>4194304){return self.Fail("Vector intersection work limit");}
+        for id in 0..self.edges.Len(){
+            const e=self.edges.Get(id);
+            if(e.ay>y+EPS || e.by<top-EPS){continue;}
+            const a=e.X(y);const b=e.X(top);const mid=(a+b)*0.5;
+            var k=hits.Len();if(k>=256){return self.Fail("Vector active edge limit");}
+            hits.Push(new Intercept{a:a,b:b,middle:mid,wind:e.wind,edge:id});
+            while(k>0 && hits.Get(k-1).middle>mid){hits.Swap(k,k-1);k-=1;}
+        }
+        self.work+=hits.Len()*hits.Len();
+        // A change of edge order inside a band implies an intersection.
+        // Insert that event first and repeat the now shorter band.
+        for i in 1..hits.Len(){
+            const left=hits.Get(i-1);const right=hits.Get(i);
+            const a=right.a-left.a;const b=right.b-left.b;
+            if(a< -EPS || b< -EPS){
+                const yy=y+(top-y)*a/(a-b);
+                if(yy<=y+EPS || yy>=top-EPS){return self.Fail("Unstable vector crossing");}
+                self.Level(yy);return true;
+            }
+        }
+        self.rows.Push(At(top));
+        var winding:int32=0;var begin:int32=0;var k:int32=0;
+        while(k<hits.Len()){
+            const h=hits.Get(k);const old=winding;
+            while(k<hits.Len() && Math.Abs(hits.Get(k).a-h.a)<=EPS && Math.Abs(hits.Get(k).b-h.b)<=EPS){
+                winding+=hits.Get(k).wind;k+=1;
+            }
+            if(old==0 && winding!=0){begin=k-1;}
+            else if(old!=0 && winding==0){
+                const l=hits.Get(begin);if(h.middle-l.middle<=EPS){continue;}
+                // Events on distant contours should not subdivide a long
+                // stroke. Coalesce while both contributing edges persist.
+                const pair=l.edge*2048+h.edge;
+                const previous=self.last.GetOr(pair,-1);
+                if(previous>=0 && self.spans.Get(previous).top==row){
+                    const s=self.spans.Get(previous);s.top=row+1;s.bl=l.b;s.br=h.b;continue;
+                }
+                if(self.spans.Len()>=4096){return self.Fail("Vector surface budget exceeded");}
+                self.last.Set(pair,self.spans.Len());
+                self.spans.Push(new Span{row:row,top:row+1,al:l.a,ar:h.a,bl:l.b,br:h.b});
+            }
+        }
+        if(winding!=0){return self.Fail("Open vector contour");}
+        return true;
+    }
+    fn Emit()->bool{
+        // Shared event vertices split T-junctions at the start/end of a
+        // counter. No internal walls are generated at strip boundaries.
+        for span in self.spans{
+            const bottom=self.rows.Get(span.row);const upper=self.rows.Get(span.top);
+            bottom.Add(span.al);bottom.Add(span.ar);upper.Add(span.bl);upper.Add(span.br);
+        }
+        for r in self.rows{
+            r.base=self.out.mesh.positions.Len()/3;
+            for x in r.xs{
+                self.out.Point(x,r.y,0.0,0.0,0.0,1.0,x,r.y);
+                self.out.Point(x,r.y,-1.0,0.0,0.0,-1.0,x,r.y);
+            }
+        }
+        for s in self.spans{
+            const a=self.rows.Get(s.row);const b=self.rows.Get(s.top);
+            const al=a.Find(s.al);const ar=a.Find(s.ar);const bl=b.Find(s.bl);const br=b.Find(s.br);
+            if(ar>=a.xs.Len() || br>=b.xs.Len() || al>ar || bl>br){return self.Fail("Invalid vector strip");}
+            for i in al..ar{
+                const p=a.base+2*i;
+                self.out.Cap(p,p+2,b.base+2*bl);
+                a.cover.Set(i,a.cover.Get(i)+1);
+            }
+            for i in bl..br{
+                const p=b.base+2*i;
+                self.out.Cap(a.base+2*ar,p+2,p);
+                b.cover.Set(i,b.cover.Get(i)-1);
+            }
+            self.out.Wall(b.xs.Get(bl),b.y,a.xs.Get(al),a.y);
+            self.out.Wall(a.xs.Get(ar),a.y,b.xs.Get(br),b.y);
+        }
+        for r in self.rows{
+            for i in 1..r.xs.Len(){
+                const dir=r.cover.Get(i-1);
+                if(dir==1){self.out.Wall(r.xs.Get(i-1),r.y,r.xs.Get(i),r.y);}
+                else if(dir== -1){self.out.Wall(r.xs.Get(i),r.y,r.xs.Get(i-1),r.y);}
+                else if(dir!=0){return self.Fail("Non-manifold vector surface");}
+            }
+        }
+        return true;
+    }
+    fn Build(o:font.GlyphOutline,units:int64,tolerance:float64)->bool{
+        if(!o.valid || units<16 || units>16384 || !Finite(tolerance) || tolerance<0.00001 || tolerance>0.05 ||
+            o.points.Len()>2048 || o.ends.Len()>256){return self.Fail("Invalid vector outline or tolerance");}
+        self.delta=16.0*tolerance*tolerance;const scale=1.0/(units as float64);
+        for p in o.points{
+            if(!Finite(p.x) || !Finite(p.y) || Math.Abs(p.x)*scale>32.0 || Math.Abs(p.y)*scale>32.0){
+                return self.Fail("Vector outline coordinate out of bounds");
+            }
+        }
+        var first:int32=0;
+        for last in o.ends{
+            if(last<first || last>=o.points.Len()){return self.Fail("Invalid vector contour end");}
+            if(!self.Contour(o,first,last as int32,scale)){return false;}first=(last+1) as int32;
+        }
+        if(first!=o.points.Len()){return self.Fail("Unterminated vector contour");}
+        if(self.levels.Len()<2){return true;}
+        self.rows.Push(At(self.levels.Get(0)));
+        while(self.rows.Len()<self.levels.Len()){
+            if(!self.Band(self.rows.Len()-1)){return false;}
+        }
+        return self.Emit();
+    }
+}
+pub fn Tessellate(o:font.GlyphOutline,units:int64,tolerance:float64)->Solid{
+    const output=new Solid{mesh:EmptyMesh(),error:""};
+    const sweep=new Sweep{edges:List.New(),levels:List.New(),rows:List.New(),spans:List.New(),
+        delta:0.0,steps:0,work:0,out:output,last:Map.New()};
+    if(!sweep.Build(o,units,tolerance)){output.mesh=EmptyMesh();}
+    return output;
+}
