@@ -2,6 +2,10 @@
 
 ## 配装界面、场景交互和混合负载
 
+执行 `be ui verify-psd`。在临时工程中，从带透明蒙版、多行与分段字体的 PSD 导入角色卡。通过画布设计器事务修改字体与锚点，再用 Agent 命令修改另一处锚点和按钮文案。检查过期的 revision 被拒绝，重新导入能保留 UID、手工控制和独立的事件配置。截断受管理的 PNG 后再次导入，检查会生成修复后的资源。程序在屏幕和透视场景中各绘制两帧并比较，点击 UID 41 的按钮都应得到 `party.recruit`。在输出目录检查 `psd-2d.png`、`psd-world.png` 和 `diagnostics.txt`。
+
+用 `be build --entry tests/UiTypeShowcase.wang --out build/rich-label-proof` 构建并运行 `build/rich-label-proof/blackengine`，检查 `build/shots/ui-type-screen.png` 和 `build/shots/ui-type-world.png` 中的字形分段、描边、投影和切换后的进度。
+
 在根目录用 `be build --entry tests/UiShowcase.wang --out build/ui-showcase` 构建并运行 `build/ui-showcase/blackengine`。检查 `build/shots/ui-loadout.png` 和 `build/shots/ui-world-loadout.png`，两张均为 1920×1080。角色和图标使用仓库已记录授权的现有素材。示例实际切换选中项、渲染 3D 提灯并检查投影命中。
 
 - `be test UiDocument CollectionView LayoutGroup Navigation Sprite2D UiStress PsdReader PsdCanvas` 覆盖绑定、翻译、缩放、滚动复用、模态输入、拾取、混合帧重放和分层导入。

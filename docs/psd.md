@@ -2,13 +2,33 @@
 
 ## 在编辑器直接导入为 UI 画布
 
-将 PSD 放在工程的 `assets/` 下，在 Project 面板选中它，点击「导入 PSD」，输入一个新目录名并确认。打开工程和选择文件不会写入。导入在后台完成，成功后可选中 `screen.canvas` 进入[设计器](canvas-assets.md)。原生 CLI 的等效操作是 `be ui import-psd menu.psd Game/assets/Menu`。此流程使用引擎内置 Wang 模块，不需要安装 Photoshop 或 Node。
+把 PSD 放在工程的 `assets/` 下，在 Project 面板选中它，点击「导入 PSD」，填写新目录名并确认。工程打开和文件选择都只读。后台完成后选中 `screen.canvas`，可进入[设计器](canvas-assets.md)。在未安装 Photoshop、Node 或第三方插件的机器上也能使用。
 
-输出位于新建目录，包含 `screen.canvas` 与各图像层的 PNG。已有目录会被拒绝。分组映射为 RectTransform，位图使用 Image。保留绘制顺序、父级、可见性和可用的 PSD 图层 ID。图层名只用于显示，PNG 文件名按 UID 生成。位图透明度已合入 alpha。逻辑矩形按统一比例缩放到 768×512 和画布面积预算内，PNG 保持源分辨率。
+```text
+be ui import-psd menu.psd Game/assets/Menu
+be ui inspect Game/assets/Menu/screen.canvas
+be ui profile Game/assets/Menu/screen.canvas Game/assets/Menu/labels.json
+be ui reimport-psd updated.psd Game/assets/Menu
+be ui render Game/assets/Menu/screen.canvas menu.png --profile Game/assets/Menu/labels.json --lang zh-CN
+be ui render Game/assets/Menu/screen.canvas world.png --world
+```
 
-支持 RGB 8 位 PSD v1、Raw 或 PackBits 图层数据，以及常见的横排单行 TySh 文字。文字转换为可编辑 Label，采用内置 sans、自适应字号和取样得到的单色。字体文件、混排、文字透明度和效果不会保留，导入结果中的 labels 和 warning 会指出此转换。请在设计器检查外观。
+### 手工和 Agent 协作
 
-入口限制为 32 MiB、256 个节点，画布文本上限 32 KiB，单张 PNG 上限 16 MiB，所有图像层合计不超过 16 Mi 像素。多行、竖排或扭曲文字、智能对象、图层蒙版、特殊混合和调整图层等需要预先栅格化。建议保留原始 PSD，在副本中处理这些层。失败不会覆盖已有工程文件。
+1. 美术在 PSD 中保持图层 ID 不变。导出器没有写入 lyid 时，为每层提供在同父级内唯一的名称。无 ID 的图层改名或换父级会被视为新图层，旧图层仍保留。重复或无可靠依据的身份会阻止导入。
+2. 设计师在画布内编辑锚点、轴心、位置、尺寸、字体、描边或图层可见性。文字可用 Shift+Enter 换行，也可以直接粘贴多行内容。「统一字体」清除局部字体覆盖，保留行高、描边和阴影。Agent 可先用 `inspect` 取 revision，再执行 `be ui apply Game/assets/Menu/screen.canvas edits.json --expect REVISION`。原文已改变时操作失败，重新读取后再决定如何处理。
+3. 文件更新后，在同一个 PSD 提示框填写原目录名，点击「重新导入」。导入器对比上次设计值、当前画布和新版 PSD。RectTransform 的父级、锚点、轴心和偏移量作为整体保存。保留被编辑过的文字、字体、富文本、颜色、显隐、手工 RectMask、手工控件和同级排序。未覆盖的字段跟随设计稿。保留已有名称和 UID，profile 文件、按钮动作和字段绑定不会被重写。
+4. 在 PSD 中删除的图层留作可检查的孤立图层，统计在 orphaned 内。已在画布中删除的分支保持删除状态，后续新增子层也不会让它复活。源图层类型变化、循环父级或不明确的身份会停止发布。检查 keptOverrides、added、orphaned、keptDeleted 与 warning。新图层需要新增翻译或动作时，按其 UID 扩充原 profile。
+5. `screen.canvas` 的第七个表头字段指向同目录的修订子目录。保留各版本的 PNG、`source.bestate` 和 `previous.bebackup`。导入器先完整写入新资源，再比较画布原文并原子替换。若保存时有外部修改，现行画布保持不变。回退时先备份当前画布，再将目标版本的 previous.bebackup 恢复为 screen.canvas。旧版无修订号的导入需要一次 `be ui reimport-psd updated.psd Game/assets/Menu --original original.psd`，原图必须对应首次导入的文件。
+
+### 格式和限制
+
+- 支持 RGB 8 位 PSD v1、Raw 和 PackBits。分组映射为 RectTransform，像素层为 Image。PNG 名按引擎规则分配，图层名不能指定文件路径。画布按比例适配 768×512 和覆盖面积预算，PNG 保留源分辨率。
+- 支持横排 TySh 多行文本和 EngineData 字体段。字号、颜色、对齐、描边和投影可映射到可编辑的 Label。导入将源字族映射到内置 sans 和 serif，不加载 PSD 指定的外部文件。字形、混合段落对齐、透明度和部分效果存在近似。位图的描边与投影合入导入图像。
+- 灰度图层蒙版、分组蒙版、剪贴组和有渲染缓存的蒙版按覆盖率应用。未缓存的灰度蒙版羽化采用有预算限制的高斯近似。影响文字像素覆盖率的蒙版会将该文字层转换为 PNG 并给出提示。
+- 入口限 32 MiB、256 个节点，画布文本限 32 KiB，单张 PNG 限 16 MiB，所有图像层合计不超过 16 Mi 像素。竖排、旋转或变形文字、智能对象、无渲染缓存的矢量蒙版、部分调整层及特殊混合模式需在 PSD 副本中预先栅格化。保留原始 PSD。
+
+`be ui verify-psd` 生成技术测试用的分层 PSD 并在临时工程内验证导入、手工修改、重导入、事件和 2D／3D 画面。输出为 1920×1080 的 PNG 及诊断文件。
 
 ## 旧版场景预制体转换
 

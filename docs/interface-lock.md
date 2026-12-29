@@ -6,13 +6,16 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 内置 UI、分层设计稿与字体
 
+- `PsdReader` 的 Layer 带有 persistent、masked 和 style，`PsdText` 解析分段文字，`PsdEffects` 烘焙像素层效果。Label 的可选第十四列由 `RichLabel.ValidSpec` 校验。运行时调用 `Document.RichText(key,extra)`，编辑器使用 `CanvasDraft.SetRich(d,extra)`。多行内容只在扩展行转义百分号与换行。
+- `CanvasImport.Reimport(input,destination)` 对照不可变基线、现行画布和新 PSD 合并，`Upgrade(input,destination,original)` 支持无修订号的旧资产。V2 表头可附加 r 与 12 位小写十六进制字符组成的修订号。按上次源值保留本地改动，孤立节点保留 UID。写入流程和回退见 [PSD 导入](psd.md)。
+
 - `CanvasAsset.Decode(text)` 保留 V1 和 V2 原有列数。V2 可追加第 10 到 13 列锚点、图层名、显隐和文字样式。`Asset.names/styles/kinds` 与行号一一对应。`Label` 由宿主用 `UiDocument.Sync()` 发布，`CanvasSystem.BindImage` 接受 image 与 text 节点。
 - `Typography.New()` 创建字体表。宿主用 `Register(alias,font)` 注册可信字库，用 `Define(name,spec)` 和 `Scale(percent)` 配置样式与字号。`UiDocument.Open(text,book)` 和 `Attach(asset,book)` 持有画布和字体。用 `Find(name)`、`Id(uid)` 定位。屏幕用 `Draw(image)`，场景用 `Project(frame)`。可选的 `Pin(frame,x,y,w,h,depth)` 在指定视口内等比居中。多块面板共用同一世界帧时，宿主分配各自不同的 `panel.id`。
 - `UiProfile.Template(asset)` 输出 be.ui/1 JSON。`UiProfile.Configure(document,bytes,language)` 在新文档上验证全部图层后绑定语言、样式、按钮动作和字段。空字符串表示成功。更新用 `Document.Write(field,value)` 和 `Language(code)`。
 - `LayoutGroup.New(sys,layer,parent,mode)` 支持 horizontal、vertical 和 grid。`Navigation.New(sys)` 管理页面和模态栈，调用 `CanvasSystem.SetInputRoot(id)` 限制输入，−1 解除限制。`InScope(id)` 使用已解算层级。`CollectionView.New(sys,layer,parent,rt,columns,rowHeight,gap)` 的 Source 必须实现 Count、Key、Index、Label 和 Icon。Key 在当前视图内唯一，Index 为其逆映射。
 - `Sprite2D.Png(bytes)` 和 `Rgba(w,h,bytes)` 创建图集。`Actor(atlas)` 使用整数刻度，`Attach` 绑定画布，`Sync` 发布姿态，`Pick` 依据裁剪和像素透明度选取。
 - `PsdReader.Read(bytes)` 与 `PsdCanvas.Convert(document,folder)` 只处理内存。显式调用 `CanvasImport.Import(input,destination)` 才发布。编辑器用 `CanvasImport.New().Start(root,source,folder)` 和 `Finish()` 异步执行。`Host.NewPrivateDirectory`、`ExclusiveBlob`、`PublishDirectory`、`RemoveStageEntry` 只用于校验后的私有暂存与无覆盖发布。
-- `CanvasDraft.Details(d,name,shown,style)` 是一次编辑事务。`CanvasModels.BindCached(a,root,fonts)` 使用会话级字体缓存。`CanvasRecipe.Inspect(d)` 与 `Patch(text,bytes)` 复用设计器的选中、锚点与分支操作。[CLI 工作流](canvas-assets.md)只写新文件，输入文件不变。
+- `CanvasDraft.Details(d,name,shown,style)` 是一次编辑事务。`CanvasModels.BindCached(a,root,fonts)` 使用会话级字体缓存。`CanvasRecipe.Inspect(d)` 与 `Patch(text,bytes)` 复用设计器的选中、锚点与分支操作。[CLI 工作流](canvas-assets.md)中 patch 写新文件，apply 需要当前文档的 revision，reimport-psd 通过修订目录发布资源并比较原文后替换画布。
 
 ### Windows 编辑器与预览
 

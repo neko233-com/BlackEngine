@@ -2,7 +2,7 @@
 
 ## 从设计稿到运行时
 
-项目的 `assets/` 目录需要先存在。下文用 `be` 表示安装后的原生命令行。源码开发先运行 `../wang/target/release/wang run tools/be.wang -- editor build`，再用 `build/source-editor/be` 执行同名命令。所有输出使用新文件或目录。一个项目只需一份画布，屏幕、空间预览和编辑器共用它。
+项目的 `assets/` 目录需要先存在。下文用 `be` 表示安装后的原生命令行。在源码目录可直接用 `../wang/target/release/wang run tools/be.wang -- ui` 代替 `be ui`。频繁操作可先执行 `editor build`，复用 `build/source-editor/be`。除显式的 `apply` 与 `reimport-psd` 外，输出使用新文件或目录。一个项目只需一份画布，屏幕、空间预览和编辑器共用它。
 
 1. 在 Project 选中 PSD，点击「导入 PSD」，填写新目录名并确认。也可运行 `be ui import-psd menu.psd Game/assets/Menu`，然后选中 `assets/Menu/screen.canvas`。没有设计稿时运行 `be ui create Game/assets/Home.canvas`。[PSD 支持范围](psd.md)。
 2. 在 Inspector 选择编辑。V2 新建文字使用 Label。F2 命名，选择父节点和 RectTransform 锚点，切换可见性。可直接输入简繁中文或英文。预设为 title、heading、body、caption、action、number，也可输入 `serif,26,center,fit`。内置字体为 sans 和 serif，字号 8 到 160，对齐为 left、center、right，溢出策略为 fit、wrap、ellipsis、clip。
@@ -30,6 +30,16 @@ be ui render Game/assets/Gear.canvas scene.png --world --profile Gear.json --lan
 ```
 
 可用 `{"target":4,"parent":0}` 移到根层并保持画布坐标，用 `{"target":5,"remove":true}` 移除整个分支。复制和实例化为子树分配新的 UID，初始位置可与原件重合。预制体只保存分支和资源引用，跨项目使用时需要同时提供对应的资源。
+
+### 富文本与设计稿更新
+
+Label 的文字可直接粘贴多行，Shift+Enter 插入换行。描边与投影可在属性面板开关。编辑分段时按解码后的 Unicode 码点计数，换行计一个字符。下例第一行三个字用 serif，余下部分沿用基础样式。
+
+```json
+[{"target":2,"text":"晨雾岛\nMistveil","style":"sans,16,center,fit","rich":"26,1,142034,2,3,2,000000,150;3,serif,24,FFD468"}]
+```
+
+rich 第一段的八项依次为行高、描边宽度和颜色、阴影水平及垂直偏移、模糊半径、阴影颜色、阴影透明度。行高 0 使用自动度量。各后续段给出排他终点、字族、字号及颜色，终点必须递增。空字符串清除全部额外样式。用 [PSD 重导入](psd.md) 保留人工或 Agent 的本地覆盖。
 
 ### 字体、译文与事件
 
@@ -132,7 +142,7 @@ pwsh -NoProfile -File ./tools/be.ps1 cui canvas ./examples/preview/Station.canva
 
 ### BECANVAS2 字段
 
-沿用上述编码、尺寸与父行号规则，每行内容最多 1536 字节。首列版本改为 `BECANVAS2`，表头末尾追加下次可分配的 nextUid，元素第九列是 UID。两者均为无前导零的正整数。nextUid 最大为 2147483647，元素 UID 必须唯一且小于它。可只加第十列锚点，或完整追加第十到第十三列锚点、名称、显示标志和样式。名称不超过 96 个字符，空名称填 `-`，显示填 1，隐藏填 0。Label 文本最多 256 个字符，默认使用 body 样式，其它组件样式填 `-`。
+沿用上述编码、尺寸与父行号规则，扩展行仍受整份文件 32 KiB 的限制。首列版本改为 `BECANVAS2`，表头末尾追加下次可分配的 nextUid，元素第九列是 UID。两者均为无前导零的正整数。nextUid 最大为 2147483647，元素 UID 必须唯一且小于它。可只加第十列锚点，或完整追加第十到第十三列锚点、名称、显示标志和样式。名称不超过 96 个字符，空名称填 `-`，显示填 1，隐藏填 0。Label 文本最多 1024 个字符，默认使用 body 样式，其它组件样式填 `-`。Label 可选第十四列 rich。仅当存在第十四列时，文字中的百分号和换行分别编码为 `%25` 与 `%0A`，旧版字面字符保持原义。PSD 生成的 V2 表头可另带只用于定位基线的修订号，普通画布无需填写。
 
 新增种类 `particles`，用逗号分隔的八项参数替代文字列。例如 `add,24,2,200,0,-32,90,7` 表示 24 颗向上运动的加色粒子。每张画布最多 32 个发射器、1024 个粒子槽。
 
