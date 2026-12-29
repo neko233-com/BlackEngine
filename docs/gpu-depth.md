@@ -41,7 +41,7 @@
 | 6 | `VkDescriptorSetAllocateInfo-descriptorPool-parameter` | 传了 slot 指针而不是 pool handle | `dp = Ptr.LoadPtr(dpSlot)` |
 | 7 | `VkCommandBufferAllocateInfo-commandPool-parameter` | 同上，传了 poolSlot | `pool = Ptr.LoadPtr(poolSlot)` |
 | 8 | 无 VUID，但颜色全黑 | VkClearColorValue 是 4 个 float32，不是打包 UNORM 字节 | `f32_bits(20/255), f32_bits(30/255), f32_bits(40/255), 1.0` |
-| 9 | runtime `invalid arithmetic result type 'any'` | 纯字面量算术没绑定类型 | 先 `let v: int64 = ...;` 再 store |
+| 9 | runtime `invalid arithmetic result type 'any'` | 纯字面量算术没绑定类型 | 先 `const v: int64 = ...;` 再 store |
 
 仍有 2 条**继承性** shader validation error（来自 gpu_scene.wang 复用的 probetex SPIR-V，NVIDIA 驱动接受、实际出画）：
 - `VUID-VkShaderModuleCreateInfo-pCode-08737`：Uniform block 内 mat4 缺 RowMajor/ColMajor Decoration。
@@ -83,7 +83,8 @@ diff=452 depth[clear=3072 far=0 near=0 other=0]
 ## 测试
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\graphics\gpu_depth.wang            # ok: 5 modules, 98 functions
 & $w check tests\gpu_depth.test.wang               # ok: 6 modules, 102 functions
 & $w test tests\gpu_depth.test.wang -j 1            # 4 passed, 0 failed

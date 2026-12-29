@@ -17,13 +17,8 @@ param(
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
 
-$wang = Join-Path $env:USERPROFILE "Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-if (-not (Test-Path -LiteralPath $wang)) {
-    $wang = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\release\wang.exe"
-}
-if (-not (Test-Path -LiteralPath $wang)) {
-    throw "wang.exe not found (debug or release); build the wang compiler first"
-}
+. "$root/tools/wang.ps1"
+$wang = Get-Wang
 
 Push-Location $root
 try {

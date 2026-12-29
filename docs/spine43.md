@@ -17,19 +17,19 @@ spine = { path = "../BlackEngine/packages/spine43" }
 
 ```wang
 import spine;
-@version("1")
+@Version("1")
 
-@test
+@Test
 fn resident_spine_package() {
-    let raw = Sys.FsReadText("assets/courier.spine.json");
-    let rig = spine.skeleton_load(Json.AsString(Json.Get(raw, "value")));
+    const raw = Sys.FsReadText("assets/courier.spine.json");
+    const rig = spine.skeleton_load(Json.AsString(Json.Get(raw, "value")));
     if (!rig.ok) { Io.Println(rig.error); }
     Assert(rig.ok);
     AssertEq(rig.skel.bones.Len(), 8);
-    let st = spine.state_new(rig.skel);
+    const st = spine.state_new(rig.skel);
     Assert(spine.state_set_track(st, rig.skel, 0, "walk", 0.0, true, 1.0));
     Assert(spine.state_sample(st, rig.skel));
-    let first = spine.world_matrix(st.pose, rig.skel, 7).m.Get(1);
+    const first = spine.world_matrix(st.pose, rig.skel, 7).m.Get(1);
     Assert(spine.state_set_track(st, rig.skel, 0, "walk", 0.3, true, 1.0));
     Assert(spine.state_sample(st, rig.skel));
     Assert(first < 0.0 && spine.world_matrix(st.pose, rig.skel, 7).m.Get(1) > 0.0);
@@ -44,18 +44,18 @@ fn resident_spine_package() {
 
 ```wang
 fn preview(json_text: string, atlas_text: string) {
-    let loaded = spine.bounded_load(json_text);
+    const loaded = spine.bounded_load(json_text);
     if (!loaded.ok) { Io.Println(loaded.error); return; }
-    let sheet = spine.atlas_load(atlas_text);
+    const sheet = spine.atlas_load(atlas_text);
     if (!sheet.ok) { Io.Println(sheet.error); return; }
-    let rig = loaded.skel;
-    let state = spine.state_new(rig);
+    const rig = loaded.skel;
+    const state = spine.state_new(rig);
     if (!spine.state_set_track(state, rig, 0, "wave", 0.5, true, 1.0)) {
         Io.Println(state.error);
         return;
     }
     if (!spine.state_sample(state, rig)) { Io.Println(state.error); return; }
-    let batch = spine.regions(rig, state.pose, sheet);
+    const batch = spine.regions(rig, state.pose, sheet);
     if (!batch.ok) { Io.Println(batch.error); return; }
     Io.Println(sheet.page + " quads=" + ToString(batch.items.Len()));
 }
@@ -185,7 +185,8 @@ cap
 从 BlackEngine 根目录在 pwsh 7 执行：
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 . ./tools/wang.ps1
 $w = Get-Wang
 & $w check src/lib/spine43.wang
@@ -210,7 +211,8 @@ try {
 从 BlackEngine 根目录运行。最后两项依赖同级 [25D 游戏工程及其依赖](projects.md)，不属于引擎核心测试前置条件。
 
 ```powershell
-$w = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\lib\spine43.wang
 & $w test tests\spine43.test.wang -j 1
 & $w test tests\spine43.test.wang -j 1 --native

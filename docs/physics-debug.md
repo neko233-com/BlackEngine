@@ -25,28 +25,28 @@
 ## 1. 入口（编辑器可直接照抄）
 
 ```Wang
-let world = pdbg.WorldNew(240);            // 只记录最近 240 帧
+const world = pdbg.WorldNew(240);            // 只记录最近 240 帧
 pdbg.WorldRecord(world, fixedScene);        // 从物理世界导出 Q16.16 快照
 pdbg.Step(world, 1);                        // 唯一时间源：推进 1 tick
 pdbg.Rollback(world, 0);                    // 回滚任意 tick
 
-let img = image.image_new(96, 72);
-let stats = pdbg.StatsNew();
+const img = image.image_new(96, 72);
+const stats = pdbg.StatsNew();
 pdbg.WorldDraw(world, img,
     pdbg.ViewNew(pdbg.FixedFromUnits(-4), pdbg.FixedFromUnits(-3),
                  pdbg.FixedFromUnits(4), pdbg.FixedFromUnits(3)),
     pdbg.Cam3DNew(800, 80),
     pdbg.ScratchNew(16), stats);
 pdbg.PhysicsDebugSavePng(img, "build/shots/physics-debug.png");
-let h = image.frame_hash(img);              // 双端一致的可复制验收数字
+const h = image.frame_hash(img);              // 双端一致的可复制验收数字
 ```
 
 渲染循环（60/120/144/240 Hz、可变刷新率、VSync）应改用插值入口：
 
 ```Wang
-let sample = pdbg.RenderSampleNew();        // 复用，不在每帧新建
+const sample = pdbg.RenderSampleNew();        // 复用，不在每帧新建
 // accumulator += dt_seconds; while accumulator >= fixed_tick { Step(world, 1); accumulator -= fixed_tick; }
-let alpha = pdbg.FixedFromF64(accumulator / fixed_tick); // Q16.16, 自动 clamp 0..1
+const alpha = pdbg.FixedFromF64(accumulator / fixed_tick); // Q16.16, 自动 clamp 0..1
 pdbg.WorldDrawInterp(world, img, alpha, view, cam3d, scratch, stats, sample);
 ```
 
@@ -73,7 +73,7 @@ cursor**，也不把可变 dt 喂进物理。`WorldDraw` 画出左半幅 2D 俯�
 - `BodySnapshot{id,x,y,z,vx,vy,vz,angle, flags}`：坐标/速度 Q16.16；`angle` 为 Q16.16 度。
 - `ShapeSnapshot{body,kind,x,y,z,r,hw,hh,depth,angle}`：kind 通过
   `ShapeKindCircle()` / `ShapeKindBox()` / `ShapeKindCapsule()` 取（native AOT 不能通过
-  别名解析模块级 `let`）。
+  别名解析模块级 `const`）。
 - `ContactSnapshot`、`ManifoldSnapshot`、`RaySnapshot`：全部 int64 定点，`tick` 参与稳定排序。
 - 转换：`FixedFromUnits` / `FixedToUnits` / `FixedFromF64` / `FixedScaleOf`。
 - Animator 输出是 1/1000 定点，`AnimatorBridgeSample` 一次换算成 Q16.16 写入
@@ -111,7 +111,8 @@ cursor**，也不把可变 dt 喂进物理。`WorldDraw` 画出左半幅 2D 俯�
 ## 6. 验收（已跑，非全量）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src/physics/physics_debug.wang
 & $w check tests/physics_debug.test.wang
 & $w test tests/physics_debug.test.wang -j 1

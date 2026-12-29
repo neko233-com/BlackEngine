@@ -98,7 +98,8 @@ pub fn prune_summary(g: AsmGraph, res: PruneResult) -> string
 ## 验证
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\tools\asmdef.wang
 & $w test tests\asmdef.test.wang -j 1
 & $w test tests\asmdef.test.wang -j 1 --native

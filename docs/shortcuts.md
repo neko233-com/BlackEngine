@@ -83,7 +83,8 @@ pub fn dispatch_text(reg: ShortcutRegistry, text: string, ctx: DispatchContext) 
 ## 验证（本机，2026-12-11）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\editor\shortcuts.wang
 & $w test tests\shortcuts.test.wang -j 1 -v
 & $w test tests\shortcuts.test.wang -j 1 --native -v

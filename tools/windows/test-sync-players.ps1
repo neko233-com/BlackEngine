@@ -29,9 +29,9 @@ if ($Particles) {
     $canvas=$Sprites ? 'true' : 'false'
     @"
 import "player_emitter.wang" as emitter;
-@version("1")
+@Version("1")
 fn main() {
-    let e = emitter.create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
+    const e = emitter.create(233, $canvas, 24, 48, 48, 0, 1000, 0, $([Convert]::ToInt32('FFB84D',16)));
     Io.Println(emitter.hash(e));
     var i: int64 = 0;
     while (i < 512) {

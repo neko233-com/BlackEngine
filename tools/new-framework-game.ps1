@@ -20,7 +20,7 @@ $checks=[IO.File]::ReadAllText($test)
 $frame='ticks: int64, keys: int64) -> List<float64> {'
 if ($code.Split($frame).Length -ne 2 -or !$checks.Contains('play.frame(')) { throw 'Unexpected gameplay template' }
 # Leave the session and host ABI intact. Remap before movement, reset and UI.
-$game=$code.Replace($frame,"ticks: int64, physical: int64) -> List<float64> {`n    let keys = fw.InputMaskSwap(physical, 1, 2);`n    Assert(keys >= 0);")
+$game=$code.Replace($frame,"ticks: int64, physical: int64) -> List<float64> {`n    const keys = fw.InputMaskSwap(physical, 1, 2);`n    Assert(keys >= 0);")
 [IO.File]::WriteAllText($src,"import fw;`n"+$game)
 # The original gameplay tests express logical positions. Drive those positions
 # using the new physical controls; keep all movement and reset assertions.
@@ -32,9 +32,9 @@ $checks=[regex]::Replace($checks,'(play\.frame\(\w+, \d+, )(2|37)\);',{
 $spawn=if ($Template -eq 'demo3d') { '0.0' } else { '64.0' }
 $checks+=@"
 
-@test
+@Test
 fn mirrored_controls() {
-    let p = play.start(1);
+    const p = play.start(1);
     Assert(play.frame(p, 1, 2).Get(4) < $spawn);
     play.frame(p, 1, 128);
     Assert(play.frame(p, 1, 1).Get(4) > $spawn);

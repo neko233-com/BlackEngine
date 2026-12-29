@@ -122,7 +122,8 @@ dll_found=0 sdk_path="" ffi_ready=0 status=blocked   // SteamCapabilityText 文�
 6. **native AOT 验证** `[未验证]`（本机未执行，先列出命令）：
 
    ```powershell
-   $w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+   . ./tools/wang.ps1
+   $w = Get-Wang
    & $w check src\lib\steam_sdk_bindings.wang
    & $w build-bin src\lib\steam_sdk_bindings.wang --backend native --no-plugins -o build\steam-probe
    & $w test tests\steam_sdk.test.wang -j 1 --native

@@ -46,7 +46,7 @@ pwsh -NoProfile -File tools/live-graph.ps1 -Graph assets/behavior.graph.json -La
 .\tools\be.ps1 pack          # dist\blackengine-<ver>-windows-x64.zip + SHA256SUMS
 ```
 
-通过 `WANG_EXE` 指定 Wang CLI，或从相邻 `../wang/target/debug`、`release` 和 PATH 发现。
+源码开发默认使用 PATH 上的最新全局 Wang。显式指定的 `WANG_EXE` 必须有效。macOS 也可使用 `~/.local/bin/wang`。
 
 ## 引擎内部后端矩阵（不等于上方独立 Player 宿主）
 

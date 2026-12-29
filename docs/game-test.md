@@ -16,12 +16,12 @@ import "../src/tools/game_test.wang" as gt;
 class MyDispatcher implements gt.CaseDispatcher {
     fn dispatch(name: string, ctx: gt.CaseCtx) -> void {
         if name == "player_starts_alive" {
-            let p = spawn_player();
+            const p = spawn_player();
             gt.assert_true(ctx, p.hp > 0, "player hp");
             return;
         }
         if name == "jump_apex" {
-            let y = simulate_jump_apex();
+            const y = simulate_jump_apex();
             gt.assert_eq_f64(ctx, y, 2.25, 1e-6, "jump apex height");
             return;
         }
@@ -30,10 +30,10 @@ class MyDispatcher implements gt.CaseDispatcher {
 }
 
 fn main() -> void {
-    let suite = gt.suite_new();
+    const suite = gt.suite_new();
     gt.suite_add(suite, "player_starts_alive");
     gt.suite_add(suite, "jump_apex");
-    let result = gt.suite_run(suite, new MyDispatcher { });
+    const result = gt.suite_run(suite, new MyDispatcher { });
     Io.Println(gt.suite_summary(result));
     if !gt.suite_all_passed(result) {
         Io.Println(gt.suite_failure_report(result));
@@ -78,8 +78,8 @@ Rendering and hashing stay in the caller (`image.frame_hash` for images, or a
 game-level scene hash). The helper only compares and reports:
 
 ```wang
-let img = render_frame(scene, frame_index);
-let actual = image.frame_hash(img);
+const img = render_frame(scene, frame_index);
+const actual = image.frame_hash(img);
 gt.assert_frame_hash(ctx, "level_1", frame_index, 4096, actual);
 ```
 
@@ -105,7 +105,7 @@ read for test decisions.
 
 - **No function pointers.** Cases are names; the dispatcher's `if` chain is the
   only body lookup. Adding a case means editing the chain.
-- **No reflection / auto-discovery.** `@test` functions are handled by the Wang
+- **No reflection / auto-discovery.** `@Test` functions are handled by the Wang
   test runner; this harness does not scan for annotated game functions. Every
   case is registered explicitly.
 - **No exceptions for assertions.** Failures are data in the context; the suite

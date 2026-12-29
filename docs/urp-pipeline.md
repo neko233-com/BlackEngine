@@ -96,7 +96,8 @@ pipeline.render_scene / GPU probes）编排成一条可配置管线。模块内�
 见 `tests/urp_pipeline.test.wang`（自带 `Io.Println` 数字证据）。命令：
 
 ```powershell
-$w = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\render\urp_pipeline.wang
 & $w test tests\urp_pipeline.test.wang -j 1
 & $w test tests\urp_pipeline.test.wang --native

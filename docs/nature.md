@@ -104,7 +104,8 @@ pub fn WindApply(vertices: List<float64>, w: Wind, time: int64) -> WindApplyResu
 命令（在仓库根目录）：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\render\skybox.wang
 & $w check src\render\terrain.wang
 & $w check src\render\wind.wang

@@ -50,7 +50,8 @@ AABB 均匀网格 broadphase、数学基元、接触结构均自带；未改动�
 ## 测试证据
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w test tests\physics2d.test.wang -j 4 -v          # 解释器
 & $w test tests\physics2d.test.wang -j 4 -v --native # native AOT
 ```

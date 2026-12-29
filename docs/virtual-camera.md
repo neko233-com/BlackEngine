@@ -30,8 +30,8 @@
 ```wang
 import "camera/virtual_camera.wang" as vcam;
 
-let b = vcam.brain_new();
-let follow = vcam.vcam_new(1, "Follow");
+const b = vcam.brain_new();
+const follow = vcam.vcam_new(1, "Follow");
 vcam.vcam_set_follow(follow, player_pos);
 vcam.vcam_set_look_at(follow, player_pos);
 vcam.vcam_set_offset(follow, bmath.v3(0.0, 2.0, 5.0));
@@ -40,8 +40,8 @@ vcam.vcam_snap(follow);
 vcam.brain_add(b, follow);
 
 // every frame
-let shot = vcam.brain_tick(b, dt);
-let cam = vcam.shot_to_camera(shot);
+const shot = vcam.brain_tick(b, dt);
+const cam = vcam.shot_to_camera(shot);
 ```
 
 ## 4. 性能口径

@@ -7,9 +7,9 @@
 从引擎根目录运行 [settings.wang](../examples/inspector/settings.wang)。下例中的 `ui` 是导入的 `inspector_library.wang`：
 
 ```wang
-let page = ui.inspector_new();
+const page = ui.inspector_new();
 Assert(ui.inspector_add(page, ui.field_new("custom", "自定义", "bool", "false")));
-let width = ui.number_field("width", "宽度", "int", "1920", 240.0, 8192.0);
+const width = ui.number_field("width", "宽度", "int", "1920", 240.0, 8192.0);
 width.group = "显示";
 width.widget = "slider";
 width.visible_by = "custom";
@@ -42,7 +42,7 @@ class LocalName implements ui.ValueRule {
     }
 }
 // 注册前：
-let name = ui.field_new("name", "名称", "text", "样例");
+const name = ui.field_new("name", "名称", "text", "样例");
 name.required = true;
 name.rule = new LocalName {};
 ```
@@ -54,7 +54,7 @@ name.rule = new LocalName {};
 [devices.wang](../examples/inspector/devices.wang) 直接加载 `templates/devices.json`，把品牌、类别、年份作为关键词。一个标签可关联多个关键词，也可以使用同一控件搜索字段名与分组。
 
 ```wang
-let p = ui.picker_new(0.0, 0.0, 320.0, 144.0, 24.0);
+const p = ui.picker_new(0.0, 0.0, 320.0, 144.0, 24.0);
 Assert(ui.picker_add(p, "pad-1", "平板 1", "tablet 2026"));
 Assert(ui.picker_filter(p, "平板 2026") == 1);
 Assert(ui.picker_select(p, "pad-1"));

@@ -12,7 +12,6 @@ param(
 $ErrorActionPreference = 'Stop'
 $root = (Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE = (Get-Item "$root/../wang/target/release/wang.exe").FullName }
 $compiler = (Get-FileHash -LiteralPath (Get-Wang)).Hash
 $run = [IO.Directory]::CreateDirectory("$root/build/android-frames/$([guid]::NewGuid().ToString('N'))").FullName
 "Output: $run"

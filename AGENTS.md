@@ -40,7 +40,7 @@
 
 ## 关联工程
 
-- 先读 [工程边界](docs/projects.md)。同级 wang 是编译器；BlackEngine-Hub 创建和打开项目；BlackEngine-Editor 以 wang.toml 消费同级 **wang-gui**，两者实现全部为 Wang，含系统窗口/GPU 绑定。禁止手写其他语言 GUI 桥及 WebView。各自维护 AGENTS、OpenSpec、测试；不要从引擎仓提交兄弟项目。验证：`pwsh -NoProfile -File tools/test-wang-gui.ps1`。
+- 先读 [工程边界](docs/projects.md)。默认使用 PATH 上的最新全局 Wang，显式 `WANG_EXE` 无效时直接失败；BlackEngine-Hub 创建和打开项目；BlackEngine-Editor 以 wang.toml 消费同级 **wang-gui**，两者实现全部为 Wang，含系统窗口/GPU 绑定。禁止手写其他语言 GUI 桥及 WebView。各自维护 AGENTS、OpenSpec、测试；不要从引擎仓提交兄弟项目。验证：`pwsh -NoProfile -File tools/test-wang-gui.ps1`。
 - 仅 demos/BlackEngine-Demo2D 与 demos/BlackEngine-Demo3D 是独立一级 gitlink，禁止递归拉取和回写。模板从 templates/catalog.json 固定提交创建；维护预览、pin 和适配脚本后执行 tools/test-templates.ps1。不要把 demo 源码或旧 build 拷贝进引擎。新工程可移动，不依赖子模块。
 - [图标与尺寸](docs/creator.md)：源图 assets/branding/app.svg 或项目 assets/icon.svg。编辑源 SVG，不编辑 PNG / ICO。设备清单 templates/devices.json，非系统模拟器。PSD 先看 docs/psd.md；扩展字段先看 docs/inspector-library.md。
 
@@ -80,16 +80,16 @@ $w = Get-Wang
 
 ## Wang 语法雷区（实测，踩过的）
 
-- 无 `const` → 顶层 `let NAME: T = ...;`
+- 固定绑定用 `const`，需要重新赋值时用 `var`，顶层声明同样适用。
 - 无位运算 `^ & | << >>` → 用 `%` `/` `*` 或 `core/png.wang` 的 `xor32`
 - 无 `match` / `enum` / `trait` / `null`
-- `(expr) as T` 不允许 → 先 `let n = ...; let i = n as int32;`
+- `(expr) as T` 不允许 → 先 `const n = ...; const i = n as int32;`
 - List 索引 `int32`：`list.Get(i as int32)`；构造 `List.New()`；追加 `push`（无 `add`）
 - `string` 无 `byte_at`；字符串字面量内不能转义引号 → 先绑局部变量
 - 方法无接收者参数，`self` 隐式
-- `@version("1")` 必须在全部 `import` 之后
+- `@Version("1")` 必须在全部 `import` 之后
 - 相对导入按**当前文件目录**解析：`src/core/x.wang` 里写 `import "png.wang" as png;`
-- **AOT 不支持顶层 `var` 全局**；`let` 全局持有的可变对象/List 不跨调用持久化 → 状态用局部变量+参数传递，不要全局单例（踩过：全局 XOR 表 lazy 初始化在 native 下每次重建，640×360 PNG 直接挂死）
+- 共享状态优先使用局部变量和参数显式传递，避免依赖全局单例。
 
 ## 物理与模拟架构规范（2026-12-11）
 

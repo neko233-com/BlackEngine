@@ -7,12 +7,12 @@
 ```wang
 import vfx;
 fn main() {
-    let h = vfx.VfxNew(256, 233);
+    const h = vfx.VfxNew(256, 233);
     AssertEq(vfx.VfxSubmit(h, 1, 1, 500, 1000, 0, 24, 32, 16763955), true);
     AssertEq(vfx.VfxStep(h, 4), true);
-    let world = vfx.VfxDraw(h, 1000);
+    const world = vfx.VfxDraw(h, 1000);
     vfx.VfxCanvas(h, true);
-    let ui = vfx.VfxDraw(h, 1000);
+    const ui = vfx.VfxDraw(h, 1000);
     Io.Println(ToString(vfx.VfxHash(h)));
 }
 ```
@@ -31,7 +31,7 @@ fn main() {
 同级工程还可在 `[dependencies]` 声明 `fx = { path = "../BlackEngine/packages/vfx-render" }`，用 `import fx;` 接收同一绘制流。无窗口依赖，直接消费列表，不需要改模拟或快照。完整示例在 [原生窗口](../tests/vfx-render/demo/src/main.wang) 和 [WGL 提交](../tests/vfx-render/demo/src/wgl.wang)。
 
 ```wang
-let view = fx.VfxView(1280, 720);
+const view = fx.VfxView(1280, 720);
 view.camera.position.z = 5.0;
 view.anchor_x = 640;
 view.anchor_y = 440;
@@ -39,7 +39,7 @@ view.anchor_y = 440;
 if (fx.VfxPrepare(view, vfx.VfxDraw(h, 750))) {
     var i:int32 = 0;
     while (i < view.count) {
-        let q = fx.VfxQuad(view, i);
+        const q = fx.VfxQuad(view, i);
         // 此处向宿主提交 [left,right) × [top,bottom)，q.rgb，q.alpha (0..255)。
         i += 1;
     }
@@ -53,7 +53,8 @@ if (fx.VfxPrepare(view, vfx.VfxDraw(h, 750))) {
 ### 复验
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 pwsh -NoProfile -File tools/test-vfx-render.ps1 -Gpu
 ```
 

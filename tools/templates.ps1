@@ -106,6 +106,18 @@ function New-TemplateProject($Template,[string]$Path) {
             $graph = [IO.File]::ReadAllText("$engine/assets/$ScenePreset.graph.json")
             [IO.File]::WriteAllText("$assets/game.graph.json",$graph.Replace("$ScenePreset.scene.json",'main.scene').Replace("$ScenePreset-night.scene.json",'night.scene.json'))
         }
+        # Adapt only Wang files from the two pinned historical demos after
+        # the reviewed overlays have checked their original input hashes.
+        foreach ($item in $items) {
+            $relative=$item.Split([char]9)[1]
+            if (!$relative.EndsWith('.wang')) { continue }
+            $file=Join-Path $staging $relative
+            $code=[IO.File]::ReadAllText($file)
+            $code=$code -creplace '(?m)^@version\(', '@Version(' -creplace '(?m)^@test\b','@Test'
+            $code=$code -creplace '\blet\b','const'
+            $code=$code -creplace '\b(if|while) ([^{}\r\n]+(?:\r?\n[ \t]+&& [^{}\r\n]+)*) \{','$1 ($2) {'
+            [IO.File]::WriteAllText($file,$code)
+        }
         $preview = if ($ScenePreset -eq 'gameplay') { "$engine/templates/previews/$play.png" } else { $Template.preview }
         [IO.File]::Copy($preview,"$assets/preview.png")
         [IO.File]::Copy("$engine/templates/devices.json","$assets/devices.json")

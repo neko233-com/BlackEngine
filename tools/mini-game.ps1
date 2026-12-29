@@ -97,7 +97,7 @@ try {
     $null=[IO.Directory]::CreateDirectory("$stage/src")
     Copy-Item -LiteralPath "$engine/wang.toml" -Destination $stage
     $entry="$stage/src/player_geometry.wang"
-    [IO.File]::WriteAllText($entry,'@version("1")'+[char]10+'fn main() {}'+[char]10)
+    [IO.File]::WriteAllText($entry,'@Version("1")'+[char]10+'fn main() {}'+[char]10)
     & "$PSScriptRoot/stage-game.ps1" -Project $Project -Stage $stage -Entry $entry -GameplayOnly -Speed $settings.speed
     $after=& "$PSScriptRoot/reload-schema.ps1" -Source "$stage/src/project" -PackageRoot $stage
     if ($before.Digest -cne $after.Digest -or $before.Schema -cne $after.Schema) { throw 'Gameplay changed during mini-game export' }

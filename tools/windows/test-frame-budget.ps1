@@ -14,7 +14,6 @@ Set-StrictMode -Version Latest
 if (!$IsWindows -or $Width*$Height -gt 16777216) { throw 'Requires Windows and at most 16 megapixels' }
 $root=(Get-Item "$PSScriptRoot/../..").FullName
 . "$root/tools/wang.ps1"
-if (!$env:WANG_EXE) { $env:WANG_EXE=(Get-Item "$root/../wang/target/release/wang.exe").FullName }
 $compilerHash=(Get-FileHash -LiteralPath (Get-Wang)).Hash
 $Project=(Get-Item -LiteralPath $Project).FullName
 $identity=& "$root/tools/player-identity.ps1" -Project $Project -RequireGraph

@@ -21,14 +21,14 @@ AOT gaps found while building this kernel (owned by the `wang` lane, not by engi
 
 ## 2. Language gotchas — every lane hits these
 
-- No `const`. Top-level `let NAME: T = ...;` is the global form.
+- Use `const` for fixed bindings and `var` for reassignment, including at module scope.
 - No bitwise `^ & | << >>`. Masks go through `png.xor32` / arithmetic (`%`, `/\`, `*`, `/`).
 - No `match`, no `enum`, no `trait`, no `null`. `if` / `else if` only.
-- `(expr) as T` is rejected. Bind to a local, then cast: `let n = x + y; let i = n as int32;`
+- `(expr) as T` is rejected. Bind to a local, then cast: `const n = x + y; const i = n as int32;`
 - List index is `int32`: `list.Get(i as int32)`; builder is `List.New()`; append is `push`.
 - List has no `add`; string has no `byte_at`.
 - Methods take no receiver parameter; `self` is implicit (`pub fn area() -> float64 { return self.w; }`).
-- `@version("1")` must come **after** all `import` lines.
+- `@Version("1")` must come **after** all `import` lines.
 - String literals have no `\"` escape inside interpolation — bind first.
 - `import "relative/path.wang" as alias;` resolves **relative to the importing file**, so a file in
   `src/core/` imports its sibling as `import "png.wang" as png;`.

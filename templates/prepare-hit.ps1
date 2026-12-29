@@ -21,11 +21,11 @@ fn clone_enemy(e: Enemy, advance: bool) -> Enemy {
 }
 
 fn copy_state(prev: GameState, step: bool) -> GameState {
-    let advance = step && prev.status == "play";
-    let ghosts: List<Enemy> = List.New();
+    const advance = step && prev.status == "play";
+    const ghosts: List<Enemy> = List.New();
     var j: int32 = 0;
     while (j < prev.flashes.Len()) {
-        let ghost = clone_enemy(prev.flashes.Get(j), advance);
+        const ghost = clone_enemy(prev.flashes.Get(j), advance);
         if (ghost.flash > 0) { ghosts.Push(ghost); }
         j += 1;
     }

@@ -45,7 +45,8 @@ Windows / Android / iOS / Switch 的原生目标不经 wasm。微信和抖音走
 ## 3. 验证记录（本机实跑）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\platform\*.wang
 & $w check src\demo_platform.wang
 & $w test . -j 4

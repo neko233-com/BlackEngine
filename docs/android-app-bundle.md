@@ -7,7 +7,8 @@
 依赖见 [Android 工具链](android-player.md)。额外需要支持 16 KiB 配置的 [bundletool](https://developer.android.com/tools/bundletool)。解析顺序：`-Bundletool <本机可信的 jar 路径>`、`BUNDLETOOL_JAR`、已装 Unity Hub Editor 的 AndroidPlayer/Tools。构建不联网下载；明确指定的路径无效则失败。Windows 本机测试组合为 JDK 17、Build Tools 36.0.0、bundletool 1.17.2。jar 是可执行构建工具，不要采用未经确认的项目附件。
 
 ```powershell
-$env:WANG_EXE=(Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $p='build/garden-v2' # 或 build/islands
 pwsh -NoProfile -File tools/player.ps1 android -Project $p -AppBundle
 ```

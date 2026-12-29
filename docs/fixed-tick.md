@@ -118,7 +118,8 @@ class FixedStepper {
 ## 7. 验证（本机 debug wang 1.0.0，PascalCase builtin）
 
 ```
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check "src\render\fixed_tick.wang"
 & $w test "tests\fixed_tick.test.wang" -j 1 -v
 & $w test "tests\fixed_tick.test.wang" -j 1 -v --native

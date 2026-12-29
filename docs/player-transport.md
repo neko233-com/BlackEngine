@@ -129,7 +129,8 @@ pwsh -NoProfile -File tools/windows/test-player-transport.ps1 -Project $game -Gr
 从引擎根目录，在可信、可重建的 GPU 游戏工程副本中执行。Build 会更新该副本的 build/player，不执行 MSI 安装。测试使用新建的独立档案，退出后保留报告：
 
 ```powershell
-$env:WANG_EXE = (Resolve-Path ../wang/target/release/wang.exe).Path
+. ./tools/wang.ps1
+$env:WANG_EXE = Get-Wang
 $game = 'build/garden-v2'   # 或 build/islands，建议用独立副本
 pwsh -NoProfile -File tools/templates.ps1 -Action Build -Project $game
 pwsh -NoProfile -File tools/windows/test-player-transport.ps1 -Project $game

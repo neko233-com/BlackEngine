@@ -27,7 +27,7 @@ try {
         if ($quick.Digest -cne $initial.Digest -or $quick.Files -ne $initial.Files) { throw 'Inconsistent fast path' }
         $addition=@'
 // var ignored = "unsafe"; class Ignored {}
-let TUNE: int64 = 7;
+const TUNE: int64 = 7;
 fn probe() {
 var local = "class var ptr"; /* import xyz; */
 }
@@ -39,7 +39,7 @@ var local = "class var ptr"; /* import xyz; */
         if ((Scan).Schema -ceq $initial.Schema) { throw 'Changed layout accepted' }
         Write-Source ('import fs;'+[char]10+$text)
         if ((Scan).Schema -ceq $initial.Schema) { throw 'Import not tracked' }
-        foreach ($unsafe in '   var hidden = 1;', 'let a=0; pub var b=1;', 'fn f(p:ptr) {}', 'async fn f() {}', 'fn f(){ task.spawn(f); }', 'class A { x: Thread; }', 'fn broken() {') {
+        foreach ($unsafe in '   var hidden = 1;', 'const a=0; pub var b=1;', 'fn f(p:ptr) {}', 'async fn f() {}', 'fn f(){ task.spawn(f); }', 'class A { x: Thread; }', 'fn broken() {') {
             Write-Source ($text+[char]10+$unsafe)
             Refuse { Scan } 'mutable reload global|unsupported reload construct|unbalanced reload source'
         }

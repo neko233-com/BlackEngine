@@ -87,7 +87,8 @@
 3. **接 FFI 绑定**（新车道，改 `src/graphics/renderdoc_probe.wang` 之前先更新 `docs/interface-lock.md` 签名）：`Ptr.Resolve` 取 `RENDERDOC_GetAPI` → `Ptr.CallI32` 传版本与 `void**` 出参槽 → `Ptr.LoadPtr` 读表 → 按已核对偏移取函数指针 → `Ptr.CallVoid / CallI32` 调用。
 4. **跑本模块双端套件**：
    ```powershell
-   $w = 'C:/Users/14170/Desktop/Code/neko233-Projects/wang/target/debug/wang.exe'
+   . ./tools/wang.ps1
+   $w = Get-Wang
    & $w check src/graphics/renderdoc_probe.wang
    & $w test tests/renderdoc_probe.test.wang -j 1 -v
    & $w test tests/renderdoc_probe.test.wang -j 1 --native -v

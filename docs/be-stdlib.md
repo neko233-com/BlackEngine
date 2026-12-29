@@ -5,11 +5,11 @@
 ```wang
 import "../src/lib/be_stdlib.wang" as be;   // 路径按当前文件目录解析
 
-@version("1")                                // 必须在所有 import 之后
+@Version("1")                                // 必须在所有 import 之后
 
 fn step(state: State, dt: float64) {
     be.MathClamp(dt, 0.0, 0.1);
-    let next = be.RngInt(state.rng, 0, 10);  // rng 是显式状态，不读墙钟
+    const next = be.RngInt(state.rng, 0, 10);  // rng 是显式状态，不读墙钟
     be.CollSortI64(state.scratch_i64);       // 复用调用方缓冲，帧内零新建大对象
 }
 ```
@@ -34,7 +34,7 @@ fn step(state: State, dt: float64) {
 
 ## 2. 设计约束如何落地
 
-- **零全局可变状态**：文件内只有 `let BE_SLASH` / `BE_BACKSLASH` / `BE_PAD_SPACES`（不可变字符串常量）。没有任何顶层 `var`，没有懒加载全局表。AOT 下 `let` 持有的可变对象不跨调用持久，因此 RNG/时钟/ID 全部用 `class` 实例显式传参。
+- **零全局可变状态**：文件内只有 `const BE_SLASH` / `BE_BACKSLASH` / `BE_PAD_SPACES`（不可变字符串常量）。没有任何顶层 `var`，没有懒加载全局表。AOT 下 `const` 持有的可变对象不跨调用持久，因此 RNG/时钟/ID 全部用 `class` 实例显式传参。
 - **帧内零分配**：`Coll*` / `Fmt*` / `Rng*` / `Clock*` / `Id*` 不新建容器；批量函数签名带 `out: List<T>`，先 `out.Clear()` 再复用。`SerDump` 会为键排序新建 scratch `List<string>`——序列化是离线/配置路径，不是每帧路径。
 - **确定性**：所有操作是 `(state, dt)` 式纯函数或对调用方状态对象的显式修改；没有墙钟、没有 `random.*` / `Math.Random`、没有 `uuid.*`。排序稳定，对象键显式排序，`FmtFixed` 定点渲染。
 - **后端显式报错/适配**：不使用任何 native 不支持的内建（见 §4），测试解释器 + native 双绿。
@@ -87,7 +87,8 @@ fn step(state: State, dt: float64) {
 ## 5. 验证证据
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\lib\be_stdlib.wang
 # ok: 3 module(s), 153 function(s), 11 struct(s)
 

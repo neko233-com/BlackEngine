@@ -56,13 +56,14 @@
 `AnimatorNew` / `AnimatorSample` / `AnimatorEvents` / `PoseEventIds` /
 `RendererDraw` / `RendererFrame`。
 数据类：`StreamerRig` / `StreamerAnimator` / `StreamerPose` / `StreamerEvent` /
-`StreamerRenderStats`。常量 `Motion*`、`Expression*`、`Event*` 以模块级 `let` 提供，
+`StreamerRenderStats`。常量 `Motion*`、`Expression*`、`Event*` 以模块级 `const` 提供，
 跨模块请用 `StreamerConstants()` 的下标。
 
 ## 验证命令与证据
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\lib\spine_streamer_probe.wang
 & $w test tests\spine_streamer.test.wang -j 1
 & $w test tests\spine_streamer.test.wang -j 1 --native -v

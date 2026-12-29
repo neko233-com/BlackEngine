@@ -30,7 +30,8 @@
 ## 验证（本机实跑，2026-12-11）
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src/render/post_volume.wang
 & $w check tests/post_volume.test.wang
 & $w test tests/post_volume.test.wang -j 1 -v

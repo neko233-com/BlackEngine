@@ -65,7 +65,8 @@ Wang 内置 `Log.*`（PascalCase builtin）可用，但：
 本机 `C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe`，工作目录仓库根：
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w check src\core\engine_log.wang            # ok: 1 module(s), 60 function(s), 3 struct(s)
 & $w check tests\engine_log.test.wang          # ok: 2 module(s), 70 function(s), 3 struct(s)
 & $w test tests\engine_log.test.wang -j 1 -v          # 9 passed, 0 skipped, 0 failed

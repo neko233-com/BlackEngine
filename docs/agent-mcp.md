@@ -59,7 +59,8 @@ Get-Content .wang-tmp\mcp_in.ndjson | & $w run src\mcp_server.wang
 ## 5. CLI
 
 ```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
+. ./tools/wang.ps1
+$w = Get-Wang
 & $w run src\agent_cli.wang -- tools
 & $w run src\agent_cli.wang -- stats
 & $w run src\agent_cli.wang -- call editor.scene.list
