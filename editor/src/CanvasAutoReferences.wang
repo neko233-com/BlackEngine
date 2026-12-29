@@ -1,19 +1,17 @@
 // Derived inspector data only. No generated files, project code, reflection
-// or object instantiation. Lookup uses stable UIDs even across reordering.
+// or object instantiation. Bindings live in the document header as stable
+// UID -> alias pairs (ar1|) and expire with the owning canvas revision.
 import "CanvasDraft.wang" as draft;
+import "../../src/ui/CanvasReferenceMap.wang" as map;
+import "Local.wang" as lang;
 @Version("1")
+
 const PAGE:int32=4;
 
-pub fn Supports(d:draft.Draft)->bool{
-    if(!d.valid || d.nextUid<=0 || d.SelectionCount()!=1){return false;}
-    const r=d.rows.Get(d.selected);
-    if(r.kind=="Label" || r.kind=="text"){return false;}
-    if(r.kind=="RectTransform" || r.kind=="RectMask2D" || r.kind=="RectMask" || r.kind=="panel"){return true;}
-    if(r.parent<0){
-        for row in d.rows{if(row.parent==d.selected){return true;}}
-    }
-    return false;
+pub fn Ready(d:draft.Draft)->bool{
+    return d.valid && d.nextUid>0 && d.SelectionCount()==1;
 }
+
 // Never copy raw names into a source line (including into comments).
 // A fixed letter prefix handles leading digits and reserved words.
 // The UID disambiguates duplicate, truncated and non-ASCII names.
@@ -30,32 +28,67 @@ pub fn Identifier(name:string,uid:int64)->string{
     if(stem==""){stem="item";}
     return "ui_"+stem+"_"+ToString(uid);
 }
-pub class AutoRefComp {
-    source:string;root:int64;ids:List<int64>;inside:bytes;
+
+pub class AutoReferenceComp {
+    source:string;root:int64;group:map.Group;
+    ids:List<int64>;keys:List<string>;
     closed:bool;expanded:bool;first:int32;copied:bool;
+    autoCollect:bool;nameKeys:bool;info:string;
+    pub fn Ready(d:draft.Draft)->bool{return Ready(d);}
     pub fn Reset(){
-        self.expanded=false;self.first=0;self.copied=false;
+        self.expanded=false;self.first=0;self.copied=false;self.info="";
     }
     pub fn Sync(d:draft.Draft){
-        var root:int64=0;if(Supports(d)){root=d.rows.Get(d.selected).uid;}
+        var root:int64=0;if(Ready(d)){root=d.rows.Get(d.selected).uid;}
         if(self.root==root && self.source==d.body){return;}
         if(self.root!=root){self.Reset();}
-        self.root=root;self.source=d.body;self.copied=false;self.ids.Clear();
+        self.root=root;self.source=d.body;self.copied=false;
+        self.ids.Clear();self.keys.Clear();
         if(root==0){return;}
-        // Every parent precedes its children. A branch may contain gaps
-        // occupied by unrelated siblings, or unnamed intermediate groups.
-        const begin=d.selected;
-        self.inside[begin]=1;
-        for j in (begin+1)..d.rows.Len(){
-            const i=j as int32;const r=d.rows.Get(i);
-            self.inside[i]=0;
-            if(r.parent<begin || self.inside[r.parent]==0){continue;}
-            self.inside[i]=1;
-            if(d.names.Get(i)==""){continue;}
-            self.ids.Push(r.uid);
+        var g=map.Read(map.Data(d.lines.Get(0)),root);
+        self.autoCollect=g.automatic;self.nameKeys=g.nameKeys;
+        for i in 0..g.ids.Len(){
+            self.ids.Push(g.ids.Get(i as int32));self.keys.Push(g.keys.Get(i as int32));
         }
+        self.group=g;
         if(self.first>=self.ids.Len()){self.first=0;}
         if(self.ids.Len()==0){self.expanded=false;}
+    }
+    fn Write(d:draft.Draft,g:map.Group)->bool{
+        if(!Ready(d)){return false;}
+        if(!draft.SetReferences(d,map.Put(map.Data(d.lines.Get(0)),g))){return false;}
+        self.source="";self.Sync(d);return true;
+    }
+    // Named descendants in hierarchy order. Parent rows always precede
+    // children, so a branch may contain gaps owned by unrelated siblings.
+    fn Descendants(d:draft.Draft)->List<int32>{
+        const out:List<int32> = List.New();
+        const begin=d.selected;const bytes=Bytes.New(d.rows.Len());bytes[begin]=1;
+        for j in (begin+1)..d.rows.Len(){
+            const i=j as int32;const r=d.rows.Get(i);
+            if(r.parent<begin || r.parent>=i || bytes[r.parent]==0){continue;}
+            bytes[i]=1;
+            if(d.names.Get(i)!=""){out.Push(i);}
+        }
+        return out;
+    }
+    fn Collect(d:draft.Draft,replace:bool){
+        var g=map.New(self.root);g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        if(!replace){
+            g=self.group;g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        }
+        const found=self.Descendants(d);
+        for i in 0..found.Len(){
+            const row=found.Get(i as int32);const uid=d.rows.Get(row).uid;
+            if(uid<=0 || g.ids.Contains(uid)){continue;}
+            const name=d.names.Get(row);
+            var key="ref"+ToString(uid);
+            if(g.nameKeys && map.KeyValid(name)){key=map.Unique(g,name,uid);}
+            else if(g.keys.Contains(key)){key=map.Unique(g,"ref",uid);}
+            if(key==""){continue;}
+            g.Add(uid,key);
+        }
+        self.info="";self.Write(d,g);
     }
     pub fn Browse(d:draft.Draft,action:string){
         self.Sync(d);const n=self.ids.Len();
@@ -75,21 +108,159 @@ pub class AutoRefComp {
             }
         }
     }
+    pub fn Edit(d:draft.Draft,action:string,zh:bool)->bool{
+        if(!Ready(d)){return false;}
+        self.Sync(d);
+        if(action=="auto"){
+            self.autoCollect=!self.autoCollect;
+            self.group.automatic=self.autoCollect;return self.Write(d,self.group);
+        }
+        if(action=="nameKeys"){
+            self.nameKeys=!self.nameKeys;
+            self.group.nameKeys=self.nameKeys;return self.Write(d,self.group);
+        }
+        if(action=="rebuild"){self.Collect(d,true);return true;}
+        if(action=="increment"){self.Collect(d,false);return true;}
+        var g=self.group;g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        if(action=="clear"){
+            g=map.New(self.root);g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        }
+        if(action=="clear"){
+            self.info="";return self.Write(d,g);
+        }
+        if(action=="add"){
+            g.Add(0,map.Unique(g,"ref",0));return self.Write(d,g);
+        }
+        if(action=="clean"){
+            const kept:List<int64> = List.New();const names:List<string> = List.New();
+            for i in 0..g.ids.Len(){
+                const uid=g.ids.Get(i as int32);
+                if(uid==0 || draft.Resolve(d,uid)<0){continue;}
+                kept.Push(uid);names.Push(g.keys.Get(i as int32));
+            }
+            g.ids=kept;g.keys=names;self.info="";return self.Write(d,g);
+        }
+        if(action=="sort"){
+            const sorted=Sort(g);return self.Write(d,sorted);
+        }
+        if(action=="print"){
+            const live:List<string> = List.New();
+            for i in 0..g.ids.Len(){
+                const uid=g.ids.Get(i as int32);const row=draft.Resolve(d,uid);
+                if(row<0){continue;}
+                var name=d.names.Get(row);
+                if(name==""){name="#"+ToString(uid);}
+                live.Push(g.keys.Get(i as int32)+"="+name);
+            }
+            const label=lang.Pick(zh,"有效引用","Valid");
+            var detail="";
+            if(live.Len()>0){detail=": "+live.Join(", ");}
+            self.info=label+" "+ToString(live.Len())+"/"+ToString(g.ids.Len())+detail;
+            return true;
+        }
+        if(action=="fix"){
+            const staged=map.New(self.root);staged.automatic=g.automatic;staged.nameKeys=true;
+            for i in 0..g.ids.Len(){
+                const uid=g.ids.Get(i as int32);const row=draft.Resolve(d,uid);
+                var name="";if(row>=0){name=d.names.Get(row);}
+                var key=g.keys.Get(i as int32);
+                if(map.KeyValid(name)){key=map.Unique(staged,name,uid);}
+                staged.Add(uid,key);
+            }
+            self.nameKeys=true;self.info="";return self.Write(d,staged);
+        }
+        if(action.StartsWith("remove:")){
+            const index=ParseI64(action.Substr(7,action.Len()-7));
+            if(index<0 || index>=g.ids.Len()){return false;}
+            g.ids.Remove(index as int32);g.keys.Remove(index as int32);
+            if(self.first>=g.ids.Len()){self.first=0;}
+            self.info="";return self.Write(d,g);
+        }
+        return false;
+    }
+    // Assign one or more dragged objects into the requested slot, appending
+    // new slots when necessary. Reject invalid or duplicate UIDs atomically.
+    pub fn Assign(d:draft.Draft,index:int32,targets:List<int64>,zh:bool)->bool{
+        if(!Ready(d)){return false;}
+        self.Sync(d);
+        var g=map.New(self.root);g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        if(index>=0 && index<self.group.ids.Len()){
+            g=self.group;g.automatic=self.autoCollect;g.nameKeys=self.nameKeys;
+        }
+        const used:Map<int64,bool> = Map.New();
+        for id in g.ids{if(id>0){used.Set(id,true);}}
+        const picked:List<int64> = List.New();const names:List<string> = List.New();
+        for i in 0..targets.Len(){
+            const uid=targets.Get(i as int32);
+            const row=draft.Resolve(d,uid);
+            if(uid==self.root || row<0 || used.Has(uid)){continue;}
+            used.Set(uid,true);picked.Push(uid);
+            const name=d.names.Get(row);
+            var key="ref"+ToString(uid);
+            if(g.nameKeys && map.KeyValid(name)){key=map.Unique(g,name,uid);}
+            names.Push(key);
+        }
+        if(picked.Len()==0){
+            return d.Reject(lang.Pick(zh,"没有可添加的有效对象","No valid object to reference"));
+        }
+        if(self.group.ids.Len()+picked.Len()>256){
+            return d.Reject(lang.Pick(zh,"引用列表已满","Reference list is full"));
+        }
+        var at=index;if(at<0 || at>=g.ids.Len()){at=g.ids.Len();}
+        for i in 0..picked.Len(){
+            g.ids.Insert(at+i,picked.Get(i as int32));
+            g.keys.Insert(at+i,names.Get(i as int32));
+        }
+        self.info="";return self.Write(d,g);
+    }
+    pub fn Replace(d:draft.Draft,index:int32,targets:List<int64>,zh:bool)->bool{
+        if(!Ready(d) || targets.Len()==0){return false;}
+        self.Sync(d);
+        if(index<0 || index>=self.group.ids.Len() || self.group.ids.Get(index)==0){
+            return self.Assign(d,index,targets,zh);
+        }
+        if(!self.Edit(d,"remove:"+ToString(index),zh)){return false;}
+        return self.Assign(d,index,targets,zh);
+    }
+    pub fn Key(index:int32)->string{
+        if(index<0 || index>=self.keys.Len()){return "";}
+        return self.keys.Get(index);
+    }
+    pub fn SetKey(d:draft.Draft,index:int32,value:string)->bool{
+        if(!Ready(d)){return false;}
+        self.Sync(d);
+        if(index<0 || index>=self.group.ids.Len() || !map.KeyValid(value) ||
+           self.group.keys.Contains(value)){return false;}
+        var g=self.group;g.keys.Set(index,value);
+        self.info="";return self.Write(d,g);
+    }
     // Paste these bindings inside a function that receives a document as
     // "doc". Resolve again after replacing or reloading the document.
     pub fn Code(d:draft.Draft)->string{
         self.Sync(d);
         const lines:List<string> = List.New();
-        for uid in self.ids{
-            const index=draft.Resolve(d,uid);if(index<0){return "";}
-            const id=Identifier(d.names.Get(index),uid);
+        for i in 0..self.ids.Len(){
+            const uid=self.ids.Get(i as int32);
+            if(uid<=0 || draft.Resolve(d,uid)<0){continue;}
+            const id=Identifier(self.keys.Get(i as int32),uid);
             if(id==""){return "";}
             lines.Push("const "+id+" = doc.Id("+ToString(uid)+");");
         }
         return lines.Join("\n");
     }
 }
-pub fn New()->AutoRefComp{
-    return new AutoRefComp{source:"",root:0,ids:List.New(),inside:Bytes.New(256),
-        closed:false,expanded:false,first:0,copied:false};
+fn Sort(value:map.Group)->map.Group{
+    var out=map.New(value.owner);out.automatic=value.automatic;out.nameKeys=value.nameKeys;
+    var i:int32=0;
+    while(i<value.ids.Len()){
+        const uid=value.ids.Get(i as int32);const key=value.keys.Get(i as int32);
+        var j:int32=out.keys.Len()-1;
+        while(j>=0 && out.keys.Get(j as int32)>key){j-=1;}
+        out.ids.Insert(j+1,uid);out.keys.Insert(j+1,key);i+=1;
+    }
+    return out;
+}
+pub fn New()->AutoReferenceComp{
+    return new AutoReferenceComp{source:"",root:0,group:map.New(0),ids:List.New(),keys:List.New(),
+        closed:false,expanded:false,first:0,copied:false,autoCollect:true,nameKeys:true,info:""};
 }

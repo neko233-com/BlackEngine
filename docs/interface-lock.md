@@ -6,7 +6,7 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 内置 UI、分层设计稿与字体
 
-- `CanvasDock.Layout.Arrange` 与 `Drag` 管理四栏边界。Scene、Hierarchy、Project、Inspector 共享分隔位置。Project 通过 `CanvasProject.View.Open/Refresh/Select/Selected` 管理一层目录快照。Inspector 通过 `CanvasInspectorPanel.Panel.Event` 提交有效属性更改，`CanvasAutoReferences.AutoRefComp` 收集子树内唯一 UID，生成可复制的引用代码。
+- `CanvasDock.Layout.Arrange` 与 `Drag` 管理四栏边界。Scene、Hierarchy、Project、Inspector 共享分隔位置。Project 通过 `CanvasProject.View.Open/Refresh/Select/Selected` 管理一层目录快照。Inspector 通过 `CanvasInspectorPanel.Panel.Event` 提交有效属性更改；可选默认启用的 `CanvasAutoReferences.AutoReferenceComp`（`Ready`、`Sync`、`Edit`、`Assign`、`Replace`、`SetKey`、`Browse`、`Code`）把稳定 UID → 别名绑定经 `CanvasDraft.SetReferences` 以 `ar1|` 持久化在 V2 表头，`CanvasReferenceMap.Data/Valid/Read/Put` 负责读写校验，生成可复制的 Wang 引用代码。Rect Transform 的 Unity 风格 Anchor Presets 弹窗与 All / Rect Transform / Component / AutoReferenceComp / Canvas 标签共用同一检查器状态。
 - `CanvasDraft.ResizeCanvas(d,w,h)` 只修改 V2 表头，尺寸上限为每轴 2048、总面积 2073600。原 V1 限制不变。`CanvasGeometry.ZoomPercent` 报告实际倍率，拖放坐标使用 `LocalX/Y`，投影边界使用 `ScreenX/Y`。开启 preciseFit 后允许非整数缩放。
 
 - Project 通过 `Browser.PreviewCanvas()` 请求单击预览，通过激活事件打开画布。`Browser.UiAssets(root,folder)` 只列当前目录的子目录、PNG 和 UI 预制体。`PanelStorage.UiPrefabBody(name)` 生成铺满画布的单个根节点，`SaveNewPrefab(root,folder,name,text)` 使用独占创建，`CanEditCanvas` 检查是否可写。

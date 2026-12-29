@@ -328,7 +328,7 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 
 在 Project 点 **+ Create → UI / Prefab…**，或双击项目中已有的 `.prefab.canvas`。单击只预览。旧画布先启用稳定 ID。右键层级对象即可创建子控件，Button 自动带 Text 子对象。按 T 使用矩形工具，按 Q 平移，按 F 聚焦。用方向键在层级浏览，F2 重命名。拖到行中间改变父级，在行间重新排序，保留分支 UID 和画布位置。
 
-点击 Inspector 中 **Rect Transform** 的方形图标打开 Anchor Presets。普通点击只改锚点，按住 Shift 同时调整轴心，按住 Alt 同时对齐，按住两者则同时修改位置和轴心。行列标题只修改单轴。双击、Esc 或点击外部关闭。Pos X / Pos Y 相对父级锚点，Y 向上，拉伸时还可分别编辑四边。Pos Z 表示局部深度。分组下的 **AutoRefComp** 可以定位命名子对象并复制 Wang 引用。选择 Component → RectMask2D 会把绘制和点击限制在遮罩内。
+点击 Inspector 中 **Rect Transform** 的方形图标打开 Unity 风格 Anchor Presets 弹窗。普通点击只改锚点，按住 Shift 同时调整轴心，按住 Alt 同时对齐，按住两者则同时修改位置和轴心。行列标题只修改单轴。双击、Esc 或点击外部关闭。Pos X / Pos Y 相对父级锚点，Y 向上，拉伸时还可分别编辑四边。Pos Z 表示局部深度。Inspector 顶部 All / Rect Transform / Component / AutoReferenceComp / Canvas 标签切换分组；可选默认启用的 **AutoReferenceComp** 通过 V2 表头的 `ar1|` 持久化稳定 UID → 别名绑定，支持重建、增量收集、同步名称、排序、拖放分配、定位与复制 Wang 引用。选择 Component → RectMask2D 会把绘制和点击限制在遮罩内。
 
 - 拖动分支到 Project，输入 1 至 48 个字符，确认保存为新预制体。已有文件不会被覆盖。预制体模式可按 Ctrl+S 保存，也可手动开启自动保存。
 - 把预制体拖到画布或层级父节点，或选中资源再点「插入」。双击资源编辑源文件，左上角可返回上一级。每次生成独立副本和新 UID，支持整次撤销。源文件后续修改不会覆盖副本。见[制作流程](../../docs/canvas-assets.md)。

@@ -1,0 +1,91 @@
+// Optional UI integration. Modules.wang and AutoReference.wang stay usable
+// without loading the rendering stack. This index does not retain a document
+// or mutate its metadata, and it expires with the owning business session.
+import "Modules.wang" as services;
+import "../ui/UiDocument.wang" as ui;
+import "../ui/CanvasReferenceMap.wang" as bindings;
+@Version("1")
+
+pub interface View {
+    fn Error()->string;
+    fn Count()->int32;
+    fn Key(index:int32)->string;
+    fn Uid(key:string)->int64;
+    fn Find(key:string)->int32;
+    fn Target(key:string)->string;
+}
+
+// No lookup table is allocated for a disabled service or invalid document.
+class Unavailable implements View {
+    reason:string;
+    fn Error()->string{return self.reason;}
+    fn Count()->int32{return 0;}
+    fn Key(index:int32)->string{return "";}
+    fn Uid(key:string)->int64{return 0;}
+    fn Find(key:string)->int32{return -1;}
+    fn Target(key:string)->string{return "";}
+}
+class Entry {uid:int64;row:int32;}
+class Index implements View {
+    session:Rc<services.Session>;keys:List<string>;entries:Map<string,Entry>;
+    fn Add(key:string,uid:int64,row:int32){
+        self.keys.Push(key);self.entries.Set(key,new Entry{uid:uid,row:row});
+    }
+    fn Live()->bool{return services.Enabled(self.session.Get(),"auto_reference");}
+    fn Error()->string{
+        if(!self.Live()){return "AutoReferenceComp session closed";}
+        return "";
+    }
+    fn Count()->int32{if(!self.Live()){return 0;}return self.keys.Len();}
+    fn Key(index:int32)->string{
+        if(index<0 || index>=self.Count()){return "";}
+        return self.keys.Get(index);
+    }
+    fn Uid(key:string)->int64{
+        if(!self.Live() || !self.entries.Has(key)){return 0;}
+        return self.entries.Get(key).uid;
+    }
+    fn Find(key:string)->int32{
+        if(!self.Live() || !self.entries.Has(key)){return -1;}
+        return self.entries.Get(key).row;
+    }
+    fn Target(key:string)->string{
+        const uid=self.Uid(key);if(uid==0){return "";}
+        return "#"+ToString(uid);
+    }
+}
+
+// Build one read-only snapshot per document/owner. Stable UIDs and saved
+// aliases take precedence. Rows belong only to the current document.
+pub fn Build(session:services.Session,doc:ui.Document,ownerUid:int64)->View{
+    if(!services.Enabled(session,"auto_reference")){
+        return new Unavailable{reason:"AutoReferenceComp is "+services.Status(session,"auto_reference")};
+    }
+    const a=doc.source;const owner=doc.Id(ownerUid);
+    if(a.error!="" || a.nextUid==0 || ownerUid<=0 || owner<0 || owner>=a.uids.Len()){
+        return new Unavailable{reason:"Expected a V2 document and an existing owner UID"};
+    }
+    const group=bindings.Read(a.referenceData,ownerUid);
+    if(group.owner!=ownerUid){return new Unavailable{reason:"Invalid UI reference group"};}
+    const index=new Index{session:Rc.New(session),keys:List.New(),entries:Map.New()};
+    const bound=Bytes.New(a.uids.Len());
+    for i in 0..group.ids.Len(){
+        const uid=group.ids.Get(i);if(uid<=0 || uid==ownerUid){continue;}
+        const row=doc.Id(uid);if(row<0 || row>=bound.Len()){continue;}
+        index.Add(group.keys.Get(i),uid,row);bound[row]=1;
+    }
+    if(group.automatic){
+        // Parent rows always precede children but separate branches may
+        // interleave. Membership is independent of visibility and naming.
+        const branch=Bytes.New(a.uids.Len());branch[owner]=1;
+        for i in (owner+1)..a.uids.Len(){
+            const parent=a.panel.sys.elements.Get(i).parent_id;
+            if(parent<owner || parent>=i || branch[parent as int32]==0){continue;}
+            branch[i]=1;
+            const name=a.names.Get(i);if(bound[i]!=0 || name==""){continue;}
+            const uid=a.uids.Get(i);const key=bindings.Unique(group,name,uid);
+            group.Add(uid,key);index.Add(key,uid,i);
+        }
+    }
+    return index;
+}

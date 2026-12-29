@@ -5,6 +5,7 @@ import "../../src/ui/RichLabel.wang" as rich;
 import "../../src/ui/Typography.wang" as typography;
 import "../../src/ui/ProgressBar.wang" as progress;
 import "../../src/ui/CanvasAsset.wang" as asset;
+import "../../src/ui/CanvasReferenceMap.wang" as refs;
 @Version("1")
 
 pub class Row {
@@ -367,9 +368,23 @@ fn Patch(line:string,first:int32,end:int32,value:string)->string {
     }
     return out.Join("\t");
 }
+// Keep trailing revision and UI reference metadata while restoring the
+// allocation floor. A failed compare-and-swap must never strip header data.
 fn BranchHeader(d:Draft,line:string)->string {
     if(d.nextUid==0 || d.uidFloor==d.nextUid){return line;}
     return Patch(line,5,6,ToString(d.uidFloor));
+}
+pub fn SetReferences(d:Draft,data:string)->bool {
+    if(!SelectedRow(d) || d.nextUid==0){return Reject(d,"Select a V2 canvas element");}
+    const updated=refs.WithData(BranchHeader(d,d.lines.Get(0)),data);
+    if(updated==d.lines.Get(0)){return Reject(d,"");}
+    const out:List<string> = List.New();var i:int32=0;
+    while(i<d.lines.Len()){
+        var row=d.lines.Get(i);
+        if(i==0){row=updated;}
+        out.Push(row);out.Push(d.endings.Get(i));i+=1;
+    }
+    return Commit(d,out.Join(""),d.selected);
 }
 // Prepare a write without changing the document or undo history. A failed
 // compare-and-swap must still leave the initial V1 upgrade reversible.
@@ -662,6 +677,21 @@ pub fn ResizeCanvas(d:Draft,w:int64,h:int64)->bool{
 // A subtree is allocated in a single transaction. Only publish advances
 // the UID floor, so validation failures cannot consume IDs or truncate redo.
 fn Extend(d:Draft,lines:List<string>,copied:bool)->bool {
+    return ExtendRows(d,lines,copied,"");
+}
+// The incoming rows still carry their source UIDs in column nine. Map
+// all owners and targets in allocation order, including forward references
+// and links between copied siblings. New UI controls use Extend instead.
+fn ExtendCopied(d:Draft,lines:List<string>,sourceHeader:string,local:bool)->bool{
+    const data=refs.Data(sourceHeader);
+    if(data==""){return Extend(d,lines,true);}
+    const ids:List<int64> = List.New();
+    for i in 0..lines.Len(){
+        ids.Push(ParseI64(lines.Get(i).Split("\t").Get(8)));
+    }
+    return ExtendRows(d,lines,true,refs.Copy(data,ids,d.uidFloor,local));
+}
+fn ExtendRows(d:Draft,lines:List<string>,copied:bool,extra:string)->bool{
     const count=d.rows.Len();
     if(count+lines.Len()>256){return Reject(d,"Canvas supports at most 256 elements");}
     var base=d.body;
@@ -670,7 +700,9 @@ fn Extend(d:Draft,lines:List<string>,copied:bool)->bool {
         const next=d.uidFloor+lines.Len();
         if(next>2147483647){return Reject(d,"Canvas UID space exhausted");}
         const header=d.lines.Get(0);
-        base=Patch(header,5,6,ToString(next))+d.body.Substr(header.Len(),d.body.Len()-header.Len());
+        var updated=Patch(header,5,6,ToString(next));
+        if(extra!=""){updated=refs.WithData(updated,refs.Join(refs.Data(header),extra));}
+        base=updated+d.body.Substr(header.Len(),d.body.Len()-header.Len());
     }
     const ending=d.endings.Get(count);
     var sep=ending;
@@ -783,7 +815,7 @@ pub fn Duplicate(d:Draft)->bool {
         copy.Push(id);i+=1;
     }
     const active=copy.Get(d.selected);
-    if(!Extend(d,extra,true)){return false;}
+    if(!ExtendCopied(d,extra,d.lines.Get(0),true)){return false;}
     SelectCopies(d,roots,active);return true;
 }
 fn SelectCopies(d:Draft,roots:List<int32>,active:int32){
@@ -795,6 +827,7 @@ pub fn Remove(d:Draft)->bool {
     if(!SelectedRow(d)){return false;}
     const remap:List<int32> = List.New();
     const out:List<string> = List.New();out.Push(BranchHeader(d,d.lines.Get(0)));
+    const data=refs.Data(out.Get(0));const survivors:List<int64> = List.New();
     var ending=d.endings.Get(0);
     var count:int32=0;var i:int32=0;var next:int32= -1;
     while(i<d.rows.Len()){
@@ -807,11 +840,15 @@ pub fn Remove(d:Draft)->bool {
             if(parent>=0 && parent!=remap.Get(parent)){
                 line=Patch(line,1,2,ToString(remap.Get(parent)));
             }
+            if(data!=""){survivors.Push(d.rows.Get(i).uid);}
             out.Push(ending);out.Push(line);ending=d.endings.Get(i+1);
             remap.Push(count);count+=1;
         }
         i+=1;
     }
+    // Keep dangling target UIDs for repair, but remove the groups of
+    // deleted owners. The retained floor prevents accidental UID reuse.
+    if(data!=""){out.Set(0,refs.WithData(out.Get(0),refs.Copy(data,survivors,0,true)));}
     if(d.body.EndsWith("\n")){out.Push(ending);}
     const parent=d.rows.Get(d.selected).parent;
     if(parent>=0){next=remap.Get(parent);}
@@ -836,15 +873,19 @@ pub fn CopyBranches(d:Draft)->string{
         if(w>2048 || h>2048 || w*h>2073600){Reject(d,"Parent exceeds the prefab canvas size limit");return "";}
     }
     const rows:List<string> = List.New();const map:List<int32> = List.New();
+    const ids:List<int64> = List.New();
     for i in 0..d.rows.Len(){
         const at=i as int32;const parent=d.rows.Get(at).parent;
         if(d.Chosen(at) || (parent>=0 && map.Get(parent)>=0)){
             var p:int32= -1;if(!d.Chosen(at)){p=map.Get(parent);}
             map.Push(rows.Len());
+            ids.Push(d.rows.Get(at).uid);
             rows.Push(Patch(d.lines.Get(at+1),1,2,ToString(p)));
         }else{map.Push(-1);}
     }
-    const text="BECANVAS2\t{w}\t{h}\t0\t{d.background}\t{d.uidFloor}\n"+rows.Join("\n");
+    const header="BECANVAS2\t{w}\t{h}\t0\t{d.background}\t{d.uidFloor}";
+    const data=refs.Copy(refs.Data(d.lines.Get(0)),ids,0,false);
+    const text=refs.WithData(header,data)+"\n"+rows.Join("\n");
     const reason=asset.Decode(text).error;
     if(reason!=""){Reject(d,reason);return "";}
     Reject(d,"");return text;
@@ -869,7 +910,7 @@ fn InsertBranches(d:Draft,text:string,parent:int32,single:bool)->bool{
         }else{p+=d.rows.Len();}
         out.Push(Patch(part.lines.Get(at+1),1,2,ToString(p)));
     }
-    if(!Extend(d,out,true)){return false;}
+    if(!ExtendCopied(d,out,part.lines.Get(0),false)){return false;}
     SelectCopies(d,roots,roots.Get(roots.Len()-1));return true;
 }
 

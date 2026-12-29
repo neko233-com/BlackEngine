@@ -9,7 +9,7 @@
 | Scene / Game | Scene 提供蓝色网格和矩形手柄。尺寸下拉框可切换横竖屏，修改尺寸属于可撤销的文档操作。Game 隐藏手柄并在当前画布测试点击，状态栏显示命中对象和 UID，不会执行工程脚本。 |
 | Hierarchy | 搜索名称、类型或文字，折叠分支。拖到行中间设为子级，放到行间排序。 |
 | Project | 左边是目录树，右边显示当前目录中的 UI 预制体和 PNG。可输入 `UI_ t:prefab` 或 `t:Texture2D`。双击预制体或按 Enter 打开源文件，通过左上角返回箭头回到上一份画布。 |
-| Inspector | 展开 Rect Transform 可修改 Pos X、Pos Y、Pos Z 和拉伸边距，按轴选择 Anchors Min、Max 和 Pivot。分组下的 `AutoRefComp` 按 UID 收集命名子节点，可点击定位或复制 Wang 引用代码。「添加组件」只列出当前对象支持的操作，并单独标明会创建子对象的选项。 |
+| Inspector | 展开 Rect Transform 可通过 Unity 风格 Anchor Presets 弹窗选择锚点与轴心，修改 Pos X、Pos Y、Pos Z 和拉伸边距，按轴选择 Anchors Min、Max 和 Pivot。All / Rect Transform / Component / AutoReferenceComp / Canvas 标签切换分组。可选默认启用的 `AutoReferenceComp` 用 `ar1|` 在 V2 表头持久化稳定 UID → 别名绑定，支持重建、增量收集、排序、同步名称、拖放分配、定位与复制 Wang 引用代码。「添加组件」只列出当前对象支持的操作，并单独标明会创建子对象的选项。 |
 
 顶部工具栏左侧显示当前文件和保存状态。中间的 Frame 可直接输入帧号，按 Enter 跳转或 Esc 取消。旁边的按钮可回到首帧、前后单步、播放或暂停，速度下拉框支持 0.25x、0.5x、1x 和 2x。单步固定前进或后退一帧，播放速度不修改文档。右侧依次为撤销、重做、重新载入、保存和关闭。悬停时底部显示操作提示。
 

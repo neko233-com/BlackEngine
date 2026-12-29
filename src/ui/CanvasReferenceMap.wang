@@ -1,0 +1,129 @@
+// V2 metadata is inert. No registry or project code runs during decoding.
+@Version("1")
+pub class Group {
+    owner:int64;automatic:bool;nameKeys:bool;ids:List<int64>;keys:List<string>;
+    pub fn Add(id:int64,key:string){self.ids.Push(id);self.keys.Push(key);}
+    pub fn Encode()->string{
+        var flags="0";if(self.automatic){flags="1";}
+        if(self.nameKeys){flags+="1";}else{flags+="0";}
+        const fields:List<string> = [ToString(self.owner),flags];
+        for j in 0..self.ids.Len(){
+            const i=j as int32;
+            fields.Push(ToString(self.ids.Get(i))+"="+Escape(self.keys.Get(i)));
+        }
+        return fields.Join(",");
+    }
+}
+pub fn New(owner:int64)->Group{return new Group{owner:owner,automatic:true,nameKeys:true,ids:List.New(),keys:List.New()};}
+fn Escape(key:string)->string{return key.Replace("%","%25").Replace("|","%7C").Replace(",","%2C");}
+pub fn KeyValid(key:string)->bool{
+    if(key=="" || key.Trim()!=key || key.Len()>112){return false;}
+    for c in key.AsBytes(){if(c<32 || c==127){return false;}}
+    return true;
+}
+fn Id(text:string)->int64{
+    if(text.Len()==0 || text.Len()>10 || (text.Len()>1 && text.StartsWith("0"))){return -1;}
+    var n:int64=0;
+    for c in text.AsBytes(){if(c<48 || c>57){return -1;}n=n*10+c-48;}
+    if(n>=2147483647){return -1;}
+    return n;
+}
+pub fn Data(header:string)->string{
+    const pos=header.IndexOf("\tar1|");
+    if(pos<0){return "";}
+    return header.Substr(pos+1,header.Len()-pos-1);
+}
+pub fn WithData(header:string,data:string)->string{
+    const pos=header.IndexOf("\tar1|");
+    var base=header;if(pos>=0){base=header.Substr(0,pos);}
+    if(data==""){return base;}
+    return base+"\t"+data;
+}
+fn Parse(raw:string)->Group{
+    const invalid=New(0);const fields=raw.Split(",");
+    if(fields.Len()<2 || fields.Len()>258 || raw.EndsWith(",")){return invalid;}
+    const id=Id(fields.Get(0));const flags=fields.Get(1);
+    if(id<=0 || !["00","01","10","11"].Contains(flags)){return invalid;}
+    const g=New(id);g.automatic=flags.StartsWith("1");g.nameKeys=flags.EndsWith("1");
+    const seen:Map<int64,bool> = Map.New();const used:Map<string,bool> = Map.New();
+    for j in 2..fields.Len(){
+        const part=fields.Get(j as int32);const eq=part.IndexOf("=");
+        if(eq<=0){return invalid;}
+        const target=Id(part.Substr(0,eq));
+        if(target<0 || target==id || (target>0 && seen.Has(target))){return invalid;}
+        const token=part.Substr(eq+1,part.Len()-eq-1);
+        const key=token.Replace("%2C",",").Replace("%7C","|").Replace("%25","%");
+        if(!KeyValid(key) || Escape(key)!=token || used.Has(key)){return invalid;}
+        used.Set(key,true);seen.Set(target,true);g.Add(target,key);
+    }
+    return g;
+}
+pub fn Valid(data:string,next:int64)->bool{
+    if(!data.StartsWith("ar1|") || data.EndsWith("|") || data.Len()>32768){return false;}
+    const rows=data.Split("|");if(rows.Len()<2 || rows.Len()>257){return false;}
+    const owners:Map<int64,bool> = Map.New();
+    for i in 1..rows.Len(){
+        const g=Parse(rows.Get(i as int32));
+        if(g.owner==0 || g.owner>=next || owners.Has(g.owner)){return false;}
+        owners.Set(g.owner,true);
+        for uid in g.ids{if(uid>=next){return false;}}
+    }
+    return true;
+}
+pub fn Read(data:string,owner:int64)->Group{
+    if(data!=""){
+        const prefix=ToString(owner)+",";
+        for row in data.Split("|"){if(row.StartsWith(prefix)){return Parse(row);}}
+    }
+    return New(owner);
+}
+pub fn Put(data:string,g:Group)->string{
+    const rows:List<string> = ["ar1"];const prefix=ToString(g.owner)+",";
+    if(data!=""){
+        for row in data.Split("|"){if(row!="ar1" && !row.StartsWith(prefix)){rows.Push(row);}}
+    }
+    rows.Push(g.Encode());return rows.Join("|");
+}
+// A cross-asset copy must not bind to a coincidental UID in the destination.
+pub fn Copy(data:string,ids:List<int64>,base:int64,local:bool)->string{
+    if(data==""){return "";}
+    const remap:Map<int64,int64> = Map.New();var at:int64=0;
+    for uid in ids{var next=uid;if(base>0){next=base+at;}remap.Set(uid,next);at+=1;}
+    const out:List<string> = ["ar1"];
+    for row in data.Split("|"){
+        if(row=="ar1"){continue;}
+        const g=Parse(row);
+        if(!remap.Has(g.owner)){continue;}
+        const dest=New(remap.Get(g.owner));dest.automatic=g.automatic;dest.nameKeys=g.nameKeys;
+        for i in 0..g.ids.Len(){
+            const target=g.ids.Get(i as int32);
+            var fallback:int64=0;if(local){fallback=target;}
+            dest.Add(remap.GetOr(target,fallback),g.keys.Get(i as int32));
+        }
+        out.Push(dest.Encode());
+    }
+    if(out.Len()==1){return "";}
+    return out.Join("|");
+}
+pub fn Join(data:string,extra:string)->string{
+    if(extra==""){return data;}if(data==""){return extra;}
+    return data+extra.Substr(3,extra.Len()-3);
+}
+
+// The editor and runtime reserve the same aliases, including the names of
+// unassigned slots. Name collisions keep the target UID visible. Leave room
+// for the suffix even when a user alias already fills the key budget.
+pub fn Unique(g:Group,name:string,uid:int64)->string{
+    const id=ToString(uid);
+    var base="ref"+id;
+    if(g.nameKeys && KeyValid(name)){base=name;}
+    if(!g.keys.Contains(base)){return base;}
+    const suffix="_"+id;
+    for i in 0..(g.keys.Len()+1){
+        var tail=suffix;if(i>0){tail+="_"+ToString(i);}
+        const length=Math.Imin(base.Len(),112-tail.Len()) as int32;
+        const key=base.Substr(0,length)+tail;
+        if(!g.keys.Contains(key)){return key;}
+    }
+    return "";
+}
