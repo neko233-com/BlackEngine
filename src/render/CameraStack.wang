@@ -33,15 +33,81 @@ pub class StackEntry {
     scale: bool;            // true: fit source into Viewport (int nearest); false: 1:1 crop
     shot: vcam.Shot;        // optional VirtualCamera wiring
     has_shot: bool;
+    // Renderers and the stack share the same source and destination pixels.
+    source_owner: Rc<image.Image>;
+    target_owner: Rc<image.Image>;
+
+    fn SetTarget(target: image.Image) {
+        const owner = Rc.New(target);
+        self.target = owner.Get();
+        self.target_owner = owner.Clone();
+        self.has_target = true;
+    }
+
+    fn ClearTarget() {
+        self.has_target = false;
+    }
+}
+
+class EntryPin {
+    entry: Rc<StackEntry>;
 }
 
 pub class CameraStack {
+    pins: List<EntryPin>;
     name: string;
     entries: List<StackEntry>;
+
+    fn Add(e: StackEntry) -> string {
+        if (self.entries.Len() >= 4) {
+            return "camera_stack: camera stack supports 1..4 entries, got " + ToString(self.entries.Len() + 1);
+        }
+        const pin = new EntryPin { entry: Rc.New(e) };
+        const entry = pin.entry.Get();
+        entry.order = self.entries.Len();
+        self.entries.Push(entry);
+        self.pins.Push(pin);
+        return "";
+    }
 }
 
 pub class StackScratch {
     order: List<int64>;     // reused across frames, max 4 entries
+
+    fn PrepareOrder(s: CameraStack) {
+        const sc = self.order;
+        while (sc.Len() > 0) {
+            sc.Remove(sc.Len() - 1);
+        }
+        var i: int64 = 0;
+        while (i < s.entries.Len()) {
+            const e = s.entries.Get(i as int32);
+            if (e.enabled) {
+                sc.Push(i);
+            }
+            i += 1;
+        }
+
+        // Stable insertion sort: priority ascending, registration order breaks ties.
+        i = 1;
+        while (i < sc.Len()) {
+            const idx = sc.Get(i as int32);
+            const cur = s.entries.Get(idx as int32);
+            var j = i - 1;
+            var moved = true;
+            while (j >= 0 && moved) {
+                const other = s.entries.Get(sc.Get(j as int32) as int32);
+                if (other.priority > cur.priority || (other.priority == cur.priority && other.order > cur.order)) {
+                    sc.Set((j + 1) as int32, sc.Get(j as int32));
+                    j -= 1;
+                } else {
+                    moved = false;
+                }
+            }
+            sc.Set((j + 1) as int32, idx);
+            i += 1;
+        }
+    }
 }
 
 pub class PixelRect {
@@ -71,7 +137,7 @@ pub class ResolveStats {
 // ---------------------------------------------------------------------------
 
 pub fn StackNew(name: string) -> CameraStack {
-    return new CameraStack { name: name, entries: List.New() };
+    return new CameraStack { name: name, entries: List.New(), pins: List.New() };
 }
 
 pub fn StackScratchNew() -> StackScratch {
@@ -87,18 +153,21 @@ pub fn ViewportQuad(x: float64, y: float64, w: float64, h: float64) -> bmath.Rec
 }
 
 pub fn EntryNew(id: int64, name: string, priority: int64, source: image.Image, vp: bmath.Rect, clear: string, clear_color: int64) -> StackEntry {
+    const owner = Rc.New(source);
     return new StackEntry {
         id: id,
         name: name,
         priority: priority,
         enabled: true,
-        viewport: vp,
+        viewport: ViewportQuad(vp.x, vp.y, vp.w, vp.h),
         clear: clear,
         clear_color: clear_color,
         order: -1,
-        source: source,
+        source: owner.Get(),
+        source_owner: owner.Clone(),
         has_target: false,
-        target: source,
+        target: owner.Get(),
+        target_owner: owner.Clone(),
         scale: true,
         shot: vcam.VcamShot(vcam.VcamNew(-1, "none")),
         has_shot: false,
@@ -106,12 +175,11 @@ pub fn EntryNew(id: int64, name: string, priority: int64, source: image.Image, v
 }
 
 pub fn EntrySetTarget(e: StackEntry, target: image.Image) {
-    e.target = target;
-    e.has_target = true;
+    e.SetTarget(target);
 }
 
 pub fn EntryClearTarget(e: StackEntry) {
-    e.has_target = false;
+    e.ClearTarget();
 }
 
 // Minimal bridge: take identity/enabled/priority/shot from an existing
@@ -132,12 +200,7 @@ pub fn EntryCamera(e: StackEntry) -> scene.Camera {
 }
 
 pub fn StackAdd(s: CameraStack, e: StackEntry) -> string {
-    if (s.entries.Len() >= 4) {
-        return "camera_stack: camera stack supports 1..4 entries, got " + ToString(s.entries.Len() + 1);
-    }
-    e.order = s.entries.Len();
-    s.entries.Push(e);
-    return "";
+    return s.Add(e);
 }
 
 // ---------------------------------------------------------------------------
@@ -266,41 +329,10 @@ pub fn StackResolve(scratch: StackScratch, s: CameraStack, main: image.Image) ->
         return st;
     }
 
+    scratch.PrepareOrder(s);
     const sc = scratch.order;
-    while (sc.Len() > 0) {
-        sc.Remove(sc.Len() - 1);
-    }
+    st.enabled = sc.Len();
     var i: int64 = 0;
-    while (i < s.entries.Len()) {
-        const e = s.entries.Get(i as int32);
-        if (e.enabled) {
-            sc.Push(i);
-            st.enabled += 1;
-        }
-        i += 1;
-    }
-
-    // Stable insertion sort: priority ascending, registration order breaks ties.
-    i = 1;
-    while (i < sc.Len()) {
-        const idx = sc.Get(i as int32);
-        const cur = s.entries.Get(idx as int32);
-        var j = i - 1;
-        var moved = true;
-        while (j >= 0 && moved) {
-            const other = s.entries.Get(sc.Get(j as int32) as int32);
-            if (other.priority > cur.priority || (other.priority == cur.priority && other.order > cur.order)) {
-                sc.Set((j + 1) as int32, sc.Get(j as int32));
-                j -= 1;
-            } else {
-                moved = false;
-            }
-        }
-        sc.Set((j + 1) as int32, idx);
-        i += 1;
-    }
-
-    i = 0;
     while (i < sc.Len()) {
         const e = s.entries.Get(sc.Get(i as int32) as int32);
         var dst = main;
