@@ -124,6 +124,8 @@ pub fn mat4_dir(m: Mat4, p: Vec3) -> Vec3
 
 ### 4.2 `core/Scene.wang`
 
+Scene and texture declarations below list caller-facing fields. Use the texture factories, MatTextured, EntityNew, SceneNew and SceneAdd to retain shared resources. A direct literal must also initialize the internal ownership fields Texture.pin, Material.pin, Entity.assets or Scene.pins. Mesh literals retain their original layout.
+
 ```wang
 pub class Transform { position: Vec3; rotation: Vec3; scale: Vec3; }
 pub class Mesh { positions: List<float64>; normals: List<float64>; uvs: List<float64>; indices: List<int64>; }
