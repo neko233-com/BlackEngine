@@ -305,6 +305,8 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 | 6 | DateTimePicker，日期和时间 |
 | 7 / 8 | DatePicker / TimePicker，分别只显示日期或时间 |
 | 9 / 0 | Toggle 开关 / Slider 滑条 |
+| - / = | ProgressBar 进度条 / HealthBar 血条 |
+| [ | RectMask2D 矩形遮罩 |
 
 新对象选中后，下一次创建会以它为父级。未选中时优先使用启用的 Canvas，找不到时建在根层级。父级有自转等不兼容变换时，编辑器会提示并改用根层级。一次 Ctrl+Z 撤销整次创建，Ctrl+Y 重做，Ctrl+S 写入场景。
 
@@ -319,6 +321,42 @@ Ctrl 可以在拖动中按下或松开，最后一次释放鼠标时的状态决
 在 Game 内普通左击控件进行交互，Ctrl+右键仍用于选中。日历按系统语言显示简中、繁中或英语。左右单箭头切月，双箭头切年，Page Up / Page Down 切月，上下键调整分钟。Enter 确认，Esc 或点击面板外取消。日期以本地公历、24 小时制显示，首次打开时使用本机时间。静态预览中的试填值不写回场景。
 
 在运行时用 `session.objects.Spawn("Start","DateTimePicker",0)` 创建，调用 `session.objects.Get(handle).SetValue(202402281530)` 初始化。用户确认后，下一次玩法采样用 `Value()` 读取 `YYYYMMDDhhmm`。Toggle 为 0 或 1，Slider 为 0 到 100，点击轨道设值。暂停时输入会等待单步或继续播放。
+
+### 手工拼装 UI 预制体
+
+打开项目的 `.canvas` 文件，进入空间 UI 设计器。旧画布先启用稳定 ID。用 **容器** 建层级，勾选 **添加为子元素** 后添加图片、按钮、血条或 3D 模型。拖动层级手柄排序，按住 Ctrl 拖到目标层重新设置父级。移动整个分支时保留 UID 和画布位置。
+
+点击右侧 **RectTransform** 或左下 **Prefab**。4 × 4 矩阵的前三列和前三行分别表示左中右、上中下，最后一列和最后一行表示水平、垂直拉伸。**对齐** 把图层贴到所选位置，**仅锚点** 保留当前矩形并改变后续缩放行为，**轴心** 设置独立参考点。位置和尺寸框显示父级局部像素。拖动和吸附后，保存的是锚点相对位置与尺寸增量。普通容器允许子层越界，切换 **RectMask2D** 后，绘制和点击都会限制在遮罩内。
+
+- 用 Ctrl+C 复制选中分支，用 Ctrl+V 在当前或其他画布中粘贴。也可填写 1 至 48 位英文字母、数字、下划线或短横线，再点 **保存新预制体**，创建 `assets/名称.prefab.canvas`。同名文件会保留。
+- 输入已有名称，点 **实例化**。每次生成独立副本和新 UID，支持整次撤销。后续编辑源文件不会自动覆盖副本。
+- **图片** 接受项目内的 PNG，**3D 模型** 接受 OBJ 或 GLB。在路径框输入以 `assets/` 开头的相对路径。设计器对 GLB 预览首个网格，按元素颜色着色。资源引用随预制体保留，跨项目使用时需要提供对应资源。
+- 运行时以 `CanvasAddElement` 创建 `ModelView` 并调用 `sys.BindModel(id,view)`。用 `view.Orbit(yaw,pitch,distance)` 控制相机，直接修改模型或相机后调用 `view.Invalidate()`。软件画布和世界画布共用这一接口。旧版 Windows WGL 画布不支持贴图批次。
+
+### 进度条和血条
+
+按 Shift + - 创建进度条，按 Shift + = 创建血条。两者只显示数值，普通点击会传给下层控件，Ctrl + 右键仍可选中。空间 UI 设计器可在 BECANVAS2 画布里添加这两种元素，调整颜色、大小和百分比。
+
+运行时可调用 `session.objects.Spawn("Loading","ProgressBar",0)`，再对对象调用 `SetValue(72)` 显示 72%。血条默认满血，剩余 25% 及以下变红。需要自定义上限、护盾或受伤残影时，在玩法文件顶部导入 `import "ui/ProgressBar.wang" as progress;`，保留每个角色的 `progress.Bar` 状态。
+
+```wang
+let id=session.objects.Spawn("HP","HealthBar",0);
+let hp=session.objects.Get(id);
+hp.Rect(420,24);
+hp.Color(0x36cf91);
+let bar=progress.New(true);
+bar.segments=10;
+bar.gap=3;
+bar.warning=20;
+bar.Set(840,1000);
+bar.Set(580,1000);
+bar.SetShield(120);
+hp.Label(bar.Encode());
+```
+
+这里显示 580 点生命、120 点护盾和延伸到 840 的受伤残影。固定 tick 内调用 `bar.Step(8)` 让残影每次减少 8 点。数值或样式变化后再用 `hp.Label(bar.Encode())` 发布。调用 `hp.SetValue(n)` 会恢复简单百分比模式。
+
+`direction` 为 0、1、2、3 时分别向右、左、上、下填充。`segments` 支持 1 至 64 段，`gap` 的单位是输出像素。`track`、`damage`、`armor`、`danger` 分别控制底色、残影、护盾和警戒色。护盾只占用剩余空间。大量血条可用 CanvasSystem 的 `CanvasAddElement` 创建，以元素的 `bar` 索引访问 `sys.bars`，直接更新数值，复用批绘制缓冲区。修改缓存世界画布的样式字段后调用 `surface.MarkDirty()`。
 
 ### 贴图生成器
 

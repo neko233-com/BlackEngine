@@ -62,7 +62,7 @@ function Publish-SpineLibrary([string]$From,[string]$To,[string[]]$Files){
     Assert-BeRuntimePath $To
     $previous=$false;$version='';$legacy=@{}
     if([IO.Directory]::Exists($To)){
-        $entries=@(Get-ChildItem -LiteralPath $To -Force)
+        $entries=@(Get-ChildItem -LiteralPath $To -Force -Recurse)
         $versions=[ordered]@{}
         foreach($line in Get-Content -LiteralPath "$engine/tools/source/spine2d-previous.lock"){
             $id,$sha,$file=$line.Split(' ')
@@ -71,7 +71,8 @@ function Publish-SpineLibrary([string]$From,[string]$To,[string[]]$Files){
         }
         foreach($id in $versions.Keys){
             $candidate=$versions[$id]
-            if($entries.Count -ne $candidate.Count){continue}
+            $dirs=if($id -ceq '0.4.13'){4}else{0}
+            if($entries.Count -ne $candidate.Count+$dirs -or @($entries.Where({$_.PSIsContainer})).Count -ne $dirs){continue}
             $previous=$true
             foreach($name in $candidate.Keys){
                 if(![IO.File]::Exists("$To/$name")){$previous=$false;break}
@@ -146,7 +147,7 @@ if([IO.File]::Exists($selection)){
     $state=$old|ConvertFrom-Json -AsHashtable -DateKind String
     if($state.format -cne 'be.spine-scene/1'){throw 'Preserved unrecognized spine.scene.json'}
 }
-$pos=0;$first='';$name='';$atlasFile='';$skeletonFile='';$details=$false
+$pos=0;$equipmentFile='';$first='';$name='';$atlasFile='';$skeletonFile='';$details=$false
 $play=[ordered]@{}
 if($Action -in 'import','select','render'){
     if(!$Options.Count){throw 'Missing source, selection name or render output'}
@@ -169,6 +170,14 @@ while($pos -lt $Options.Count){
         '--runtime' {
             if($Action -ne 'import' -or $v -cnotin 'portable','wang'){throw 'Use --runtime wang. Official runtimes are only used in tests.'}
             $play.runtime='wang'
+        }
+        '--equipment' {
+            if($Action -notin 'preview','render'){throw 'Equipment requires preview or render'}
+            $equipmentFile=(Checked-Input $v 64KB).FullName
+        }
+        '--skinning' {
+            if($v -cnotin 'gpu','cpu'){throw 'Use --skinning cpu|gpu'}
+            $play.skinning=$v
         }
         '--physics' {
             if($v -cnotin 'on','off'){throw 'Use --physics on|off'}
@@ -247,9 +256,11 @@ try{
     }
     if($Action -in 'import','select'){
         $code=[IO.Directory]::CreateDirectory("$($run.FullName)/source").FullName
-        $files=@('Runtime.wang')
-        $body=[IO.File]::ReadAllText("$engine/src/lib/spine/Runtime.wang").Replace('import spine2d;','import "sdk/src/Spine.wang" as spine2d;')
-        [IO.File]::WriteAllText("$code/Runtime.wang",$body)
+        $files=@('Runtime.wang','Equipment.wang')
+        foreach($file in $files){
+            $body=[IO.File]::ReadAllText("$engine/src/lib/spine/$file").Replace('import spine2d;','import "sdk/src/Spine.wang" as spine2d;')
+            [IO.File]::WriteAllText("$code/$file",$body)
+        }
         foreach($line in Get-Content -LiteralPath "$engine/tools/source/spine2d.lock"){
             if($line -cnotmatch '^([a-f0-9]{64})  (src/(?:[a-z0-9]+/)?[a-zA-Z0-9]+\.wang|LICENSE-Spine-Runtimes\.txt|wang\.toml)$'){throw 'Invalid SDK inventory'}
             $hash=$Matches[1];$file=$Matches[2]
@@ -282,11 +293,33 @@ try{
             $output=$ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($first)
             if([IO.Path]::Exists($output) -or [IO.Path]::GetExtension($output) -ine '.png'){throw 'Choose a new PNG output path'}
         }
+        $hostArgs=@()
+        if($equipmentFile){
+            $raw=[IO.File]::ReadAllText($equipmentFile)
+            $items=ConvertFrom-Json -InputObject $raw -AsHashtable -DateKind String -NoEnumerate
+            if($items -isnot [array] -or $items.Length -lt 1 -or $items.Length -gt 256){throw 'Invalid equipment array'}
+            $copied=[Collections.Generic.HashSet[string]]::new()
+            $bytes=0L
+            foreach($item in $items){
+                $name=$item.file
+                if($name -isnot [string]){throw 'Expected a PNG file'}
+                if(!$copied.Add($name)){continue}
+                $source=Page-Path (Split-Path $equipmentFile) $name
+                $f=Checked-Input $source 64MB
+                $bytes+=$f.Length
+                if($bytes -gt 128MB -or $copied.Count -gt 32){throw 'Equipment atlas too large'}
+                $dest=Page-Path "$work/equipment" $name
+                $null=[IO.Directory]::CreateDirectory((Split-Path $dest))
+                [IO.File]::Copy($f.FullName,$dest)
+            }
+            [IO.File]::WriteAllText("$work/equipment.json",$raw)
+            $hostArgs=@('--equipment')
+        }
         Push-Location "$engine/editor"
         try{$hostBin=Invoke-BeBuildBin -Wang $wang -Root "$engine/editor" -Entry src/SpineHost.wang -OutDir "$store/build/spine-stage" -LockedEditor -RequireOwnership -ExtraArgs @('--backend','native','--no-plugins') -TimeoutSeconds 300 -SlotWaitSeconds 30}
         finally{Pop-Location}
         Push-Location $work
-        try{$lines=@(Invoke-BeProcess $hostBin.Exe.FullName @() 28800 -EditorShell -SlotWaitSeconds 30 |Where-Object {$_ -clike '{*'})}
+        try{$lines=@(Invoke-BeProcess $hostBin.Exe.FullName $hostArgs 28800 -EditorShell -SlotWaitSeconds 30 |Where-Object {$_ -clike '{*'})}
         finally{Pop-Location}
         if($lines.Count -ne 1){throw 'Missing Spine GPU report'}
         $report.gpu=$lines[0]|ConvertFrom-Json -AsHashtable

@@ -30,7 +30,13 @@ pub class DrawBatch {
     additive: bool;
 }
 
+// Straight RGBA8. The canvas can bind an imported picture or a live
+// render target. Keep the source rectangle independent of its scissor.
+pub class Picture {w:int64;h:int64;rgba:bytes;}
+pub class PicturePin {owner:Rc<Picture>;}
 class Quad {
+    picture:int32;left:int64;top:int64;width:int64;height:int64;
+    source_id:int64;revision:int64;
     x: float64;
     y: float64;
     w: float64;
@@ -59,6 +65,10 @@ class BatchStorage {
 }
 
 pub class BatchBuilder {
+    spine_views:int64;
+    retaining:bool;cursor:int32;picture_cursor:int32;regroup:bool;
+    quad_writes:int64;quad_reuses:int64;run_rebuilds:int64;
+    pictures:List<PicturePin>;
     storage: Rc<BatchStorage>;
     verts: List<UiVertex>;
     batches: List<DrawBatch>;
@@ -104,7 +114,9 @@ pub class BatchBuilder {
     // Public lists contain only the current frame. Their elements are borrowed
     // from independent high-water pools and may change after the next begin.
     fn Begin() {
-        self.verts.Clear();
+        self.spine_views=0;
+        self.retaining=false;self.quad_writes=0;self.quad_reuses=0;
+        self.pictures.Clear();self.verts.Clear();
         self.batches.Clear();
         self.quads.Clear();
         self.dirty = true;
@@ -113,34 +125,103 @@ pub class BatchBuilder {
         self.text_calls = 0;
     }
 
-    fn PushVert(x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
-        let index = self.verts.Len();
+    // A canvas walks the same painter stream each frame. Overwrite changed
+    // slots, keep stable slots and trim any old tail only after traversal.
+    // Standalone BatchBegin keeps its immediate-mode clear semantics.
+    pub fn BeginRetained(){
+        self.regroup=self.dirty || self.rebuilds==0;
+        self.retaining=true;self.cursor=0;self.picture_cursor=0;
+        self.spine_views=0;self.quad_writes=0;self.quad_reuses=0;
+        self.dirty=true;self.raster_pending=false;
+    }
+
+    // The canvas has checked the element's layout, style and source.
+    // Never skip across a moved range, a foreign frame or a changed run.
+    pub fn ReuseRange(frame:int64,first:int32,count:int32)->bool{
+        if(!self.retaining || self.regroup || frame!=self.rebuilds || first!=self.cursor ||
+           count<0 || count>self.quads.Len()-first){return false;}
+        self.cursor+=count;self.quad_reuses+=count;return true;
+    }
+
+    fn WriteVert(index:int32,x: float64, y: float64, u: float64, v: float64, color: int64, alpha: int64) {
         if (index == self.vertex_pool.Len()) {
             self.vertex_pool.Push(new UiVertex { x: x, y: y, u: u, v: v, color: color, alpha: alpha });
         }
         let p = self.storage.Get().vertex_pool.Get(index as int32);
         p.x = x; p.y = y; p.u = u; p.v = v; p.color = color; p.alpha = alpha;
-        self.verts.Push(p);
+        if(index==self.verts.Len()){self.verts.Push(p);}
     }
 
     fn Submit(x: float64, y: float64, w: float64, h: float64,
               color: int64, atlas_id: int64, alpha: int64, additive: bool, glyph: int64) {
-        let index = self.quads.Len();
+        var index = self.quads.Len();
+        if(self.retaining){
+            index=self.cursor;self.cursor+=1;
+            if(index<self.quads.Len()){
+                let old=self.quads.Get(index);
+                if(old.atlas_id!=atlas_id || old.additive!=additive || (old.glyph>=0)!=(glyph>=0)){
+                    self.regroup=true;
+                }else if(atlas_id>= -1 && old.picture<0 && old.x==x && old.y==y && old.w==w && old.h==h &&
+                         old.color==color && old.alpha==alpha && old.glyph==glyph){
+                    self.quad_reuses+=1;return;
+                }
+            }else{self.regroup=true;}
+        }
+        self.quad_writes+=1;
         if (index == self.quad_pool.Len()) {
-            self.quad_pool.Push(new Quad { x: x, y: y, w: w, h: h, color: color,
+            self.quad_pool.Push(new Quad { source_id: -1,revision:0,picture: -1,left:0,top:0,width:0,height:0,x: x, y: y, w: w, h: h, color: color,
                 atlas_id: atlas_id, glyph: glyph, alpha: alpha, additive: additive });
         }
         let q = self.storage.Get().quad_pool.Get(index as int32);
+        q.picture= -1;q.source_id= -1;q.revision+=1;
         q.x = x; q.y = y; q.w = w; q.h = h; q.color = color;
         q.atlas_id = atlas_id; q.glyph = glyph; q.alpha = alpha; q.additive = additive;
         let x1 = x + w;
         let y1 = y + h;
-        self.PushVert(x, y, 0.0, 0.0, color, alpha);
-        self.PushVert(x1, y, 1.0, 0.0, color, alpha);
-        self.PushVert(x1, y1, 1.0, 1.0, color, alpha);
-        self.PushVert(x, y1, 0.0, 1.0, color, alpha);
-        self.quads.Push(q);
+        let first=index*4;
+        self.WriteVert(first,x, y, 0.0, 0.0, color, alpha);
+        self.WriteVert(first+1,x1, y, 1.0, 0.0, color, alpha);
+        self.WriteVert(first+2,x1, y1, 1.0, 1.0, color, alpha);
+        self.WriteVert(first+3,x, y1, 0.0, 1.0, color, alpha);
+        if(index==self.quads.Len()){self.quads.Push(q);}
         self.dirty = true;
+    }
+
+    pub fn PictureQuad(binding:PicturePin,x:int64,y:int64,w:int64,h:int64,l:int64,t:int64,r:int64,b:int64)->bool{
+        return self.ElementPicture(-1,binding,x,y,w,h,l,t,r,b);
+    }
+
+    pub fn ElementPicture(sourceId:int64,binding:PicturePin,x:int64,y:int64,w:int64,h:int64,l:int64,t:int64,r:int64,b:int64)->bool{
+        let source=binding.owner.Get();
+        if(source.w<=0 || source.h<=0 || source.w>8192 || source.h>8192 ||
+           source.rgba.Len()!=source.w*source.h*4 || w<=0 || h<=0 ||
+           w>100000000 || h>100000000 || x< -100000000 || y< -100000000 ||
+           x>100000000 || y>100000000){return false;}
+        let left=Math.Imax(l,x);let top=Math.Imax(t,y);
+        let right=Math.Imin(r,x+w);let bottom=Math.Imin(b,y+h);
+        if(right<=left || bottom<=top){return true;}
+        var index=self.pictures.Len();var slot=self.quads.Len();
+        if(self.retaining){index=self.picture_cursor;self.picture_cursor+=1;slot=self.cursor;}
+        if(index==self.pictures.Len()){self.pictures.Push(new PicturePin{owner:binding.owner.Clone()});}
+        else{self.pictures.Get(index).owner=binding.owner.Clone();}
+        if(slot<self.quads.Len()){
+            let old=self.quads.Get(slot);
+            if(old.picture==index && old.left==x && old.top==y && old.width==w && old.height==h &&
+                old.x==left as float64 && old.y==top as float64 && old.w==(right-left) as float64 &&
+                old.h==(bottom-top) as float64){
+                old.source_id=sourceId;self.cursor+=1;self.quad_reuses+=1;return true;
+            }
+        }
+        self.Submit(left as float64,top as float64,(right-left) as float64,(bottom-top) as float64,
+            0xffffff,-2-index,255,false,-1);
+        let q=self.quads.Get(slot);
+        q.picture=index;q.source_id=sourceId;q.left=x;q.top=y;q.width=w;q.height=h;
+        let first=slot*4;
+        for i in 0..4{
+            let v=self.verts.Get(first+(i as int32));
+            v.u=(v.x-(x as float64))/(w as float64);v.v=(v.y-(y as float64))/(h as float64);
+        }
+        return true;
     }
 
     // Prepare draw runs without touching a render target. Repeated calls return
@@ -152,6 +233,22 @@ pub class BatchBuilder {
         if (!self.dirty) {
             return self.batches.Len();
         }
+        if(self.retaining){
+            self.retaining=false;
+            while(self.pictures.Len()>self.picture_cursor){self.pictures.Pop();}
+            if(self.cursor<self.quads.Len()){
+                self.regroup=true;
+                while(self.quads.Len()>self.cursor){self.quads.Pop();}
+                while(self.verts.Len()>self.cursor*4){self.verts.Pop();}
+            }
+            // The public rebuild counter records prepared frames. A frame
+            // still needs repainting even when all grouping keys survived.
+            if(!self.regroup){
+                self.dirty=false;self.raster_pending=self.cursor>0;self.rebuilds+=1;
+                return self.batches.Len();
+            }
+        }
+        self.run_rebuilds+=1;
         self.batches.Clear();
         self.geom_calls = 0;
         self.text_calls = 0;
@@ -202,7 +299,8 @@ pub class BatchBuilder {
 
 pub fn BatchNew() -> BatchBuilder {
     let pools=new BatchStorage {vertex_pool:List.New(),quad_pool:List.New(),batch_pool:List.New()};
-    return new BatchBuilder { storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
+    return new BatchBuilder { retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
+        spine_views:0,pictures:List.New(),storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: text.GlyphAtlasNew(), geom_calls: 0, text_calls: 0,
         vertex_pool: pools.vertex_pool, quad_pool: pools.quad_pool, batch_pool: pools.batch_pool,
         sprite_pool: List.New(), sprite_index: Map.New(), sprite_hits: 0, sprite_misses: 0 };
@@ -229,6 +327,10 @@ pub fn BatchGlyphQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: fl
 
 // The destination is borrowed only for this replay. Never retain it in the
 // builder's high-water pools, which outlive individual render targets.
+fn Sample(at:int64,src:int64,dst:int64)->int64{
+    if(src==dst){return at*256;}
+    return Math.Imax(0,Math.Imin((src-1)*256,((2*at+1)*src*128+dst/2)/dst-128));
+}
 class RasterPass {
     img: image.Image;
 
@@ -360,8 +462,42 @@ class RasterPass {
         }
     }
 
+    fn Picture(q:Quad,p:Picture){
+        let l=Math.Imax(0,q.x as int64);let t=Math.Imax(0,q.y as int64);
+        let r=Math.Imin(self.img.w,(q.x+q.w) as int64);let b=Math.Imin(self.img.h,(q.y+q.h) as int64);
+        let data=p.rgba;
+        // Bilinear sampling in premultiplied space avoids dark fringes on
+        // transparent artwork. The full layout rect anchors the filter.
+        let rgb=self.img.rgb;
+        for y in t..b{
+            let v=Sample(y-q.top,p.h,q.height);let dy=v%256;
+            let row=v/256*p.w;let next=Math.Imin(p.h-1,v/256+1)*p.w;
+            for x in l..r{
+                let u=Sample(x-q.left,p.w,q.width);let dx=u%256;
+                let col=u/256;let other=Math.Imin(p.w-1,col+1);
+                let tl=((row+col)*4) as int32;
+                if(dx==0 && dy==0){
+                    let alpha=data[tl+3];if(alpha==0){continue;}
+                    if(alpha==255){image.Plot(self.img,x,y,data[tl],data[tl+1],data[tl+2]);}
+                    else{image.Blend(self.img,x,y,data[tl],data[tl+1],data[tl+2],alpha);}
+                    continue;
+                }
+                let tr=((row+other)*4) as int32;let bl=((next+col)*4) as int32;let br=((next+other)*4) as int32;
+                let a=(256-dx)*(256-dy)*data[tl+3];let c=(256-dx)*dy*data[bl+3];
+                let b0=dx*(256-dy)*data[tr+3];let d=dx*dy*data[br+3];let sum=a+b0+c+d;
+                if(sum==0){continue;}
+                let index=((y*self.img.w+x)*3) as int32;
+                for j in 0..3{
+                    let i=j as int32;
+                    let color=a*data[tl+i]+b0*data[tr+i]+c*data[bl+i]+d*data[br+i];
+                    rgb.Set(index+i,(color+(16711680-sum)*rgb.Get(index+i)+8355840)/16711680);
+                }
+            }
+        }
+    }
     fn RasterQuad(b: BatchBuilder, q: Quad) {
-        if (q.glyph >= 0) {
+        if(q.picture>=0){self.Picture(q,b.pictures.Get(q.picture).owner.Get());}
+        else if (q.glyph >= 0) {
             self.RasterGlyph(b, q);
         } else {
             self.RasterSolid(q);
@@ -374,6 +510,7 @@ pub fn BatchPrepare(b: BatchBuilder) -> int64 { return b.Prepare(); }
 // Draw over the caller's destination even when geometry has not changed.
 // Only the active quads participate, regardless of the high-water pool size.
 pub fn BatchReplay(b: BatchBuilder, img: image.Image) -> int64 {
+    if(b.spine_views>0){return -1;}
     let calls = BatchPrepare(b);
     let pass = new RasterPass { img: img };
     let n = b.quads.Len();

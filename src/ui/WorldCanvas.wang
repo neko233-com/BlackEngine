@@ -15,9 +15,14 @@ pub class Surface {
     opacity:int64;alpha:List<int64>;hitAlpha:int64;
     buttonsOnly:bool;dirty:bool;ids:List<int64>;rects:List<m.Rect>;
 
+    // A pin is a projection hint only. Reuse the exact rectangle after
+    // checking that it still produces the current world transform.
+    pinX:int64;pinY:int64;pinW:int64;pinH:int64;pinDepth:float64;
     pub fn MarkDirty(){self.dirty=true;}
 
-    fn Place(x:float64,y:float64,z:float64,w:float64,h:float64){
+    fn Place(x:float64,y:float64,z:float64,w:float64,h:float64,
+             left:int64,top:int64,width:int64,height:int64,depth:float64){
+        self.pinX=left;self.pinY=top;self.pinW=width;self.pinH=height;self.pinDepth=depth;
         self.center.x=x;self.center.y=y;self.center.z=z;
         self.width=w;self.height=h;self.billboard=true;
     }
@@ -29,7 +34,7 @@ pub class Surface {
             let id=self.sys.order.Get(i);i+=1;
             let e=self.sys.elements.Get(id as int32);
             let r=e.draw_rect;
-            if(e.effect<0 && e.eff_visible && r.w>0.0 && r.h>0.0 && (!self.buttonsOnly || e.kind=="button")){
+            if(e.effect<0 && e.bar<0 && e.kind!="group" && e.kind!="SpineView" && e.eff_visible && r.w>0.0 && r.h>0.0 && (!self.buttonsOnly || e.kind=="button")){
                 let slot=self.ids.Len() as int32;
                 if(slot==self.rects.Len()){
                     self.rects.Push(new m.Rect{x:r.x,y:r.y,w:r.w,h:r.h});
@@ -51,13 +56,14 @@ class SurfacePin { owner:Rc<Surface>; }
 pub class Frame {
     target:Rc<image.Image>;pins:List<SurfacePin>;
     img:image.Image;view:bb.View;owners:List<int64>;surfaces:List<Surface>;
+    columns:List<int64>;submitted:Map<int64,bool>;
     base:int64;epoch:int64;pressedSurface:int64;pressedTarget:int64;error:string;
 
     // A serial plus a 22-bit texel index identifies the exact winning sample.
     // Serials advance only by the number of submitted planes, even on empty frames.
     fn Advance(){
         self.base+=self.surfaces.Len();
-        self.surfaces.Clear();
+        self.surfaces.Clear();self.submitted.Clear();
         self.pins.Clear();
         if(self.base>2000000000000){
             var i:int32=0;
@@ -85,11 +91,11 @@ pub class Frame {
         self.error="";return true;
     }
 
-    fn Pin(s:Surface,x:int64,y:int64,w:int64,h:int64,depth:float64)->bool {
+    fn Pin(s:Surface,x:int64,y:int64,w:int64,h:int64,depth:float64,apply:bool)->bool {
         let v=self.view;
         if(!(v.focal>0.0 && depth>=v.near && depth<=v.far) ||
            w<1 || h<1 || w>1000000 || h>1000000 || x< -1000000 || x>1000000 || y< -1000000 || y>1000000){
-            self.error="invalid screen rectangle or depth";return false;
+            if(apply){self.error="invalid screen rectangle or depth";}return false;
         }
         var scale=depth/v.focal;
         if(v.ortho){scale=1.0/v.focal;}
@@ -101,12 +107,87 @@ pub class Frame {
         let width=(w as float64)*scale;let height=(h as float64)*scale;
         if(!(Math.Abs(px)<=1000000.0 && Math.Abs(py)<=1000000.0 && Math.Abs(pz)<=1000000.0 &&
              width>0.0 && height>0.0 && width<=1000000.0 && height<=1000000.0)){
-            self.error="screen rectangle outside world range";return false;
+            if(apply){self.error="screen rectangle outside world range";}return false;
         }
-        s.Place(px,py,pz,width,height);self.error="";return true;
+        if(!apply){
+            return s.center.x==px && s.center.y==py && s.center.z==pz && s.width==width && s.height==height;
+        }
+        s.Place(px,py,pz,width,height,x,y,w,h,depth);self.error="";return true;
     }
 
     fn Invalid(why:string)->int64 {self.error=why;return -1;}
+
+    fn Ready(s:Surface,published:bool)->bool{
+        if(published || !(s.dirty || s.sys.layout_dirty || ui.CanvasDynamic(s.sys))){return true;}
+        if(Refresh(s)>=0){return true;}
+        // Failed submissions own no samples. Retire the slot so a repaired
+        // surface can be submitted again without advancing the frame.
+        self.error=s.sys.renderError;
+        if(self.error==""){self.error="world canvas render failed";}
+        self.submitted.Remove(s.id);self.surfaces.Pop();self.pins.Pop();return false;
+    }
+
+    fn Paint(s:Surface,ticket:int64,depth:float64,x:int64,y:int64,tx:int64,ty:int64)->bool{
+        let dst=self.img;let ix=(y*dst.w+x) as int32;
+        let old=dst.depth.Get(ix);
+        if(old!=1.0 && depth<=old){return false;}
+        if(s.radius!=0 && Corner(s,tx,ty)){return false;}
+        let src=s.texture;let pixel=ty*src.w+tx;let k=(pixel*3) as int32;
+        var coverage=s.opacity;
+        if(s.alpha.Len()>0){coverage=(coverage*image.ClampByte(s.alpha.Get(pixel as int32))+127)/255;}
+        if(coverage<=0){return false;}
+        let red=src.rgb.Get(k);let green=src.rgb.Get(k+1);let blue=src.rgb.Get(k+2);
+        if(s.colorKey>=0 && red*65536+green*256+blue==s.colorKey){return false;}
+        if(coverage==255){image.Plot(dst,x,y,red,green,blue);}
+        else{image.Blend(dst,x,y,red,green,blue,coverage);}
+        dst.StoreInverseDepth(ix,depth);
+        if(coverage>=s.hitAlpha){self.owners.Set(ix,ticket+pixel);}
+        return true;
+    }
+
+    // Pinned planes have constant depth. Keep the requested depth and
+    // integer pixel centers through clipping, including exact near/far
+    // boundaries and ties between overlapping camera-facing surfaces.
+    fn Pinned(s:Surface,ticket:int64,published:bool)->int64{
+        let l=Math.Imax(0,s.pinX);let t=Math.Imax(0,s.pinY);
+        let r=Math.Imin(self.img.w,s.pinX+s.pinW);let b=Math.Imin(self.img.h,s.pinY+s.pinH);
+        if(l>=r || t>=b){return 0;}
+        if(!self.Ready(s,published)){return -1;}
+        let depth=1.0/s.pinDepth;
+        let dst=self.img;let src=s.texture;let cols=self.columns;
+        // Reuse one source-column lookup per destination column across
+        // every row. Opaque panels never need a per-sample mask or blend.
+        while(cols.Len()<r){cols.Push(0);}
+        for x in l..r{cols.Set(x as int32,((x-s.pinX)*2+1)*src.w/(2*s.pinW));}
+        let colors=src.rgb;let rgb=dst.rgb;let depths=dst.depth;let owners=self.owners;
+        let hit=s.hitAlpha<=255;
+        // Depth 1.0 denotes an untouched target in the shared mesh buffer.
+        var stored=depth;if(depth==1.0){stored=1.0000000000000002;}
+        let opaque=s.radius==0 && s.colorKey<0 && s.opacity==255 && s.alpha.Len()==0;
+        var written:int64=0;
+        for y in t..b{
+            let ty=((y-s.pinY)*2+1)*src.h/(2*s.pinH);
+            if(opaque){
+                let row=ty*src.w;let start=y*dst.w;
+                for x in l..r{
+                    let ix=(start+x) as int32;
+                    let old=depths.Get(ix);
+                    if(old!=1.0 && depth<=old){continue;}
+                    let pixel=row+cols.Get(x as int32);let k=(pixel*3) as int32;
+                    let out=ix*3;
+                    rgb.Set(out,colors.Get(k));rgb.Set(out+1,colors.Get(k+1));rgb.Set(out+2,colors.Get(k+2));
+                    depths.Set(ix,stored);
+                    if(hit){owners.Set(ix,ticket+pixel);}
+                    written+=1;
+                }
+            }else{
+                for x in l..r{
+                    if(self.Paint(s,ticket,depth,x,y,cols.Get(x as int32),ty)){written+=1;}
+                }
+            }
+        }
+        return written;
+    }
 
     fn Project(s:Surface,published:bool)->int64 {
         self.error="";
@@ -121,13 +202,7 @@ pub class Frame {
            !(s.width>0.0 && s.height>0.0 && s.width<=1000000.0 && s.height<=1000000.0)){
             return self.Invalid("invalid surface or frame capacity");
         }
-        var i:int32=0;
-        while(i<self.surfaces.Len()){
-            if(self.surfaces.Get(i).id==s.id){return self.Invalid("duplicate surface id in frame");}
-            i+=1;
-        }
-        let rel=m.V3Sub(s.center,v.eye);
-        let cx=m.V3Dot(rel,v.right);let cy=m.V3Dot(rel,v.up);let cz=m.V3Dot(rel,v.forward);
+        if(self.submitted.Has(s.id)){return self.Invalid("duplicate surface id in frame");}
         var rx=1.0;var ry=0.0;var rz=0.0;
         var ux=0.0;var uy=1.0;var uz=0.0;
         if(!s.billboard){
@@ -143,14 +218,19 @@ pub class Frame {
         }
         let ticket=(self.base+self.surfaces.Len())*4194304;
         let pin=new SurfacePin{owner:Rc.New(s)};
-        self.pins.Push(pin);
+        self.pins.Push(pin);self.submitted.Set(s.id,true);
         self.surfaces.Push(pin.owner.Get());
         if(s.opacity==0){return 0;}
+        if(s.billboard && s.pinDepth>0.0 && self.Pin(s,s.pinX,s.pinY,s.pinW,s.pinH,s.pinDepth,false)){
+            return self.Pinned(s,ticket,published);
+        }
+        let rel=m.V3Sub(s.center,v.eye);
+        let cx=m.V3Dot(rel,v.right);let cy=m.V3Dot(rel,v.up);let cz=m.V3Dot(rel,v.forward);
         let fw=v.w as float64;let fh=v.h as float64;
         let ox=fw*0.5;let oy=fh*0.5;
         var left=fw;var top=fh;var rightEdge=0.0;var bottom=0.0;
         var minz=v.far+1.0;var maxz=0.0;
-        i=0;
+        var i:int32=0;
         while(i<4){
             var u= -0.5*s.width;var t=0.5*s.height;
             if(i%2==1){u+=s.width;}
@@ -172,8 +252,20 @@ pub class Frame {
         if(left>=rightEdge || top>=bottom){return 0;}
         let x0=m.Clampf(left,0.0,fw) as int64;let y0=m.Clampf(top,0.0,fh) as int64;
         let x1=m.Clampf(rightEdge+1.0,0.0,fw) as int64;let y1=m.Clampf(bottom+1.0,0.0,fh) as int64;
-        if(!published && (s.dirty || s.sys.layout_dirty || ui.CanvasDynamic(s.sys))){Refresh(s);}
-        let masked=s.alpha.Len()>0;
+        if(!self.Ready(s,published)){return -1;}
+        // Unpinned billboard edges may also be pixel aligned. Recover the
+        // integer edges once so camera roundoff cannot change the winning
+        // texel (or pointer target) at a half-pixel tie.
+        var sx:int64=0;var sy:int64=0;var sw:int64=0;var sh:int64=0;
+        if(s.billboard && left>= -1000001.0 && top>= -1000001.0 &&
+           rightEdge<=2000001.0 && bottom<=2000001.0){
+            let l=Math.Round(left);let t=Math.Round(top);
+            let r=Math.Round(rightEdge);let b=Math.Round(bottom);
+            if(r>l && b>t && Math.Abs(l-left)<0.000001 && Math.Abs(t-top)<0.000001 &&
+               Math.Abs(r-rightEdge)<0.000001 && Math.Abs(b-bottom)<0.000001){
+                sx=l as int64;sy=t as int64;sw=(r-l) as int64;sh=(b-t) as int64;
+            }
+        }
         // In orthographic mode the ray is parallel to forward. Only its
         // origin varies across pixels. Z still changes along a tilted plane.
         var projection=cz;var zx=rz;var zy=uz;
@@ -193,28 +285,14 @@ pub class Frame {
                     let z=cz+u*rz+t*uz;
                     let su=0.5+u/s.width;let sv=0.5-t/s.height;
                     if(z>=v.near && z<=v.far && su>=0.0 && su<1.0 && sv>=0.0 && sv<1.0){
-                        let ix=(y*v.w+x) as int32;let depth=1.0/z;
-                        let old=dst.depth.Get(ix);
-                        if(old==1.0 || depth>old){
-                            let fx=su*(src.w as float64);let fy=sv*(src.h as float64);
-                            let tx=fx as int64;let ty=fy as int64;
-                            if(s.radius==0 || !Corner(s,tx,ty)){
-                                let pixel=ty*src.w+tx;let k=(pixel*3) as int32;
-                                let red=src.rgb.Get(k);let green=src.rgb.Get(k+1);let blue=src.rgb.Get(k+2);
-                                if(s.colorKey<0 || red*65536+green*256+blue!=s.colorKey){
-                                    var coverage=s.opacity;
-                                    if(masked){coverage=(coverage*image.ClampByte(s.alpha.Get(pixel as int32))+127)/255;}
-                                    if(coverage>0){
-                                        if(coverage==255){image.Plot(dst,x,y,red,green,blue);}
-                                        else{image.Blend(dst,x,y,red,green,blue,coverage);}
-                                        if(depth==1.0){dst.depth.Set(ix,1.0000000000000002);}
-                                        else{dst.depth.Set(ix,depth);}
-                                        if(coverage>=s.hitAlpha){self.owners.Set(ix,ticket+pixel);}
-                                        written+=1;
-                                    }
-                                }
-                            }
+                        var tx:int64=0;var ty:int64=0;
+                        if(sw>0){
+                            tx=((x-sx)*2+1)*src.w/(2*sw);
+                            ty=((y-sy)*2+1)*src.h/(2*sh);
+                        }else{
+                            tx=(su*(src.w as float64)) as int64;ty=(sv*(src.h as float64)) as int64;
                         }
+                        if(self.Paint(s,ticket,1.0/z,x,y,tx,ty)){written+=1;}
                     }
                 }
                 x+=1;
@@ -253,7 +331,7 @@ pub fn Surface(id:int64,w:int64,h:int64)->Surface {
         center:m.V3(0.0,0.0,0.0),right:m.V3(1.0,0.0,0.0),up:m.V3(0.0,1.0,0.0),
         width:(w as float64)/100.0,height:(h as float64)/100.0,billboard:false,twoSided:false,
         radius:0,background:0x131c2b,colorKey: -1,opacity:255,alpha:List.New(),hitAlpha:1,
-        buttonsOnly:true,dirty:true,ids:List.New(),rects:List.New()};
+        pinX:0,pinY:0,pinW:0,pinH:0,pinDepth:0.0,buttonsOnly:true,dirty:true,ids:List.New(),rects:List.New()};
 }
 pub fn Frame(img:image.Image)->Frame {
     let owners:List<int64> = List.New();
@@ -261,7 +339,7 @@ pub fn Frame(img:image.Image)->Frame {
     var i:int64=0;
     while(i<img.w*img.h){owners.Push(0);i+=1;}
     let frame=new Frame{target:Rc.New(img),pins:List.New(),img:image.ImageNew(1,1),view:bb.View(),owners:owners,surfaces:List.New(),
-        base:1,epoch:0,pressedSurface: -1,pressedTarget: -1,error:""};
+        columns:List.New(),submitted:Map.New(),base:1,epoch:0,pressedSurface: -1,pressedTarget: -1,error:""};
     frame.img=frame.target.Get();
     return frame;
 }
@@ -279,7 +357,7 @@ pub fn BeginOrtho(f:Frame,cam:scene.Camera,verticalSize:float64)->bool {
 // Place a real, depth-tested plane at a target pixel rectangle. Camera axes
 // are frozen at begin. Reapply after moving the camera or changing the target.
 pub fn Pin(f:Frame,s:Surface,x:int64,y:int64,w:int64,h:int64,depth:float64)->bool {
-    return f.Pin(s,x,y,w,h,depth);
+    return f.Pin(s,x,y,w,h,depth,true);
 }
 
 // Redraw static UI only after content changes. Cache the clipped, ordered
@@ -288,6 +366,7 @@ pub fn Refresh(s:Surface)->int64 {
     let c=s.background;
     image.Clear(s.texture,c/65536,c/256%256,c%256);
     let calls=ui.CanvasRender(s.sys,s.texture);
+    if(calls<0 || s.sys.renderError!=""){s.MarkDirty();return -1;}
     Publish(s);
     return calls;
 }
@@ -312,7 +391,7 @@ pub fn Draw(f:Frame,s:Surface)->int64 {
 // Project an explicitly published texture, including live effects. The
 // caller advances and uploads animation before each desired snapshot.
 pub fn DrawPublished(f:Frame,s:Surface)->int64 {
-    if(s.dirty || s.sys.layout_dirty){return f.Invalid("publish a complete surface before projection");}
+    if(s.dirty || s.sys.layout_dirty || s.sys.paint_dirty){return f.Invalid("publish a complete surface before projection");}
     return f.Project(s,true);
 }
 fn Hit(f:Frame,p:event.Pointer)->Hit {

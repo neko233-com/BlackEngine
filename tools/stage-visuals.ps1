@@ -13,6 +13,7 @@ $builtin=[ordered]@{
     'Component.wang'='core/Component.wang'
     'core/Debug.wang'='core/Debug.wang'
     'game/SkillIndicator.wang'='game/SkillIndicator.wang'
+    'ui/ProgressBar.wang'='ui/ProgressBar.wang'
     'ui/DateTimePicker.wang'='ui/DateTimePicker.wang'
 }
 $importPattern='(?m)(?:^|(?<=;))\s*import\s+"([^"]+\.wang)"\s+as\s+\w+\s*;'

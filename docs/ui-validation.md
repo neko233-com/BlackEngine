@@ -1,8 +1,6 @@
 # UI 2D 验证：超长聊天 + RPG 战斗
 
-新增文件仅三处：`src/ui/UiValidationProbe.wang`、`tests/UiValidation.test.wang`、本文档。
-PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.wang` /
-`Widgets.wang` / `Batch.wang` / `CanvasSystem.wang`）只读，未改动；无 git 写操作。
+默认视觉验收输出两套 1920 × 1080 图。欧美卡通聊天界面和二次元战斗界面使用[现成 CC0 美术资源](../tests/fixtures/ui/README.md)及 OFL 字体。小尺寸逻辑测试保留位图字形回归，以便独立检查虚拟列表、事件、批次和可重放性。
 
 ## 1. 状态
 
@@ -11,13 +9,12 @@ PNG 仅落 `build/shots/ui-validation-*.png`。其他源码（含 `VirtualList.w
 | ChatProbe：10 万条确定性聊天 + 20 行驻留 | [implemented] | `wang test tests/UiValidation.test.wang -j 1` / `--native`，records=100000 resident=20 |
 | RpgBattleProbe：Button/Image/List/VirtualList | [implemented] | 同上，hp/mp/turn/cooldown/hits 数字 |
 | UiValidationProbe：双帧渲染 + 非黑 + 双跑 hash | [implemented] | 同上，双跑 hash 逐位相等；native 6/6、解释器 6/6 |
-| PNG 落盘 + 签名校验（解释器） | [implemented] | `wang run src/ui/UiValidationProbe.wang`，两张 PNG 签名/IHDR 校验通过 |
-| PNG 落盘（native AOT） | [implemented] | `ImageIo.SavePng` 改为平衡递归拼接（无 `List.Join`）；`tests/ImageIo.test.wang` VM 2/2、native 2/2，PNG 签名/可重复编码通过；`build/shots/image-io-aot.png` 656 B。PNG 回读解码见 `tests/PngLoad.test.wang`（VM 14/14、native 14/14，8-bit RGBA8 + RGB fallback） |
+| 图片输出 | 已实现 | 原生执行检查 PNG 签名和尺寸，见第 6 节 |
 | 真网络聊天（真实消息源 / 连接） | [planned] | 本探针用显式 seed 的确定性生成器，未接网络 |
-| 真 RPG 资源（真 sprite / 图集 / 音频） | [planned] | 头像与条用纯色 Image 代理，未加载外部资源；`ImageIo.LoadPng` 已可解码 8-bit RGBA8/RGB 等外部 PNG（`tests/PngLoad.test.wang` 14/14 双端），但本探针未接线外部资源加载 |
+| 角色和装备 | 已实现 | ValidationGallery 通过 CanvasSystem 合成 RGBA 插画、血条和 glTF 提灯 |
 | 触摸手势：tap / long-press / drag / pinch 缩放 / 双指旋转 | [implemented] | `wang test tests/Gesture.test.wang --quiet` 15/15；`--native --quiet` 15/15，0 unsupported |
 | 惯性（release 速度 / 橡皮筋回弹） | [implemented]（复用 ScrollView） | 由 `ScrollView.SvStep` 覆盖：释放保留速度、速度衰减与越界回弹；Gesture 状态机不重复实现惯性 |
-| 与 UI 框架接线（CanvasSystem / 主入口 / 输入） | 未验证 | 由整合者完成；本车道不碰这些文件 |
+| 输入 | 部分覆盖 | 功能测试使用模拟点击，验收图只检查渲染 |
 
 ## 2. 公开 API（PascalCase）
 
@@ -97,10 +94,7 @@ tick×3 后冷却归零可再次释放、未知 id 与未命中均被拒。
 - 每张场景渲染到独立 `image.Image`，`BatchBuilder` 跨场景/跨帧复用；
   无顶层可变全局，状态全在显式 scene/state 对象里。
 - PNG：`build/shots/ui-validation-chat.png`、`build/shots/ui-validation-battle.png`。
-- `PngVerify` 用 `fs.read_bytes` 读回真实字节，校验 PNG signature
-  `89504e470d0a1a0a`、IHDR chunk 与 640×360 宽高字；非黑用 `NonBlack` 逐像素计数。
-  这里只做签名/头检查：探针落盘的是 RGB type-2 帧，`ImageIo.LoadPng` 现可通过纯 Wang `PngDecode` 回退解码
-  type 6，故探针未在落盘路径上解码像素。
+- `PngVerify` 校验 PNG 签名及指定宽高。下述批次、非黑像素和哈希统计针对逻辑探针。视觉验收图另行合成，聊天内容使用示例文案，战斗界面读取同一次探针的生命、法力和回合数。
 - 双跑 hash：同一 seed/记录数/scale 两次独立构建的帧指纹逐位相等。
   指纹是**8× 降采样**后的 `image.frame_hash`（640×360 → 80×45 采样网格），
   目的是让解释器预算可控：整幅 `frame_hash` 每字节约 32 步算术，实测单帧超过 2 分钟。
@@ -138,30 +132,28 @@ rpg : png_sig=true verdict=PASS
 pinch 缩放 ×2、旋转 45°、质心平移、双指抬起不 tap、第三指忽略、cancel 复位、
 双跑确定性（kind / id / 位移 / scale / rotation 逐位一致）。
 
-## 6. 验证命令（未跑全量）
+## 6. 验证命令
 
-```powershell
-$w = "C:\Users\14170\Desktop\Code\neko233-Projects\wang\target\debug\wang.exe"
-& $w test tests\UiValidation.test.wang -j 1 --native -v   # 6 passed, 0 failed, 0 unsupported
-& $w test tests\UiValidation.test.wang -j 1 -v            # 6 passed, 0 failed, 6 total
-& $w run src/ui/UiValidationProbe.wang                    # 生成两张 PNG + 打印数字（本机解释器约 1344 s）
-& $w test tests/Gesture.test.wang --quiet                  # 15 passed, 0 failed
-& $w test tests/Gesture.test.wang --native --quiet          # native 15 passed, 0 failed, 0 unsupported
+```sh
+../wang/target/release/wang run tools/be.wang -- test UiValidation ModelView CanvasAsset OrthographicSprite
+../wang/target/release/wang run tools/be.wang -- build --entry src/ui/UiValidationProbe.wang --out build/ui-gallery
+build/ui-gallery/blackengine
 ```
 
-原生 6/6 与解释器 6/6 的公开数字（两端口径一致）：
+## 7. 世界空间精灵遮罩
 
+准备正交或透视相机后，调用 `bb.BeginMasks(view,firstOrder,lastOrder)`，用 `bb.SpriteMask(view,img,shape)` 叠加一个或多个精灵的 Alpha 轮廓。遮罩沿用精灵自己的世界变换、翻转和 cutoff，不写颜色或深度。消费精灵通过 `interaction` 选择 `inside`、`outside` 或 `none`，通过 `order` 选择排序范围。调用 `bb.EndMasks(view)` 结束当前范围。重新准备相机会清除之前的遮罩状态。
+
+## 混合画布与负载验收
+
+```sh
+../wang/target/release/wang run tools/be.wang -- test CanvasCache CanvasStress SpineEquipment SpineStability
+../wang/target/release/wang run tools/be.wang -- ui verify-mixed
 ```
-chat records=100000 resident=20 pool=20 batches=1 geom=1 text=1 nonblack=3407 hash=-5783801485494447
-chat end_error_px=0.0 first=99980 last=99999
-double-run chat_hash=-5783801485494447 chat_hash2=-5783801485494447 battle_hash=-8014716733297975 battle_hash2=-8014716733297975
-rpg hp=38 mp=24 turn=3 cooldown=3 hits=3 rejected=2
-rpg party=4 loot=3 log_records=10000 log_resident=19 log_pool=19 batches=1 geom=1 text=1 nonblack=2219 hash=-8014716733297975
-```
 
-## 7. 边界与移交
+使用与编辑器锁文件一致的 Wang Release。原生验收需可用的桌面 OpenGL 上下文。结果写入新建的 `build/shots/ui-mixed-*/` 目录，包括 `party.png` 和 `report.json`。角色使用现成插画组成的测试骨架，真实导出骨架另由 [Spine GPU 验收](Spine.md#gpu-回归验收) 覆盖。
 
-- 本模块是**独立探针**，只证明 2D 控件与虚拟化在软件帧缓冲上的行为，
-  不替换 UI 框架；接 CanvasSystem / 输入 / 主入口由整合者完成。
-- 模拟状态显式传参、每帧 scratch 复用；无墙钟、无随机源、无顶层 `var`。
-- 未验证项按契约写为 [planned] / 未验证，未把代理数据冒充真网络聊天或真 RPG 资源。
+1. 设置粒子混合（无、普通、加法、两者）、角色数（0、1、3）、3D 模型开关、密集层开关、矩形裁剪开关、两种皮肤顺序、三套外部装备和 Spine 裁剪开关。共 1152 种组合。
+2. 每组连续两次绘制同一 tick，逐字节比较整帧 RGBA，对照预期粒子数、前景标记和可见角色数，验证几何、姿态和贴图无需重复上传。切到重负载再切回时应恢复同一画面。
+3. 分四档测量，每档预热 12 帧，再统计 120 帧。每帧推进一个固定 tick，记录从更新到 GL 完成的微秒数，包含同步等待，不含窗口呈现、屏幕刷新和 PNG 编码。记录 P50、P95、P99、最大耗时和超过 16667 微秒的帧数。
+4. 运行时每个 `SpineView` 通过 `BindSpine` 获取独立的离屏纹理，动画和粒子由调用方按固定 tick 推进。合成时沿用 CanvasSystem 的层级、遮罩与批次顺序。已关闭、未绑定或读写同一目标的纹理会导致提交失败。

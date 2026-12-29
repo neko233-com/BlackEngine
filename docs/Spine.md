@@ -109,12 +109,62 @@ pub fn FrameGuest(guest:spine2d.Rig,ticks:int64,rms:float64){
 | 音量驱动 | `Voice(rms)` 接受归一化均方根音量。`PCM16(block,offset,length,channels)` 接受小端单/双声道字节，每块最多 65536 字节。静音后平滑闭嘴，不打开麦克风。|
 | 更新与绘制 | 更改参数后调用 `Update(ticks)`，每步 1/60 秒。用 `Update(0)` 刷新但不前进。读取 `surfaces` 前 `count` 项，按顺序提交。每项给出 `page`、`xyuv`、`indices`、`rgb`、`opacity` 和 `blend`。下一次更新复用这些缓冲。|
 
+## CPU 和 GPU 蒙皮
+
+导入、选择、预览、渲染和本地 arena 支持 `--skinning cpu` 与 `--skinning gpu`。导入或选择时设置会写入 `spine.scene.json` 的 `play.skinning`，预览和渲染时只覆盖当前会话。默认优先 GPU。
+
+```sh
+./be spine preview "$project" --skinning cpu
+./be spine render "$project" ./gpu.png --sample 420 --skinning gpu
+```
+
+GPU 蒙皮不可用时使用 CPU。权重纹理超限、附件暂不兼容时，下一个兼容姿势仍可回到 GPU。着色器初始化或提交失败时，本次会话保持 CPU，提交失败的当前帧会清屏后按同一姿势重绘。查看报告中的 `requested`、`skinning`、`fallback` 可区分请求模式、实际模式和回退原因。CPU 模式负责在 CPU 上生成网格，原生窗口仍需要可用的基础 OpenGL 上下文。
+
+## 外部服装与武器
+
+装备图片可以独立于 Spine 工程。用 `--equipment FILE` 向 `spine preview`、`spine render` 或源码入口 `spine arena` 提供一次性的 JSON 数组。每张 PNG 的路径相对清单目录，允许多个裁片复用同一页。默认采用直通 Alpha。清单最大 64 KiB，1 至 256 项，最多 32 张 PNG，单张不超过 64 MiB，合计不超过 128 MiB。
+
+```json
+[
+  {"file":"axe.png","group":"main","bone":"weapon","slot":"weapon","mode":"replace","pivotX":0.75,"pivotY":0.16,"rotation":-118,"width":165,"height":165},
+  {"file":"shield.png","group":"left","bone":"hand1","slot":"hand1","mode":"after","width":90,"height":90,"x":12,"rotation":90}
+]
+```
+
+`bone` 控制跟随的骨骼，`slot` 决定绘制层次。`before`、`after`、`replace` 分别表示画在插槽之前、之后、替换原图。默认 after。裁片 `left,top,w,h` 从图集左上角量起。骨骼局部坐标的 Y 轴向上，轴心从左下角起算，默认居中。支持 `x,y,width,height,rotation`（度）、`flipX,flipY`、`opacity`、RGB 整数 `color` 和 `blend`（0 普通、1 加法、2 正片叠底、3 滤色）。`pma:true` 表示源像素已预乘。参考 [Hero 示例清单](../tests/fixtures/ui/fluent/hero.json)，其他骨架请使用各自的骨骼与插槽名。
+
+运行时在 `stage.Open` 之后注册纹理，装备更改后调用 `stage.Update(actor,0)`，保持当前动画时刻。整套更换可调用 `stage.Wear(actor,folder,spec)`，目录前缀应为空或以斜线结尾。更新失败可读取 `stage.skin.gear.error`。相同组的新装备替换旧件，卸下会露出原有动画附件。纹理缓存到 Stage 关闭。
+
+```wang
+let page=stage.LoadEquipment("assets/weapons/axe.png",false);
+let axe=equipment.New("main","weapon","weapon","replace",page,256,256,0,0,256,256);
+axe.width=165.0;axe.height=165.0;axe.rotation= -118.0;
+axe.pivotX=0.75;axe.pivotY=0.16;
+Assert(stage.Equip(actor,axe));
+Assert(stage.Update(actor,0));
+// 卸下时调用 stage.skin.gear.Remove("main")，或用 Clear() 卸下全部。
+```
+
 ## GPU 实时蒙皮
 
-在 Mac 上 `SpineGL.Stage` 为每个角色保存独立的顶点缓冲、索引缓冲、权重纹理和姿态纹理。稳定布局每帧仅更新骨骼、颜色和变形。换装、附件布局变化或绘制顺序变化才更新静态几何。透明度变化不会让角色在 CPU 与 GPU 之间来回切换。遮罩裁剪或单顶点超过 16 个权重时，同一时刻改用 CPU 网格。每个 Stage 在 Open 后与一个角色绑定，角色更换时应先 Close 并创建新 Stage。
+BlackEngine 的 `SpineGL.Stage` 为每个角色保存独立的顶点缓冲、索引缓冲、权重纹理和姿态纹理。用 `stage.Update(actor,ticks)` 求解一次，再用 `stage.Draw(...)` 提交。更换角色前关闭原 Stage。骨骼、动画轨道、约束、物理、路径控制点和口型由 Wang 在 CPU 上求解，GPU 负责将所有可绘制网格、区域和裁剪轮廓的顶点变换到世界空间。遮罩轮廓使用独立的覆盖纹理，能跨图集页裁剪，包含指定的结束插槽。遮罩自身不参与取景。
 
-- 预览使用 `stage.Update(actor,ticks)` 与 `stage.Draw(...)`。诊断字段 `gpuSkinned`、`cpuSkinned` 和 `layoutUploads` 分别统计绘制帧数与静态布局上传次数。
-- 自定义宿主可使用 `actor.UpdateGpu(ticks)`，检查 `actor.gpu.ready` 并消费 [实时顶点数据](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/docs/GPU.md)。使用 CPU 时调用 `actor.Update(ticks)`。两条路径共享时钟，不要在同一帧重复传入相同的增量。
+- 每个顶点支持导入器允许的 1 至 256 个权重，保留符号和原始权重，逐影响应用网格变形。稳定布局只上传姿态数据。换装、附件更换、序列帧和绘制顺序变化才重建几何。全隐藏帧清屏并计入 `emptyFrames`，不会生成 CPU 网格。
+- `gpuSkinned`、`cpuSkinned`、`maskPasses`、`layoutUploads`、`fallbacks` 分别记录 GPU 帧、CPU 帧、遮罩提交、几何上传和回退次数。资源上限仍然生效，包括每布局 500000 个影响、1050000 个索引、单个遮罩 2048 个顶点，以及设备纹理容量。几何或纹理预算触发的 CPU 回退只影响当前布局。
+- 自定义宿主可使用 `runtime.Skinning("gpu")`，消费 `actor.gpu` 和 `skin.passes` 的前 `skin.used` 项。页号为负的命令将裁剪轮廓作为三角扇提交，其他命令使用索引三角形。不要同时调用两次更新。直接调用锁定 SDK 的 `actor.UpdateGpu` 仍受其 [原始数据约定](https://github.com/neko233-com/BlackEngine-Spine2D/blob/main/docs/GPU.md) 限制。
+
+### GPU 回归验收
+
+在源码仓库根目录执行。设备验收用编辑器锁定的 Wang Release 和真实 OpenGL 上下文，无法创建设备或检测到软件渲染器时失败。
+
+```sh
+../wang/target/release/wang run tools/be.wang -- test SpineSkinning SpineImport
+../wang/target/release/wang run tools/be.wang -- spine verify-gpu
+```
+
+可追加多个 `--asset 骨架路径 图集路径`。路径相对仓库根目录，支持 JSON 和 SKEL，PNG 放在图集指定的位置。每个动画从开头、连续推进 9 tick、时长的 58% 和 87% 取样。只读模型数据，不执行项目脚本。默认使用内置的坐标渐变测试页，不依赖外部模型。结果位于 `build/shots/spine-gpu-*/report.json`，同目录保留重点帧的 PNG。
+
+常规用例从解析和初始姿态完成后开始计数。任何一次 CPU 网格生成、设备回退、缺少 GPU 提交或遮罩漏画都会导致失败。测试复用实际上传的 GPU 缓冲，以 RGBA32F 逐顶点读回 XY 和 UV，最大绝对误差分别要求小于 0.002 和 0.00001。另用独立 CPU 蒙皮实例在同一相机下对比 1920 × 1080 预乘 RGBA。任一通道差值超过 2 的像素数不得超过双方有效像素并集的 0.1%。故障注入单独统计，验证提交失败时同一姿态重绘和下一帧继续播放。
 
 ## Mac 原生读回和左下角主播
 

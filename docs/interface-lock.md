@@ -1182,7 +1182,13 @@ pub class DispatchContext { { platform: string; scenes: List<string>; variants: 
 
 
 ### 4.35 `ui/canvas_system`
-```
+
+- `canvas.RtPreset(key,x,y,dw,dh)` 根据水平 L/C/R/S、垂直 T/C/B/S 以及可选两位轴心生成 RectTransform。S 沿父级拉伸，位置为锚点偏移，尺寸为增量。显式预设在求解后对齐像素。旧的 `RtAnchored` 和 `RtFill` 保留浮点坐标。
+- BECANVAS2 第九列是稳定 UID，可选第十列是预设。旧行按 LT 解析。新增 `RectTransform`、`RectMask2D`（接受 RectMask）、`Image`、`ModelView`、`ProgressBar` 和 `HealthBar`。第八列存放占位符、工程相对路径或百分比。解码器不读取引用。旧编辑器无法读取新类型或第十列，回退前保留原文件。预制体是单根 V2 画布，实例化后 UID 独立，见[设计器说明](../editor/docs/desktop-review.md#手工拼装-ui-预制体)。
+- `CanvasSystem.BindImage(id,picture)` 接受直通 RGBA8。原位编辑字节后调用 `CanvasInvalidateImage(sys,id)`。`BindModel(id,view)` 接受 `ModelView.New(w,h)`。该组件拥有独立场景、相机和深度，修改内容后用 `Invalidate()` 刷新。图层按遮罩裁剪，源采样坐标以未裁剪矩形为准。
+- `CanvasPrepare(sys)` 按绘制顺序准备可复用几何。可读 `sys.cached_elements`、`sys.batch.quad_writes`、`quad_reuses` 和累计 `run_rebuilds`。手动变更 RectTransform 后需设 `layout_dirty`。绝对时间发射器独占其粒子池，普通池默认动态更新。
+- `CanvasCompositeGL.New(sys,width,height)` 在当前桌面 GL 上下文绑定一个画布。创建 `SpineView` 后调用 `BindSpine(id,stage.target)`。先在同一上下文绘制 Spine 离屏帧，再调用 `Draw(offscreen)`。合成器借用 Spine 颜色纹理，先关闭合成器再关闭 Stage。CPU 和旧 WGL 画布遇到可见 SpineView 显式拒绝渲染。详见[混合验收](ui-validation.md#混合画布与负载验收)。
+- `Billboard.BeginMasks(view,first,last)` 开始闭区间排序范围，`SpriteMask(view,img,shape)` 追加世界轮廓，`EndMasks(view)` 结束。消费者的 `interaction` 接受 none、inside、outside。掩码不改写画面或深度。
 
 
 ### 4.45 `graphics/virtual_geometry`
@@ -1533,6 +1539,10 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - 移动 Player 通过 Wang Embed 调用 WBC 入口模块 `BeGameModules_<platform>.wang`，ABI 调用的模块名为空。入口导出 `project_create() -> Session`、`project_frame_api() -> int64`、`project_speed(Session, int64) -> int64` 和 `project_frame(Session, int64, int64) -> List<float64>`。速度 0 恢复构建时速度，1 至 4 设置速度，其他值返回 -1。帧接口 1 直接返回玩法列表，接口 2 更新会话再返回同一列表。Demo2D 另导出 `project_sprites(Session, int64, int64) -> List<float64>`。
 
 ### 4.78 编辑器 Spine 预览 [partial]
+
+新版 `src/lib/spine/Runtime.wang` 和 `Equipment.wang` 使用锁定的 Spine2D 包。每个角色独立持有 `runtime.Skinning("gpu"|"cpu")`。桌面 `SpineGL.Stage` 使用 `LoadEquipment(path,pma)`、`AddEquipment(w,h,rgba,pma)`、`Equip(actor,item)` 和 `Wear(actor,folder,spec)` 装备外部图片。装备使用本角色注册的纹理页，按组替换，失败保留已有穿戴。原项目库仅在完整匹配旧版清单后备份升级。详见[外部装备](Spine.md#外部服装与武器)。
+
+以下为旧版 Spine43 接口。
 
 - 同级 Editor 从 packages/spine43 引用 [Spine 4.3 region / mesh 子集](spine43.md)。显式预览使用 bounded_load（相对初始姿态）和 atlas_load（单页 PNG 图集描述）；历史 25D 数据沿用 skeleton_load（绝对局部关键帧）。加载模式不写入 JSON，不得用历史入口重试解析失败的文件。
 - regions 输出 slot 顺序的四边形、源矩形、颜色及透明度。regions_into 会覆盖传入批次和其中的四边形；需要历史帧时自行复制。失败返回 false、清空列表并设置错误。图集图片解码、世界透视、画布正交及纹理释放由消费方负责。

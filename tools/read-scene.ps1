@@ -195,7 +195,8 @@ foreach ($node in $doc.nodes) {
                 throw "Invalid UI component on node $($node.id)"
             }
         }
-        if (@($types.Where({ $_ -cin 'Text','Image','RawImage','Toggle','Slider','DatePicker','TimePicker','DateTimePicker' })).Count -gt 1 -or
+        if (@($types.Where({ $_ -cin 'Text','Image','RawImage','Toggle','Slider','ProgressBar','HealthBar','DatePicker','TimePicker','DateTimePicker' })).Count -gt 1 -or
+            ($types -ccontains 'RectMask' -and $types -ccontains 'RectMask2D') -or
             ($types -ccontains 'Button' -and $types -cnotcontains 'Image') -or
             ($types -ccontains 'VirtualList' -and $types -cnotcontains 'ScrollRect')) {
             throw "Incompatible UI components on node $($node.id)"

@@ -18,6 +18,8 @@
 
 import "../core/Bmath.wang" as bmath;
 import "../core/Image.wang" as image;
+import "ModelView.wang" as model;
+import "ProgressBar.wang" as progress;
 import "Canvas.wang" as canvas;
 import "Batch.wang" as batch;
 import "Event.wang" as event;
@@ -38,6 +40,7 @@ pub class CanvasLayer {
     origin_y: float64;
     enabled: bool;
     first:int64;
+    root:bmath.Rect;
 }
 
 pub class CanvasElement {
@@ -46,8 +49,10 @@ pub class CanvasElement {
     parent_id: int64;          // -1 = root of its canvas
     rt: canvas.RectTransform;
     transformOwner: Rc<canvas.RectTransform>;
-    kind: string;              // group (layout only) | panel | image | button | text | particles
-    first:int64; next:int64; effect:int32;
+    kind: string;              // group, panel, image, button, text, particles, bars, ModelView or SpineView
+    first:int64; next:int64; effect:int32;bar:int32;modelIndex:int32;imageIndex:int32;
+    source_version:int64;
+    cached_frame:int64;cached_start:int32;cached_count:int32;cached_color:int64;cached_text:string;
     color: int64;
     text: string;
     visible: bool;
@@ -57,28 +62,77 @@ pub class CanvasElement {
     draw_rect: bmath.Rect;     // rect ∩ clip, used by render + hit test
     eff_visible: bool;         // self && ancestors && canvas.enabled
 
-    fn Solve(unit:canvas.Canvas,parent:bmath.Rect,inherited:bmath.Rect,visibleParent:bool){
-        self.rect=canvas.RtSolve(unit,parent,self.rt);
-        if(self.clip){
-            self.clip_rect=Intersect(inherited,self.rect);
+    fn Remember(frame:int64,start:int32,count:int32){
+        self.cached_frame=frame;
+        self.cached_start=start;self.cached_count=count;
+        self.cached_color=self.color;self.cached_text=self.text;
+    }
+
+    fn Solve(parent:bmath.Rect,inherited:bmath.Rect,visibleParent:bool){
+        let rt=self.rt;let r=self.rect;let draw=self.draw_rect;let clip=self.clip_rect;
+        let x=canvas.RtEdge(parent.x,parent.w,rt.anchor_min.x,rt.offset_min.x,rt.pixelAligned);
+        let y=canvas.RtEdge(parent.y,parent.h,rt.anchor_min.y,rt.offset_min.y,rt.pixelAligned);
+        let w=canvas.RtEdge(parent.x,parent.w,rt.anchor_max.x,rt.offset_max.x,rt.pixelAligned)-x;
+        let h=canvas.RtEdge(parent.y,parent.h,rt.anchor_max.y,rt.offset_max.y,rt.pixelAligned)-y;
+        // A moving sibling invalidates the layout pass, but only elements
+        // whose solved placement or actual clip changes lose their ranges.
+        if(self.cached_frame>=0 && (r.x!=x || r.y!=y || r.w!=w || r.h!=h)){self.cached_frame= -1;}
+        r.x=x;r.y=y;r.w=w;r.h=h;
+        if(!event.RectIsFinite(r.x,r.y,r.w,r.h) ||
+           !event.RectIsFinite(inherited.x,inherited.y,inherited.w,inherited.h)){
+            self.cached_frame= -1;
+            draw.x=0.0;draw.y=0.0;draw.w=0.0;draw.h=0.0;
         }else{
-            self.clip_rect.x=inherited.x;self.clip_rect.y=inherited.y;
-            self.clip_rect.w=inherited.w;self.clip_rect.h=inherited.h;
+            let left=Math.Max(x,inherited.x);let top=Math.Max(y,inherited.y);
+            let width=Math.Max(0.0,Math.Min(x+w,inherited.x+inherited.w)-left);
+            let height=Math.Max(0.0,Math.Min(y+h,inherited.y+inherited.h)-top);
+            if(self.cached_frame>=0 && (draw.x!=left || draw.y!=top || draw.w!=width || draw.h!=height)){
+                self.cached_frame= -1;
+            }
+            draw.x=left;draw.y=top;draw.w=width;draw.h=height;
         }
-        self.draw_rect=Intersect(self.rect,self.clip_rect);
+        if(self.clip){
+            clip.x=draw.x;clip.y=draw.y;clip.w=draw.w;clip.h=draw.h;
+        }else{
+            clip.x=inherited.x;clip.y=inherited.y;clip.w=inherited.w;clip.h=inherited.h;
+        }
         self.eff_visible=self.visible && visibleParent;
     }
 }
 
 pub class ParticleBinding {
     node:int64; source:pool.Pool; additive:bool;
+    published:int64;publishedAdditive:bool;
     sourceOwner:Rc<pool.Pool>;
 }
 
+// Gameplay may edit public style fields directly. Keep an exact snapshot
+// rather than hashing the style or serializing a packet every frame.
+class BarStyle {
+    value:int64;maximum:int64;trail:int64;shield:int64;
+    direction:int64;segments:int64;gap:int64;warning:int64;
+    track:int64;damage:int64;armor:int64;danger:int64;
+    fn Matches(b:progress.Bar)->bool{
+        return self.value==b.value && self.maximum==b.maximum && self.trail==b.trail &&
+            self.shield==b.shield && self.direction==b.direction && self.segments==b.segments &&
+            self.gap==b.gap && self.warning==b.warning && self.track==b.track &&
+            self.damage==b.damage && self.armor==b.armor && self.danger==b.danger;
+    }
+    fn Capture(b:progress.Bar){
+        self.value=b.value;self.maximum=b.maximum;self.trail=b.trail;self.shield=b.shield;
+        self.direction=b.direction;self.segments=b.segments;self.gap=b.gap;self.warning=b.warning;
+        self.track=b.track;self.damage=b.damage;self.armor=b.armor;self.danger=b.danger;
+    }
+}
+
+class ModelBinding {node:int64;owner:Rc<model.ModelView>;}
 pub class CanvasSystem {
     pointerIds:List<int64>; pointerRects:List<bmath.Rect>;
     siblings:List<int64>; layers:List<int64>; effects:List<ParticleBinding>;
-    last_particles:int64;
+    models:List<ModelBinding>;pictures:List<batch.PicturePin>;renderError:string;paint_dirty:bool;
+    bars:List<progress.Bar>;styles:List<BarStyle>;geometry:progress.Mesh;
+    cached_elements:int64;
+    last_particles:int64;spine_views:int64;
     canvases: List<CanvasLayer>;
     elements: List<CanvasElement>;   // index == id
     order: List<int64>;              // element indices, bottom-to-top z
@@ -91,7 +145,7 @@ pub class CanvasSystem {
         let id = self.canvases.Len();
         self.canvases.Push(new CanvasLayer {
             id: id, w: w, h: h, scale: scale, sorting_order: sorting_order, mode: mode,
-            origin_x: 0.0, origin_y: 0.0, enabled: true, first: -1,
+            origin_x: 0.0, origin_y: 0.0, enabled: true, first: -1, root: EmptyRect(),
         });
         self.layout_dirty = true;
         return id;
@@ -113,15 +167,53 @@ pub class CanvasSystem {
         let id = self.elements.Len();
         self.siblings.Push(id);
         let el=new CanvasElement {
-            first: -1,next: -1,effect: -1,
+            first: -1,next: -1,effect: -1,bar: -1,modelIndex: -1,imageIndex: -1,source_version:0,
+            cached_frame: -1,cached_start:0,cached_count:0,cached_color:0,cached_text:"",
             id: id, canvas_id: canvas_id, parent_id: parent_id, rt:canvas.RtFill(), transformOwner:Rc.New(rt),
             kind: kind, color: color, text: text_value, visible: true, clip: clip,
             rect: EmptyRect(), clip_rect: EmptyRect(), draw_rect: EmptyRect(), eff_visible: true,
         };
+        if(progress.IsBar(kind)){
+            el.bar=self.bars.Len();
+            let bar=progress.New(kind=="HealthBar");bar.Read(text_value,kind=="HealthBar");
+            self.bars.Push(bar);
+            self.styles.Push(new BarStyle{value:0,maximum:0,trail:0,shield:0,direction:0,segments:0,
+                gap:0,warning:0,track:0,damage:0,armor:0,danger:0});
+        }
         el.rt=el.transformOwner.Get();
         self.elements.Push(el);
         self.layout_dirty = true;
         return id;
+    }
+
+    pub fn BindModel(id:int64,view:model.ModelView)->bool{
+        if(id<0 || id>=self.elements.Len()){return false;}
+        let e=self.elements.Get(id as int32);if(e.kind!="ModelView"){return false;}
+        if(e.modelIndex<0){e.modelIndex=self.models.Len();self.models.Push(new ModelBinding{node:id,owner:Rc.New(view)});}
+        else{self.models.Get(e.modelIndex).owner=Rc.New(view);}
+        e.source_version+=1;
+        self.paint_dirty=true;return true;
+    }
+    pub fn BindImage(id:int64,picture:batch.Picture)->bool{
+        if(id<0 || id>=self.elements.Len()){return false;}
+        let e=self.elements.Get(id as int32);if(e.kind!="image"){return false;}
+        if(e.imageIndex<0){e.imageIndex=self.pictures.Len();self.pictures.Push(new batch.PicturePin{owner:Rc.New(picture)});}
+        else{self.pictures.Get(e.imageIndex).owner=Rc.New(picture);}
+        e.source_version+=1;
+        self.paint_dirty=true;return true;
+    }
+    fn InvalidateImage(id:int64)->bool{
+        if(id<0 || id>=self.elements.Len()){return false;}
+        let e=self.elements.Get(id as int32);if(e.imageIndex<0){return false;}
+        e.source_version+=1;self.paint_dirty=true;return true;
+    }
+    fn SubmitImage(e:CanvasElement,p:batch.PicturePin){
+        let a=e.rect;let r=e.draw_rect;
+        if(!self.batch.ElementPicture(e.id,p,Math.Round(a.x) as int64,Math.Round(a.y) as int64,
+            Math.Round(a.w) as int64,Math.Round(a.h) as int64,Math.Round(r.x) as int64,
+            Math.Round(r.y) as int64,Math.Round(r.x+r.w) as int64,Math.Round(r.y+r.h) as int64)){
+            self.renderError="Invalid picture or ModelView bounds";
+        }
     }
 
     fn SetSiblingIndex(id:int64,index:int64)->bool {
@@ -154,7 +246,8 @@ pub class CanvasSystem {
         let n=self.effects.Len();
         self.elements.Get(id as int32).effect=n as int32;
         // The emitter owns simulation. Pin its live source once at registration.
-        let binding=new ParticleBinding{node:id,source:pool.PoolNew(0),sourceOwner:Rc.New(p),additive:additive};
+        let binding=new ParticleBinding{node:id,source:pool.PoolNew(0),sourceOwner:Rc.New(p),
+            additive:additive,published: -1,publishedAdditive:false};
         binding.source=binding.sourceOwner.Get();
         self.effects.Push(binding);
         return id;
@@ -162,7 +255,9 @@ pub class CanvasSystem {
 
     fn SetVisible(id: int64, visible: bool) {
         if (id >= 0 && id < self.elements.Len()) {
-            self.elements.Get(id as int32).visible = visible;
+            let e=self.elements.Get(id as int32);
+            if(e.visible==visible){return;}
+            e.visible = visible;
             self.layout_dirty = true;
         }
     }
@@ -208,9 +303,7 @@ pub class CanvasSystem {
             }
         }
 
-        // unit canvas => parent rects stay in pixels; offsets are pixels, anchors
-        // are fractions. Only the root applies the layer scale.
-        let unit = canvas.CanvasNew(0, 0, 1.0);
+        // Parent rects and offsets stay in pixels. Only the root applies scale.
         let ne = self.elements.Len();
 
         var ci: int64 = 0;
@@ -219,10 +312,9 @@ pub class CanvasSystem {
             let layer = self.canvases.Get(cid as int32);
             let wf: float64 = layer.w as float64;
             let hf: float64 = layer.h as float64;
-            let root = new bmath.Rect {
-                x: layer.origin_x, y: layer.origin_y,
-                w: wf * layer.scale, h: hf * layer.scale,
-            };
+            let root=layer.root;
+            root.x=layer.origin_x;root.y=layer.origin_y;
+            root.w=wf*layer.scale;root.h=hf*layer.scale;
 
             var idx=layer.first;
             while(idx>=0){
@@ -231,9 +323,9 @@ pub class CanvasSystem {
 
                 if (el.parent_id >= 0 && el.parent_id < ne) {
                     let parent = self.elements.Get(el.parent_id as int32);
-                    el.Solve(unit,parent.rect,parent.clip_rect,parent.eff_visible);
+                    el.Solve(parent.rect,parent.clip_rect,parent.eff_visible);
                 } else {
-                    el.Solve(unit,root,root,layer.enabled);
+                    el.Solve(root,root,layer.enabled);
                 }
 
                 idx=el.first;
@@ -247,7 +339,9 @@ pub class CanvasSystem {
             }
             ci += 1;
         }
-        self.layout_dirty = false;
+        // A hit test may solve layout before the next cached surface draw.
+        // It must not consume the pending visual update.
+        self.layout_dirty = false;self.paint_dirty=true;
     }
 
     // Only the topmost target is needed. Keep one owned rectangle for
@@ -266,6 +360,13 @@ pub class CanvasSystem {
 
     fn FeedParticles(e:CanvasElement) {
         let fx=self.effects.Get(e.effect);let p=fx.source;let r=e.draw_rect;
+        let start=self.batch.cursor;
+        if(p.sampleRevision>=0 && p.sampleRevision==fx.published && fx.publishedAdditive==fx.additive &&
+           self.batch.ReuseRange(e.cached_frame,e.cached_start,e.cached_count)){
+            self.cached_elements+=1;self.last_particles+=e.cached_count;
+            e.Remember(self.batch.rebuilds+1,start,e.cached_count);return;
+        }
+        fx.published=p.sampleRevision;fx.publishedAdditive=fx.additive;
         var i:int64=0;var left=p.active;
         while(i<p.capacity && left>0){
             let slot=i as int32;i+=1;
@@ -285,12 +386,25 @@ pub class CanvasSystem {
             batch.BatchTintedQuad(self.batch,x,y,right-x,bottom-y,color,-1,alpha,fx.additive);
             self.last_particles+=1;
         }
+        e.Remember(self.batch.rebuilds+1,start,self.batch.cursor-start);
     }
 
+    // The editor and batch renderer consume the same clipped geometry.
+    pub fn BuildBar(e:CanvasElement){
+        let rect=e.rect;let clip=e.draw_rect;
+        self.geometry.Build(self.bars.Get(e.bar),e.color,
+            Math.Round(rect.x) as int64,Math.Round(rect.y) as int64,
+            Math.Round(rect.w) as int64,Math.Round(rect.h) as int64,
+            Math.Round(clip.x) as int64,Math.Round(clip.y) as int64,
+            Math.Round(clip.x+clip.w) as int64,Math.Round(clip.y+clip.h) as int64);
+    }
+
+    fn UnsupportedSpine(){self.renderError="SpineView requires the native GPU compositor";}
     fn Prepare() -> int64 {
         self.Layout();
-        batch.BatchBegin(self.batch);
-        self.last_particles=0;
+        self.batch.BeginRetained();
+        self.paint_dirty=false;self.cached_elements=0;
+        self.last_particles=0;self.renderError="";self.spine_views=0;
         var drawn: int64 = 0;
         var i: int64 = 0;
         while (i < self.order.Len()) {
@@ -299,18 +413,53 @@ pub class CanvasSystem {
             i += 1;
             if (el.kind!="group" && el.eff_visible && el.draw_rect.w > 0.0 && el.draw_rect.h > 0.0) {
                 let r = el.draw_rect;
-                if(el.effect>=0){
+                if(el.kind=="SpineView"){
+                    // A distinct draw run preserves the external stage's
+                    // position in the painter stream. No GL handle is retained.
+                    batch.BatchQuad(self.batch,r.x,r.y,r.w,r.h,0xffffff,1000000+el.id);
+                    self.spine_views+=1;
+                }else if(el.kind=="ModelView"){
+                    if(el.modelIndex<0){continue;}
+                    let view=self.models.Get(el.modelIndex).owner.Get();
+                    if(!view.Refresh()){self.renderError=view.error;continue;}
+                    self.SubmitImage(el,view.output);
+                }else if(el.imageIndex>=0){self.SubmitImage(el,self.pictures.Get(el.imageIndex));}
+                else if(el.bar>=0){
+                    let style=self.styles.Get(el.bar);let bar=self.bars.Get(el.bar);
+                    if(el.cached_color==el.color && style.Matches(bar) &&
+                       self.batch.ReuseRange(el.cached_frame,el.cached_start,el.cached_count)){
+                        self.cached_elements+=1;el.cached_frame=self.batch.rebuilds+1;
+                    }else{
+                        let start=self.batch.cursor;
+                        self.BuildBar(el);let mesh=self.geometry;
+                        for j in 0..mesh.used{
+                            let q=mesh.quads.Get(j as int32);
+                            batch.BatchQuad(self.batch,q.x as float64,q.y as float64,q.w as float64,q.h as float64,q.color,-1);
+                        }
+                        style.Capture(bar);
+                        el.Remember(self.batch.rebuilds+1,start,self.batch.cursor-start);
+                    }
+                }else if(el.effect>=0){
                     let prior=self.last_particles;
                     self.FeedParticles(el);
                     if(prior==self.last_particles){continue;}
                 }else if (el.kind == "text") {
-                    FeedText(self.batch, el, r);
+                    if(el.cached_text==el.text && el.cached_color==el.color &&
+                       self.batch.ReuseRange(el.cached_frame,el.cached_start,el.cached_count)){
+                        self.cached_elements+=1;el.cached_frame=self.batch.rebuilds+1;
+                    }else{
+                        let start=self.batch.cursor;
+                        FeedText(self.batch, el, r);
+                        el.Remember(self.batch.rebuilds+1,start,self.batch.cursor-start);
+                    }
                 } else {
                     batch.BatchQuad(self.batch, r.x, r.y, r.w, r.h, el.color, -1);
                 }
                 drawn += 1;
             }
         }
+        for bar in self.bars{bar.dirty=false;}
+        self.batch.spine_views=self.spine_views;
         let calls = batch.BatchPrepare(self.batch);
         self.last_calls = calls;
         self.last_drawn = drawn;
@@ -326,27 +475,6 @@ fn EmptyRect() -> bmath.Rect {
     return new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
 }
 
-fn Intersect(a: bmath.Rect, b: bmath.Rect) -> bmath.Rect {
-    if (!event.RectIsFinite(a.x, a.y, a.w, a.h) || !event.RectIsFinite(b.x, b.y, b.w, b.h)) {
-        return EmptyRect();
-    }
-    var x0 = a.x;
-    if (b.x > x0) { x0 = b.x; }
-    var y0 = a.y;
-    if (b.y > y0) { y0 = b.y; }
-    var x1 = a.x + a.w;
-    let bx1 = b.x + b.w;
-    if (bx1 < x1) { x1 = bx1; }
-    var y1 = a.y + a.h;
-    let by1 = b.y + b.h;
-    if (by1 < y1) { y1 = by1; }
-    var w = x1 - x0;
-    if (w < 0.0) { w = 0.0; }
-    var h = y1 - y0;
-    if (h < 0.0) { h = 0.0; }
-    return new bmath.Rect { x: x0, y: y0, w: w, h: h };
-}
-
 // Center in the layout rect so a moving mask never shifts the text.
 // Submit only glyphs fully inside the draw rect (5x7 cell, 6px advance).
 fn FeedText(b: batch.BatchBuilder, e: CanvasElement, r: bmath.Rect) {
@@ -356,15 +484,19 @@ fn FeedText(b: batch.BatchBuilder, e: CanvasElement, r: bmath.Rect) {
     let tw: float64 = twi as float64;
     let tx = e.rect.x + (e.rect.w - tw) / 2.0;
     let ty = e.rect.y + (e.rect.h - 7.0) / 2.0;
+    if(ty<r.y || ty+7.0>r.y+r.h || r.w<5.0){return;}
+    // Skip whole offscreen spans before decoding any glyphs. Start at
+    // the preceding cell to keep the exact left-edge containment test.
     var k: int64 = 0;
-    var cx = tx;
-    while (k < n) {
-        let ch = e.text.Substr(k as int32, 1);
-        let idx = text.GlyphIndexOf(ch);
-        if (idx >= 0) {
-            if (cx >= r.x && cx + 5.0 <= r.x + r.w && ty >= r.y && ty + 7.0 <= r.y + r.h) {
-                batch.BatchGlyphQuad(b, cx, ty, 5.0, 7.0, e.color, idx);
-            }
+    if(r.x>tx){
+        if(r.x-tx>tw){return;}
+        k=((r.x-tx)/6.0) as int64;
+    }
+    var cx = tx + (k as float64)*6.0;
+    while (k < n && cx+5.0<=r.x+r.w) {
+        if(cx>=r.x){
+            let idx = text.GlyphIndexOf(e.text.Substr(k as int32,1));
+            if(idx>=0){batch.BatchGlyphQuad(b,cx,ty,5.0,7.0,e.color,idx);}
         }
         cx += 6.0;
         k += 1;
@@ -380,8 +512,9 @@ fn FeedText(b: batch.BatchBuilder, e: CanvasElement, r: bmath.Rect) {
 // overlay but preserved in stats for diagnostics.
 pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
     let sys = new CanvasSystem {
-        pointerIds:List.New(),pointerRects:List.New(),
-        siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,
+        models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        cached_elements:0,geometry:progress.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
+        siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,spine_views:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
         batch: batch.BatchNew(), layout_dirty: true, last_calls: 0, last_drawn: 0,
     };
@@ -420,18 +553,30 @@ pub fn CanvasAddParticles(sys:CanvasSystem,layer:int64,parent:int64,rt:canvas.Re
     return sys.AddParticles(layer,parent,rt,p,additive);
 }
 
-// Refresh while a visible emitter is alive, and once after its last
-// submitted particle dies to clear the cached surface.
+// Absolute-time emitters only refresh when their visual sample changes.
+// Ordinary pools stay live until the last submitted particle is cleared.
 pub fn CanvasDynamic(sys:CanvasSystem)->bool {
-    if(sys.last_particles>0){return true;}
+    if(sys.paint_dirty){return true;}
+    for bar in sys.bars{if(bar.dirty){return true;}}
+    for entry in sys.models{
+        if(!entry.owner.Get().dirty){continue;}
+        let e=sys.elements.Get(entry.node as int32);
+        if(e.eff_visible && e.draw_rect.w>0.0 && e.draw_rect.h>0.0){return true;}
+    }
     var i:int32=0;
     while(i<sys.effects.Len()){
         let fx=sys.effects.Get(i);i+=1;
         let e=sys.elements.Get(fx.node as int32);
-        if(fx.source.active>0 && e.eff_visible && e.draw_rect.w>0.0 && e.draw_rect.h>0.0){return true;}
+        if(!e.eff_visible || e.draw_rect.w<=0.0 || e.draw_rect.h<=0.0){continue;}
+        if(fx.source.sampleRevision>=0){
+            if(fx.source.sampleRevision!=fx.published || fx.additive!=fx.publishedAdditive){return true;}
+        }else if(fx.source.active>0 || e.cached_count>0){return true;}
     }
     return false;
 }
+
+// Notify texture caches after overwriting a bound picture's bytes in place.
+pub fn CanvasInvalidateImage(sys:CanvasSystem,id:int64)->bool{return sys.InvalidateImage(id);}
 
 // A hidden parent hides its whole subtree (Unity SetActive semantics).
 pub fn CanvasSetVisible(sys: CanvasSystem, id: int64, visible: bool) {
@@ -457,6 +602,10 @@ pub fn CanvasHitTest(sys: CanvasSystem, px: int64, py: int64) -> int64 {
 // Walk underneath a previously hit element, wrapping to the front when
 // it was last or has left the hit stack. No per-click list allocations.
 pub fn CanvasHitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64)->int64{
+    return HitBelow(sys,px,py,previous,false);
+}
+// Editor object selection can also pick read-only bars.
+pub fn HitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64,selectBars:bool)->int64{
     CanvasLayout(sys);
     var first:int64= -1;
     var ready=previous<0;
@@ -464,7 +613,7 @@ pub fn CanvasHitBelow(sys:CanvasSystem,px:int64,py:int64,previous:int64)->int64{
     while (i >= 0) {
         let idx = sys.order.Get(i as int32);
         let el = sys.elements.Get(idx as int32);
-        if (el.eff_visible && el.effect<0 && el.kind!="group") {
+        if (el.eff_visible && el.effect<0 && (selectBars || (el.bar<0 && el.kind!="SpineView")) && el.kind!="group") {
             let r = el.draw_rect;
             if (event.HitRect(px, py, r.x, r.y, r.w, r.h)) {
                 if(ready){return el.id;}
@@ -501,6 +650,8 @@ pub fn CanvasPrepare(sys: CanvasSystem) -> int64 {
 
 pub fn CanvasRender(sys: CanvasSystem, img: image.Image) -> int64 {
     CanvasPrepare(sys);
+    if(sys.spine_views>0){sys.UnsupportedSpine();}
+    if(sys.renderError!=""){return -1;}
     return batch.BatchReplay(sys.batch, img);
 }
 

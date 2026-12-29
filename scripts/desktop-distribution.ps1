@@ -31,7 +31,7 @@ function Get-BeDesktopInputs([string]$Root) {
     'editor/tools/play/Gizmos.wang.in','editor/tools/play/GizmoContext.wang.in',
     'editor/tools/play/run.ps1','editor/tools/play/Worker.wang','editor/src/PlayWire.wang',
     'editor/tools/play/Objects.wang','src/core/GameObject.wang','src/core/Component.wang',
-    'src/core/Debug.wang','src/game/SkillIndicator.wang','src/ui/DateTimePicker.wang',
+    'src/core/Debug.wang','src/game/SkillIndicator.wang','src/ui/DateTimePicker.wang','src/ui/ProgressBar.wang',
     'src/runtime/PlayerHud.wang','tools/stage-hud.ps1',
     'tools/stage-game.ps1','tools/stage-visuals.ps1','tools/stage-damage-prefab.ps1','tools/stage-framework.ps1',
     'editor/tools/cdn-upload.ps1','editor/tools/cdn-rclone.ps1','editor/tools/cdn-ssh.ps1','editor/tools/cdn-aliyun-cache.ps1',
@@ -255,7 +255,7 @@ function Get-BeDesktopPlan {
         foreach ($item in Get-BeMacPlayerInputs $root) {if ($item -notin $inputs) {$inputs+=$item}}
     }
     if ($Profile -eq 'Full') {
-        foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','docs/Spine.md','src/lib/spine/Runtime.wang',
+        foreach($file in 'tools/spine.ps1','src/tools/SpineInspect.wang','docs/Spine.md','src/lib/spine/Runtime.wang','src/lib/spine/Equipment.wang',
             'tools/source/spine2d.lock','tools/source/spine2d-previous.lock'){
             if($file -notin $inputs){$inputs+=$file}
         }

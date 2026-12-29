@@ -1,0 +1,159 @@
+import "../src/lib/spine/Runtime.wang" as runtime;
+import "../src/lib/spine/Equipment.wang" as gear;
+import "SpineCases.wang" as cases;
+@Version("1")
+
+fn Near(x:float64,y:float64){Assert(Math.Abs(x-y)<0.000001);}
+fn Item(group:string,mode:string,page:int32)->gear.Item{
+    let q=gear.New(group,"jaw","cloth",mode,page,128,64,8,4,32,16);
+    q.width=16.0;q.height=8.0;return q;
+}
+@Test
+fn BoneAndUVMatchCpuWithoutMutatingOriginal(){
+    let a=cases.Rig("bones");let b=cases.Rig("bones");
+    let g=runtime.Skinning("gpu");let c=runtime.Skinning("cpu");
+    let cpu=a.cpu_frames;let weapon=Item("sword","after",2);
+    weapon.pivotX=0.25;weapon.pivotY=0.75;weapon.rotation=90.0;
+    weapon.x=1.75;weapon.y= -0.5;weapon.flipY=true;weapon.flipX=true;
+    weapon.color=0xaabbcc;weapon.opacity=0.75;weapon.blend=1;
+    Assert(g.gear.Equip(a,weapon) && c.gear.Equip(b,weapon));
+    for tick in 0..16{
+        Assert(g.Update(a,1,true,4096) && c.Update(b,1,false,0));
+        Assert(c.gear.Compose(b));AssertEq(c.gear.count,5);
+        AssertEq(c.gear.triangles,10);AssertEq(b.triangles,8);AssertEq(b.count,4);
+        AssertEq(a.cpu_frames,cpu);AssertEq(a.gpu.revision,1);
+        let pass=g.passes.Get(1);AssertEq(pass.page,2);AssertEq(pass.blend,1);
+        let surface=c.gear.cpu.Get(1);AssertEq(surface.page,2);AssertEq(surface.rgb,0xaabbcc);
+        AssertEq(surface.opacity,0.75);AssertEq(surface.blend,1);
+        for k in 0..6{
+            let i=a.gpu.indices.Get(pass.first+k)*8;
+            let v=a.gpu.vertices.Get(i) as int32;let w=a.gpu.weights;
+            let tint=(a.gpu.vertices.Get(i+4) as int32)*4;
+            Near(a.gpu.palette.Get(tint),170.0/255.0);Near(a.gpu.palette.Get(tint+3),0.75);
+            AssertEq(a.gpu.vertices.Get(i+1),1.0);AssertEq(w.Get(v*4+2),2.0);
+            let p=a.model.bones.Get(2);let localX=w.Get(v*4);let localY=w.Get(v*4+1);
+            let j=surface.indices.Get(k)*4;
+            Near(surface.xyuv.Get(j),p.tx+p.a*localX+p.b*localY);
+            Near(surface.xyuv.Get(j+1),p.ty+p.c*localX+p.d*localY);
+            Near(surface.xyuv.Get(j+2),a.gpu.vertices.Get(i+2));
+            Near(surface.xyuv.Get(j+3),a.gpu.vertices.Get(i+3));
+            if(k==0){
+                Near(localX,-4.25);Near(localY,3.5);
+                Near(surface.xyuv.Get(j+2),8.0/128.0);Near(surface.xyuv.Get(j+3),20.0/64.0);
+            }
+        }
+    }
+    AssertEq(g.fallbacks,0);AssertEq(a.model.pieces.Len(),b.model.pieces.Len());
+    a.Close();b.Close();
+}
+@Test
+fn GroupSwitchIsAtomicAndLayoutMergesOnlyAdjacentRanges(){
+    let a=cases.Rig("bones");let g=runtime.Skinning("gpu");let q=Item("hand","before",0);
+    Assert(g.gear.Equip(a,q));Assert(g.Update(a,0,true,4096));let first=a.gpu.revision;
+    let p=g.passes.Get(0);let next=g.passes.Get(1);
+    AssertEq(p.page,0);AssertEq(p.count,6);AssertEq(p.first,24);
+    AssertEq(next.page,0);AssertEq(next.first,0);AssertEq(next.count,6);
+    Assert(g.gear.Equip(a,q));Assert(g.Update(a,0,true,4096));AssertEq(a.gpu.revision,first);
+    q.page=2;q.mode="replace";Assert(g.gear.Equip(a,q));Assert(g.Update(a,0,true,4096));
+    AssertEq(a.gpu.revision,first+1);AssertEq(g.gear.items.Len(),1);
+    AssertEq(g.passes.Get(0).page,2);AssertEq(g.passes.Get(1).first,6);
+    Assert(!g.gear.Equip(a,Item("second","replace",3)));
+    q.bone="absent";Assert(!g.gear.Equip(a,q));q.bone="jaw";q.left=128;Assert(!g.gear.Equip(a,q));
+    q.left=8;q.opacity=1.1;Assert(!g.gear.Equip(a,q));
+    Assert(g.Update(a,1,true,4096));AssertEq(g.passes.Get(0).page,2);AssertEq(a.gpu.revision,first+1);
+    Assert(g.gear.Remove("hand"));Assert(!g.gear.Remove("hand"));Assert(g.Update(a,1,true,4096));
+    AssertEq(g.passes.Get(0).first,0);AssertEq(g.passes.Get(0).page,0);AssertEq(a.gpu.revision,first+2);
+    a.Close();
+}
+@Test
+fn EndSlotAndMaskPolaritySurviveSamePoseFallback(){
+    for name in ["clip","inverse"]{
+        let a=cases.Rig(name);let g=runtime.Skinning("gpu");
+        let weapon=Item("blade","replace",2);weapon.bone="root";
+        Assert(g.gear.Equip(a,weapon));
+        let outside=Item("gloves","before",3);outside.slot="badge";Assert(g.gear.Equip(a,outside));
+        Assert(g.Update(a,0,true,4096));AssertEq(g.masks,1);AssertEq(g.passes.Get(0).page,-1);
+        var polarity:int32=1;if(name=="inverse"){polarity= -1;}
+        AssertEq(g.passes.Get(1).page,2);AssertEq(g.passes.Get(1).clip,polarity);
+        AssertEq(g.passes.Get(2).page,3);AssertEq(g.passes.Get(2).clip,0);
+        let t=a.time;Assert(g.Fallback(a,"unavailable"));Assert(g.gear.Compose(a));AssertEq(a.time,t);
+        let cut=g.gear.cpu.Get(0);AssertEq(cut.page,2);Assert(cut.xyuv.Len()>0);
+        for i in 0..cut.xyuv.Len()/4{
+            if(polarity==1){Assert(cut.xyuv.Get(i*4)<=1.000001);}
+            else{Assert(cut.xyuv.Get(i*4)>=0.999999);}
+        }
+        AssertEq(g.gear.cpu.Get(1).page,3);AssertEq(g.gear.cpu.Get(1).xyuv.Len(),16);
+        a.Close();
+    }
+}
+@Test
+fn AccessoryOnlyEmptySlotsAndIndependentRigs(){
+    let a=cases.Rig("combined");let b=cases.Rig("combined");
+    let g=runtime.Skinning("gpu");let other=runtime.Skinning("gpu");
+    for slot in ["cloth","badge","mouth","glow"]{Assert(a.Slot(slot,"") && b.Slot(slot,""));}
+    let q=Item("held","after",2);Assert(g.gear.Equip(a,q));
+    Assert(g.Update(a,1,true,4096));Assert(other.Update(b,1,true,4096));
+    AssertEq(g.active,"gpu");AssertEq(other.active,"empty");AssertEq(g.masks,1);
+    AssertEq(g.passes.Get(1).page,2);AssertEq(g.passes.Get(1).clip,1);
+    AssertEq(g.fallbacks,0);AssertEq(a.triangles,2);AssertEq(b.triangles,0);
+    g.gear.Clear();Assert(g.Update(a,0,true,4096));AssertEq(g.active,"empty");
+    a.Close();b.Close();
+}
+@Test
+fn AttachmentFollowsAnimatedDrawOrderAndOutfit(){
+    let a=cases.Rig("order");let g=runtime.Skinning("gpu");
+    let q=Item("held","before",2);q.slot="mouth";Assert(g.gear.Equip(a,q));
+    Assert(g.Update(a,0,true,4096));AssertEq(g.passes.Get(2).page,2);
+    Assert(g.Update(a,15,true,4096));AssertEq(g.passes.Get(1).page,2);
+    Assert(a.Skin("coat"));Assert(g.Update(a,0,true,4096));AssertEq(g.passes.Get(1).page,2);
+    Assert(a.Skin("default"));Assert(g.Update(a,0,true,4096));AssertEq(g.passes.Get(1).page,2);
+    AssertEq(g.fallbacks,0);a.Close();
+}
+
+@Test
+fn JsonDefaultsCropAndStyle(){
+    let minimal=Json.Parse(r#"{"group":"hand","bone":"arm","slot":"cloth","image":"assets/sword.png","page":99}"#);
+    let q=gear.Decode(minimal,2,128,64);
+    AssertEq(q.group,"hand");AssertEq(q.slot,"cloth");AssertEq(q.mode,"after");AssertEq(q.page,2);
+    AssertEq(q.left,0);AssertEq(q.top,0);AssertEq(q.w,128);AssertEq(q.h,64);
+    AssertEq(q.width,128.0);AssertEq(q.height,64.0);AssertEq(q.pivotX,0.5);AssertEq(q.pivotY,0.5);
+    AssertEq(q.opacity,1.0);AssertEq(q.color,0xffffff);AssertEq(q.blend,0);Assert(!q.flipX && !q.flipY);
+    let spec=Json.Parse(r#"{"group":"cape","bone":"jaw","slot":"cloth","mode":"before","left":8,"top":4,"w":32,"h":16,
+        "x":-2,"y":1.25,"width":7,"height":2.5,"pivotX":0,"pivotY":1,"rotation":-45,"flipX":true,"flipY":false,
+        "color":65280,"opacity":0.625,"blend":3}"#);
+    let item=gear.Decode(spec,3,64,64);
+    AssertEq(item.group,"cape");AssertEq(item.bone,"jaw");AssertEq(item.mode,"before");
+    AssertEq(item.left,8);AssertEq(item.top,4);AssertEq(item.w,32);AssertEq(item.h,16);
+    AssertEq(item.x,-2.0);AssertEq(item.y,1.25);AssertEq(item.width,7.0);AssertEq(item.height,2.5);
+    AssertEq(item.pivotX,0.0);AssertEq(item.pivotY,1.0);AssertEq(item.rotation,-45.0);Assert(item.flipX && !item.flipY);
+    AssertEq(item.color,0x00ff00);AssertEq(item.opacity,0.625);AssertEq(item.blend,3);
+}
+@Test
+fn JsonRejectsMalformedFieldsAndOverflowBeforeNarrowing(){
+    for text in [r#"{}"#,r#"null"#,r#"[]"#,r#"{"group":"a","slot":"cloth"}"#,r#"{"group":"a","bone":"jaw"}"#,
+        r#"{"group":"   ","bone":"jaw","slot":"mouth"}"#,r#"{"group":4,"bone":"jaw","slot":"mouth"}"#]{
+        AssertEq(gear.Decode(Json.Parse(text),2,64,64).group,"");
+    }
+    let base=r#"{"group":"hand","bone":"jaw","slot":"mouth","#;
+    for bad in [r#""mode":"near""#,r#""x":"3""#,r#""width":false"#,r#""height":-1"#,r#""w":4294967297"#,r#""top":-1"#,
+        r#""left":9,"w":56"#,r#""pivotX":1.01"#,r#""pivotY":null"#,r#""rotation":"nan""#,r#""opacity":1.1"#,
+        r#""color":16777216"#,r#""blend":4294967299"#,r#""flipX":1"#,r#""flipY":"false""#,r#""h":2.5"#]{
+        AssertEq(gear.Decode(Json.Parse(base+bad+"}"),2,64,64).group,"");
+    }
+    let ok=Json.Parse(base+r#""flipX":true}"#);
+    AssertEq(gear.Decode(ok,-1,64,64).group,"");
+    AssertEq(gear.Decode(ok,2,8192,64).group,"");
+}
+@Test
+fn ColorsAndOpacityOnlyUpdatePoseTexture(){
+    let a=cases.Rig("combined");let g=runtime.Skinning("gpu");let q=Item("hand","after",2);
+    Assert(g.gear.Equip(a,q) && g.Update(a,0,true,4096));
+    let version=a.gpu.revision;let tint=g.gear.items.Get(0).tint;
+    for i in 0..32{
+        q.opacity=(i as float64)/32.0;q.color=0x123400+i;
+        Assert(g.gear.Equip(a,q) && g.Update(a,1,true,4096));
+        AssertEq(a.gpu.revision,version);AssertEq(a.gpu.palette.Get(tint+3),q.opacity);
+        Near(a.gpu.palette.Get(tint+2),(i as float64)/255.0);
+    }
+    AssertEq(g.fallbacks,0);a.Close();
+}

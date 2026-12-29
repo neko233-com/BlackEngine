@@ -15,7 +15,7 @@ $modules=@{
     'graphics'='CanvasGl WglContext DesktopGL DesktopRuntime'
     'platform'='DisplayTiming'
     'runtime'='PresentationClock'
-    'ui'='DateTimePicker SceneUi CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
+    'ui'='DateTimePicker ProgressBar ModelView SceneUi CanvasAsset CanvasEmitter CanvasStage CanvasSystem Canvas WorldCanvas Event Batch Text TextField'
 }
 $base=Get-Item -LiteralPath $Destination
 if(!$base.PSIsContainer -or $base.LinkType -or (Test-Path -LiteralPath "$Destination/src") -or

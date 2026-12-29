@@ -40,6 +40,25 @@ fn Copy(input:string,out:string){
     Check(store.Safe(input) && store.Safe(out) && !host.Exists(out) &&
         store.Ok(Sys.FsMkdirAll(store.Parent(out))) && store.Ok(Sys.FsCopy(input,out)),"Cannot stage "+input);
 }
+fn StageEquipment(file:string,output:string){
+    Size(file,65536);let spec=cli.Document(file);
+    Check(Json.Type(spec)=="array" && Json.Len(spec)>=1 && Json.Len(spec)<=256,"Expected an array of 1..256 equipment items");
+    let folder=store.Parent(file);let pages:Map<string,bool> = Map.New();
+    var count:int32=0;var total:int64=0;
+    for i in 0..Json.Len(spec){
+        let item=Json.Get(spec,"["+ToString(i)+"]");
+        let name=store.Str(item,"file");
+        Check(Safe(name) && name.ToLower().EndsWith(".png"),"Invalid equipment PNG path");
+        for c in name.AsBytes(){Check(c>=32 && c!=127,"Invalid equipment PNG name");}
+        if(pages.Has(name)){continue;}
+        let path=folder+"/"+name;let size=Size(path,67108864);
+        total+=size;count+=1;Check(total<=134217728 && count<=32,"Equipment atlas too large");
+        let dest=output+"/equipment/"+name;
+        Copy(path,dest);Check(Size(dest,67108864)==size,"Equipment PNG changed while copying");
+        pages.Set(name,true);
+    }
+    cli.Write(output+"/equipment.json",Json.Stringify(spec));
+}
 fn Read(exe:string,dir:string,model:string)->json{
     let result=Sys.Exec(exe,[model],dir);
     Check(cli.Outcome(result)=="","Spine inspection failed "+cli.Outcome(result));
@@ -79,8 +98,15 @@ fn Previous(engine:string,dir:string)->string{
     if(!host.PlainDirectory(dir) || !store.Safe(dir)){return "";}
     let files=Sys.FsWalk(dir);if(!store.Ok(files)){return "";}
     let n=Json.Len(Json.Get(files,"value"));
-    if(n!=7 && n!=10){return "";}
+    // The 0.4.13 generated package also contains four SDK directories.
+    if(n!=7 && n!=10 && n!=19){return "";}
     var count:int64=0;var label="0.4.12";if(n==10){label="0.4.11";}
+    if(n==19){
+        for path in ["sdk","sdk/src","sdk/src/vendor","sdk/src/spine2d"]{
+            if(!host.PlainDirectory(dir+"/"+path) || !store.Safe(dir+"/"+path)){return "";}
+        }
+        label="0.4.13";count=4;
+    }
     for row in store.Read(engine+"/tools/source/spine2d-previous.lock").Split("\n"){
         let parts=row.Trim().Split(" ");
         if(parts.Len()!=3 || parts.Get(0)!=label){continue;}
@@ -115,7 +141,7 @@ pub fn Run(engine:string,args:List<string>){
         Check(src.Valid(old),"No selected Spine asset");let saved=Json.Parse(old);
         name=store.Str(saved,"name");play=Json.Get(saved,"play");Check(Json.Type(play)=="object","Invalid Spine selection");
     }
-    var details=false;let skins=Json.Array();let slots=Json.Array();
+    var details=false;let skins=Json.Array();let slots=Json.Array();var equipment="";
     let seen:Map<string,bool> = Map.New();
     while(start<args.Len()){
         let flag=args.Get(start);start+=1;
@@ -126,6 +152,8 @@ pub fn Run(engine:string,args:List<string>){
         else if(flag=="--atlas" && importing){atlas=build.Absolute(value);}
         else if(flag=="--skeleton" && importing){model=build.Absolute(value);}
         else if(flag=="--runtime" && importing && (value=="wang" || value=="portable")){store.Text(play,"runtime",value);}
+        else if(flag=="--skinning" && (value=="gpu" || value=="cpu")){store.Text(play,"skinning",value);}
+        else if(flag=="--equipment" && (preview || capture) && value!=""){equipment=build.Absolute(value);Check(equipment!="","Invalid equipment path");}
         else if(flag=="--physics" && (value=="on" || value=="off")){Json.Put(play,"physics",Json.FromBool(value=="on"));}
         else if(flag=="--skin"){Json.Push(skins,Json.FromString(value));}
         else if(flag=="--slot"){
@@ -206,9 +234,11 @@ pub fn Run(engine:string,args:List<string>){
     if(importing || select){
         Check(store.Ok(Sys.FsRemove(data+"/play.json")),"Cannot finalize model");
         let code=temp+"/code";Check(store.Ok(Sys.FsMkdir(code)),"Cannot stage game library");
-        let adapter=store.Read(engine+"/src/lib/spine/Runtime.wang");
-        Check(adapter.Contains("import spine2d;"),"Missing Spine2D adapter");
-        cli.Write(code+"/Runtime.wang",adapter.Replace("import spine2d;","import \"sdk/src/Spine.wang\" as spine2d;"));
+        for leaf in ["Runtime.wang","Equipment.wang"]{
+            let adapter=store.Read(engine+"/src/lib/spine/"+leaf);
+            Check(adapter.Contains("import spine2d;"),"Missing Spine2D adapter");
+            cli.Write(code+"/"+leaf,adapter.Replace("import spine2d;","import \"sdk/src/Spine.wang\" as spine2d;"));
+        }
         let package=engine+"/packages/BlackEngine-Spine2D/";
         for row in store.Read(engine+"/tools/source/spine2d.lock").Split("\n"){
             if(row.Trim()==""){continue;}
@@ -229,10 +259,12 @@ pub fn Run(engine:string,args:List<string>){
     }
     if(preview || capture){
         Check(os.platform()=="macos","Spine native preview requires macOS");
+        if(equipment!=""){StageEquipment(equipment,data);}
         let output=build.Absolute(first);
         if(capture){Check(store.Safe(output) && !host.Exists(output) && output.EndsWith(".png"),"Choose a new PNG");}
         let renderer=cli.App(engine,"spine2d","SpineHost");
-        let options:List<string> = List.New();let frame=Sys.Exec(renderer,options,data);
+        let options:List<string> = List.New();if(equipment!=""){options.Push("--equipment");}
+        let frame=Sys.Exec(renderer,options,data);
         Check(cli.Outcome(frame)=="",cli.Outcome(frame));
         for line in store.Str(frame,"stdout").Split("\n"){if(line.StartsWith("\{")){Json.Put(report,"gpu",Json.Parse(line));}}
         if(capture){Copy(data+"/frame.png",output);store.Text(report,"output",output);store.Text(report,"sha256",store.Digest(output));}

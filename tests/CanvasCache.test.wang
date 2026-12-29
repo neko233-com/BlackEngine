@@ -1,0 +1,134 @@
+// Exercise retained geometry via the same public entry points as a frame.
+import "../src/ui/Batch.wang" as batch;
+import "../src/ui/Canvas.wang" as canvas;
+import "../src/ui/CanvasSystem.wang" as ui;
+import "../src/ui/CanvasEmitter.wang" as fx;
+import "../src/ui/ModelView.wang" as models;
+import "../src/core/Image.wang" as image;
+@Version("1")
+
+@Test
+fn ThousandBarsOnlyRewriteChangedSlots(){
+    let s=ui.CanvasNew(1920,1080,1.0,0,"ScreenSpaceOverlay");
+    for i in 0..1000{
+        ui.CanvasAddElement(s,0,-1,canvas.RtPreset("LT",i%20*96,i/20*21,90,10),"HealthBar",7,"50",false);
+    }
+    let b=s.batch;
+    AssertEq(ui.CanvasPrepare(s),1);AssertEq(b.quad_writes,2000);
+    AssertEq(ui.CanvasPrepare(s),1);AssertEq(b.quad_writes,0);
+    AssertEq(b.quad_reuses,2000);AssertEq(s.cached_elements,1000);
+    let moving=s.elements.Get(1).rt;
+    moving.offset_min.y+=2.0;moving.offset_max.y+=2.0;s.layout_dirty=true;
+    AssertEq(ui.CanvasPrepare(s),1);AssertEq(s.cached_elements,999);
+    AssertEq(b.quad_writes,2);AssertEq(b.quads.Get(2).y,2.0);
+    for i in 0..5{
+        let id=(i*137) as int32;
+        Assert(s.bars.Get(id).Set(80,100));
+        AssertEq(ui.CanvasPrepare(s),1);
+        AssertEq(b.quad_writes,2);AssertEq(b.quad_reuses,1998);AssertEq(s.cached_elements,999);
+        AssertEq(b.quads.Get(id*2).revision,2);AssertEq(b.quads.Get(id*2).w,72.0);
+        AssertEq(b.vertex_pool.Len(),8000);AssertEq(b.quad_pool.Len(),2000);
+        AssertEq(b.run_rebuilds,1);AssertEq(b.batch_pool.Len(),1);
+    }
+    // Direct style edits are visible even without Set() or a layout change.
+    s.bars.Get(0).direction=1;
+    s.bars.Get(0).track=123;
+    ui.CanvasPrepare(s);
+    AssertEq(b.quads.Get(0).x,18.0);AssertEq(b.quads.Get(1).color,123);
+    s.bars.Get(0).segments=4;
+    ui.CanvasPrepare(s);AssertEq(b.run_rebuilds,2);AssertEq(b.quads.Len(),2003);
+    s.bars.Get(0).segments=1;
+    ui.CanvasPrepare(s);AssertEq(b.quads.Len(),2000);AssertEq(b.verts.Len(),8000);
+    AssertEq(b.run_rebuilds,3);AssertEq(b.quads.Get(1).color,123);
+}
+
+@Test
+fn RetainedRangesNeverCrossChangingParticleOrGlyphBoundaries(){
+    let s=ui.CanvasNew(96,20,1.0,0,"ScreenSpaceOverlay");
+    let p=fx.Create("add,64,2,120,4,4,10,23",96,20,0x557799);AssertEq(p.error,"");
+    ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"panel",0x010203,"",false);
+    let at=ui.CanvasAddParticles(s,0,-1,canvas.RtFill(),p.source,true);
+    ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"text",0xffffff,"Badge",false);
+    ui.CanvasAddElement(s,0,-1,canvas.RtPreset("LT",0,17,96,3),"ProgressBar",0x336655,"45",false);
+    let b=s.batch;let img=image.ImageNew(96,20);
+    AssertEq(ui.CanvasRender(s,img),3);
+    let before=image.FrameHash(img);
+    for i in 0..4{
+        fx.Sample(p,10*i);Assert(!ui.CanvasDynamic(s));
+        AssertEq(ui.CanvasRender(s,img),3);AssertEq(s.last_particles,64);
+        AssertEq(b.quad_reuses,72);AssertEq(b.quad_writes,0);AssertEq(s.cached_elements,3);
+        AssertEq(image.FrameHash(img),before);
+    }
+    fx.Sample(p,1);Assert(ui.CanvasDynamic(s));ui.CanvasRender(s,img);
+    Assert(b.quad_writes>0 && b.quad_writes<=64);AssertEq(s.cached_elements,2);
+    AssertEq(b.run_rebuilds,1);Assert(image.FrameHash(img)!=before);
+    s.effects.Get(0).additive=false;Assert(ui.CanvasDynamic(s));
+    AssertEq(ui.CanvasPrepare(s),1);AssertEq(b.run_rebuilds,2);
+    s.elements.Get(2).text="B";ui.CanvasPrepare(s);
+    AssertEq(b.quads.Len(),68);AssertEq(b.verts.Len(),272);AssertEq(b.quads.Get(66).color,0x336655);
+    ui.CanvasSetVisible(s,at,false);s.elements.Get(2).text="";ui.CanvasPrepare(s);
+    AssertEq(b.quads.Len(),3);AssertEq(b.text_calls,0);AssertEq(b.quads.Get(1).color,0x336655);
+    s.elements.Get(2).text="Badge";ui.CanvasSetVisible(s,at,true);s.effects.Get(0).additive=true;
+    fx.Sample(p,0);AssertEq(ui.CanvasRender(s,img),3);AssertEq(image.FrameHash(img),before);
+}
+
+fn Red(r:int32)->batch.Picture{
+    let bytes=Bytes.New(4);bytes[0]=r;bytes[3]=255;
+    return new batch.Picture{w:1,h:1,rgba:bytes};
+}
+@Test
+fn SourceChangesAndReorderingKeepFreshPixels(){
+    let s=ui.CanvasNew(4,4,1.0,0,"ScreenSpaceOverlay");
+    let img=image.ImageNew(4,4);
+    let first=ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"image",0,"",false);
+    let second=ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"image",0,"",false);
+    Assert(s.BindImage(first,Red(12)) && s.BindImage(second,Red(43)));
+    AssertEq(ui.CanvasRender(s,img),2);AssertEq(image.GetPixel(img,2,2),43*65536);
+    let b=s.batch;AssertEq(b.quads.Get(1).source_id,second);
+    Assert(s.BindImage(second,Red(55)));Assert(ui.CanvasDynamic(s));
+    AssertEq(ui.CanvasRender(s,img),2);AssertEq(b.quad_writes,0);
+    AssertEq(image.GetPixel(img,2,2),55*65536);AssertEq(b.quads.Get(1).revision,1);
+    AssertEq(s.elements.Get(1).source_version,2);
+    Assert(ui.CanvasSetSiblingIndex(s,first,1));
+    ui.CanvasRender(s,img);AssertEq(image.GetPixel(img,2,2),12*65536);
+    AssertEq(b.quads.Get(1).source_id,first);AssertEq(b.pictures.Len(),2);
+    let pic=s.pictures.Get(0).owner.Get();pic.rgba[0]=33;
+    Assert(ui.CanvasInvalidateImage(s,first));Assert(ui.CanvasDynamic(s));
+    AssertEq(ui.CanvasRender(s,img),2);AssertEq(image.GetPixel(img,2,2),33*65536);
+    ui.CanvasSetVisible(s,first,false);ui.CanvasSetVisible(s,second,false);
+    AssertEq(ui.CanvasPrepare(s),0);AssertEq(b.pictures.Len(),0);AssertEq(b.verts.Len(),0);
+    ui.CanvasSetVisible(s,second,true);ui.CanvasRender(s,img);
+    AssertEq(image.GetPixel(img,2,2),55*65536);AssertEq(b.quads.Get(0).source_id,second);
+}
+
+@Test
+fn ClippingInvalidationAndSpineOrder(){
+    let s=ui.CanvasNew(32,20,1.0,0,"ScreenSpaceOverlay");
+    let back=ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"button",55,"",false);
+    let mask=ui.CanvasAddElement(s,0,-1,canvas.RtPreset("LT",3,5,18,9),"group",0,"",true);
+    let id=ui.CanvasAddElement(s,0,mask,canvas.RtPreset("CC",0,0,40,40),"SpineView",0,"",false);
+    ui.CanvasAddElement(s,0,-1,canvas.RtPreset("LT",0,0,2,2),"image",64,"",false);
+    let b=s.batch;AssertEq(ui.CanvasPrepare(s),3);AssertEq(s.spine_views,1);
+    AssertEq(b.batches.Get(1).atlas_id,1000000+id);
+    AssertEq(b.quads.Get(1).color,0xffffff);AssertEq(b.quads.Get(1).w,18.0);AssertEq(b.quads.Get(1).h,9.0);
+    AssertEq(ui.CanvasHitTest(s,7,6),back);AssertEq(ui.HitBelow(s,7,6,-1,true),id);
+    let img=image.ImageNew(32,20);
+    AssertEq(ui.CanvasRender(s,img),-1);Assert(s.renderError.Contains("SpineView"));
+    AssertEq(batch.BatchReplay(b,img),-1);AssertEq(image.GetPixel(img,7,6),0);
+    let rect=s.elements.Get(id as int32).draw_rect;
+    ui.CanvasSetOrigin(s,0,2.0,1.0);AssertEq(ui.CanvasHitTest(s,7,6),back);
+    Assert(!s.layout_dirty && ui.CanvasDynamic(s));AssertEq(rect.x,5.0);AssertEq(rect.y,6.0);
+    ui.CanvasSetVisible(s,mask,false);AssertEq(ui.CanvasRender(s,img),1);
+    AssertEq(s.renderError,"");AssertEq(s.spine_views,0);AssertEq(image.GetPixel(img,7,6),55);
+}
+@Test
+fn HiddenModelCannotForceARefreshLoop(){
+    let s=ui.CanvasNew(12,12,1.0,0,"WorldSpace");
+    let m=models.New(12,12);
+    let id=ui.CanvasAddElement(s,0,-1,canvas.RtFill(),"ModelView",0,"",false);
+    Assert(s.BindModel(id,m));ui.CanvasSetVisible(s,id,false);
+    ui.CanvasPrepare(s);Assert(m.dirty && !ui.CanvasDynamic(s));
+    ui.CanvasSetVisible(s,id,true);ui.CanvasPrepare(s);AssertEq(m.renders,1);
+    m.Invalidate();Assert(ui.CanvasDynamic(s));ui.CanvasPrepare(s);AssertEq(m.renders,2);
+    AssertEq(s.batch.quad_writes,0);AssertEq(s.batch.quad_reuses,1);
+}

@@ -1,0 +1,140 @@
+// Display-only bars. Gameplay owns values and advances the damage trail
+// in fixed ticks. Rendering never advances state or reads a clock.
+@Version("1")
+
+pub fn IsBar(kind:string)->bool{return kind=="ProgressBar" || kind=="HealthBar";}
+pub fn Tint(kind:string)->int64{
+    if(kind=="HealthBar"){return 0x36cf91;}
+    return 0x419aff;
+}
+
+pub class Bar {
+    value:int64;maximum:int64;trail:int64;shield:int64;
+    // 0 right, 1 left, 2 up, 3 down. Gap is in output pixels.
+    direction:int64;segments:int64;gap:int64;warning:int64;
+    track:int64;damage:int64;armor:int64;danger:int64;
+    cached:string;health:bool;dirty:bool;fields:List<int64>;
+
+    pub fn Set(value:int64,maximum:int64)->bool{
+        if(maximum<1 || maximum>999999999999){return false;}
+        let n=Math.Imax(0,Math.Imin(maximum,value));
+        if(!self.health || self.maximum!=maximum){self.trail=n;}
+        if(n!=self.value || maximum!=self.maximum){self.dirty=true;}
+        self.value=n;self.maximum=maximum;
+        self.trail=Math.Imax(n,self.trail);
+        return true;
+    }
+    pub fn SetShield(amount:int64){
+        let next=Math.Imax(0,Math.Imin(999999999999,amount));
+        if(next!=self.shield){self.shield=next;self.dirty=true;}
+    }
+    pub fn Step(decay:int64){
+        if(decay>0 && self.trail>self.value){
+            self.trail=Math.Imax(self.value,self.trail-decay);self.dirty=true;
+        }
+    }
+    // Compatible with the existing GameObject label field and Play wire.
+    // A plain decimal still means a percentage. Serialize only on changes.
+    pub fn Encode()->string{
+        return "{self.value}|{self.maximum}|{self.trail}|{self.shield}|{self.direction}|{self.segments}|{self.gap}|{self.warning}|{self.track}|{self.damage}|{self.armor}|{self.danger}";
+    }
+    fn Defaults(health:bool){
+        self.maximum=100;self.value=0;self.trail=0;self.shield=0;
+        self.direction=0;self.segments=1;self.gap=2;self.warning=0;
+        self.track=0x253148;self.damage=0xffb454;self.armor=0x71dcff;self.danger=0xef4760;
+        if(health){self.warning=25;self.value=100;self.trail=100;}
+        self.health=health;self.dirty=true;
+    }
+    pub fn Read(raw:string,health:bool){
+        if(self.cached==raw && self.health==health){return;}
+        self.Defaults(health);self.cached=raw;
+        if(raw==""){return;}
+        self.value=0;self.trail=0;
+        if(raw.Len()>128){return;}
+        // Parse changed packets in a single pass, reusing the numeric buffer.
+        let data=raw.AsBytes();let numbers=self.fields;numbers.Clear();
+        var n:int64=0;var digits:int32=0;
+        for i in 0..data.Len()+1{
+            var c:int32=124;if(i<data.Len()){c=data[i as int32];}
+            if(c==124){
+                if(digits==0 || numbers.Len()>=12 || (numbers.Len()>=8 && n>16777215)){return;}
+                numbers.Push(n);n=0;digits=0;
+            }else{
+                if(c<48 || c>57 || digits>=12){return;}
+                n=n*10+c-48;digits+=1;
+            }
+        }
+        if(numbers.Len()==1){
+            self.value=Math.Imin(100,numbers.Get(0));self.trail=self.value;return;
+        }
+        if(numbers.Len()!=12){return;}
+        if(numbers.Get(1)==0 || numbers.Get(4)>3 || numbers.Get(5)<1 || numbers.Get(5)>64 ||
+           numbers.Get(6)>4096 || numbers.Get(7)>100){return;}
+        self.Set(numbers.Get(0),numbers.Get(1));
+        self.trail=Math.Imax(self.value,Math.Imin(self.maximum,numbers.Get(2)));self.shield=numbers.Get(3);
+        self.direction=numbers.Get(4);self.segments=numbers.Get(5);self.gap=numbers.Get(6);self.warning=numbers.Get(7);
+        self.track=numbers.Get(8);self.damage=numbers.Get(9);self.armor=numbers.Get(10);self.danger=numbers.Get(11);
+    }
+}
+pub fn New(health:bool)->Bar{
+    let bar=new Bar{value:0,maximum:0,trail:0,shield:0,direction:0,segments:0,gap:0,warning:0,
+        track:0,damage:0,armor:0,danger:0,fields:List.New(),cached:"",health:health,dirty:true};
+    bar.Defaults(health);return bar;
+}
+
+pub class Quad {x:int64;y:int64;w:int64;h:int64;color:int64;}
+
+// A single reusable scratch list per renderer. Adjacent spans do not
+// overlap. An ordinary bar needs at most two solid quads.
+pub class Mesh {
+    quads:List<Quad>;used:int32;
+    l:int64;t:int64;r:int64;b:int64;
+    fn Box(x:int64,y:int64,w:int64,h:int64,color:int64){
+        let l=Math.Imax(x,self.l);let t=Math.Imax(y,self.t);
+        let r=Math.Imin(x+w,self.r);let b=Math.Imin(y+h,self.b);
+        if(r<=l || b<=t){return;}
+        if(self.used==self.quads.Len()){self.quads.Push(new Quad{x:0,y:0,w:0,h:0,color:0});}
+        let q=self.quads.Get(self.used);self.used+=1;
+        q.x=l;q.y=t;q.w=r-l;q.h=b-t;q.color=color;
+    }
+    fn Span(dir:int64,x:int64,y:int64,w:int64,h:int64,a:int64,b:int64,color:int64){
+        if(b<=a){return;}
+        if(dir==1){self.Box(x+w-b,y,b-a,h,color);}
+        else if(dir==2){self.Box(x,y+h-b,w,b-a,color);}
+        else if(dir==3){self.Box(x,y+a,w,b-a,color);}
+        else{self.Box(x+a,y,b-a,h,color);}
+    }
+    pub fn Build(bar:Bar,tint:int64,x:int64,y:int64,w:int64,h:int64,l:int64,t:int64,r:int64,b:int64){
+        self.used=0;
+        if(w<1 || h<1 || r<=l || b<=t || bar.maximum<1 || bar.maximum>999999999999){return;}
+        self.l=l;self.t=t;self.r=r;self.b=b;
+        let dir=bar.direction;
+        var length=w;if(dir==2 || dir==3){length=h;}
+        let count=Math.Imin(length,Math.Imax(1,Math.Imin(64,bar.segments)));
+        var gap:int64=0;
+        if(count>1){gap=Math.Imin(Math.Imax(0,bar.gap),(length-count)/(count-1));}
+        let pixels=length-gap*(count-1);
+        let maximum=bar.maximum;let value=Math.Imax(0,Math.Imin(maximum,bar.value));
+        let shield=value+Math.Imin(maximum-value,Math.Imax(0,bar.shield));
+        let trail=Math.Imax(shield,Math.Imin(maximum,bar.trail));
+        let fill=Extent(value,maximum,pixels);
+        let guard=Extent(shield,maximum,pixels);
+        let lost=Extent(trail,maximum,pixels);
+        var color=tint;
+        if(bar.warning>0 && value*100<=Math.Imin(100,bar.warning)*maximum){color=bar.danger;}
+        for i in 0..count{
+            let a=(i*pixels+count/2)/count;let end=((i+1)*pixels+count/2)/count;
+            let pad=i*gap;
+            self.Span(dir,x,y,w,h,a+pad,Math.Imin(end,fill)+pad,color);
+            if(guard>fill){self.Span(dir,x,y,w,h,Math.Imax(a,fill)+pad,Math.Imin(end,guard)+pad,bar.armor);}
+            if(lost>guard){self.Span(dir,x,y,w,h,Math.Imax(a,guard)+pad,Math.Imin(end,lost)+pad,bar.damage);}
+            self.Span(dir,x,y,w,h,Math.Imax(a,lost)+pad,end+pad,bar.track);
+        }
+    }
+}
+fn Extent(n:int64,maximum:int64,pixels:int64)->int64{
+    // Huge scaled parents can project far beyond the viewport.
+    if(pixels<=9000000){return (n*pixels+maximum/2)/maximum;}
+    return Math.Round((n as float64)/(maximum as float64)*(pixels as float64)) as int64;
+}
+pub fn Scratch()->Mesh{return new Mesh{quads:List.New(),used:0,l:0,t:0,r:0,b:0};}

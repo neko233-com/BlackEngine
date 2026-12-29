@@ -1,7 +1,7 @@
 // BECANVAS1 and BECANVAS2 are inert, tab-delimited UTF-8 restricted to printable ASCII.
 // Text is rendered by CanvasSystem's built-in 5x7 atlas. No path resolution.
-import "../core/Bmath.wang" as m;
 import "Canvas.wang" as canvas;
+import "ProgressBar.wang" as progress;
 import "CanvasSystem.wang" as ui;
 import "WorldCanvas.wang" as world;
 import "CanvasEmitter.wang" as fx;
@@ -23,38 +23,62 @@ pub class Asset {
     fn Add(sys:ui.CanvasSystem,line:string)->string {
         // The sentinel preserves a trailing empty label in both Wang backends.
         let fields=(line+"\t!").Split("\t");
+        var preset="";
         if(self.nextUid>0){
-            if(fields.Len()!=10){return "expected nine element columns";}
+            if(fields.Len()==11){
+                preset=fields.Get(9);
+                if(!canvas.ValidPreset(preset)){return "invalid RectTransform preset";}
+            }else if(fields.Len()!=10){return "expected nine element columns";}
             let key=Positive(fields.Get(8));
             if(key==0 || key>=self.nextUid || Resolve(self,key)>=0){return "invalid or duplicate element UID";}
             self.uids.Push(key);
         }else if(fields.Len()!=9){return "expected eight element columns";}
         let kind=fields.Get(0);let parent=Decimal(fields.Get(1));
         let particles=kind=="particles" && self.nextUid>0;
-        if(!particles && kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
+        let bar=progress.IsBar(kind) && self.nextUid>0;
+        let picture=kind=="Image" && self.nextUid>0;
+        let model=kind=="ModelView" && self.nextUid>0;
+        let group=(kind=="RectTransform" || kind=="RectMask2D" || kind=="RectMask") && self.nextUid>0;
+        if(!picture && !model && !group && !bar && !particles && kind!="button" && kind!="panel" && kind!="text"){return "unsupported element kind";}
         if(parent< -1 || parent>=sys.elements.Len()){return "parent must be -1 or an earlier element";}
         let x=Decimal(fields.Get(2));let y=Decimal(fields.Get(3));
         let w=Decimal(fields.Get(4));let h=Decimal(fields.Get(5));
         if(x< -4096 || x>4096 || y< -4096 || y>4096){return "local offset outside -4096..4096";}
-        if(w<1 || w>4096 || h<1 || h>4096){return "element dimensions outside 1..4096";}
+        if(w< -4096 || w>4096 || h< -4096 || h>4096){return "size delta outside -4096..4096";}
+        if(preset=="" && (w<1 || h<1)){return "element dimensions outside 1..4096";}
         let color=Rgb(fields.Get(6));if(color<0){return "expected six RGB hex digits";}
         var label=fields.Get(7);
         if(kind=="text"){
             if(label.Len()<1 || label.Len()>96){return "expected 1..96 printable ASCII characters";}
+        }else if(model || picture){
+            // Reference only. File access belongs to the host, never the decoder.
+            if(label!="-" && (label.Len()>96 || !label.StartsWith("assets/") || label.Contains("..") ||
+               label.Contains("\\") || label.Contains(":") || label.Contains("//") ||
+               (picture && !label.ToLower().EndsWith(".png")) ||
+               (model && !label.ToLower().EndsWith(".obj") && !label.ToLower().EndsWith(".glb")))){
+                return "expected a project-relative PNG, OBJ or GLB in assets/";
+            }
+        }else if(bar){
+            let value=Decimal(label);
+            if(value<0 || value>100){return "expected a bar percentage from 0 to 100";}
         }else if(!particles){
             if(label!="-"){return "panel and button labels must be -";}
             label="";
         }
-        let right=x+w;let bottom=y+h;
-        let rt=canvas.RtAnchored(m.V2(0.0,0.0),m.V2(0.0,0.0),
-            m.V2(x as float64,y as float64),m.V2(right as float64,bottom as float64));
+        if(preset==""){preset="LT";}
+        let rt=canvas.RtPreset(preset,x,y,w,h);
         if(particles){
             if(self.emitters.Len()>=32){return "more than 32 emitters";}
+            if(preset.Contains("S")){return "particle bounds must have a fixed size";}
             let e=fx.Create(label,w,h,color);
             if(e.error!=""){return e.error;}
             if(self.particles+e.source.capacity>1024){return "more than 1024 particles";}
             if(ui.CanvasAddParticles(sys,0,parent,rt,e.source,e.additive)<0){return "invalid emitter binding";}
             self.particles+=e.source.capacity;self.emitters.Push(e);
+        }else if(picture){
+            ui.CanvasAddElement(sys,0,parent,rt,"image",color,label,true);
+        }else if(group){
+            ui.CanvasAddElement(sys,0,parent,rt,"group",color,"",kind!="RectTransform");
         }else{ui.CanvasAddElement(sys,0,parent,rt,kind,color,label,true);}
         return "";
     }
@@ -169,7 +193,13 @@ pub fn Decode(text:string)->Asset {
     ui.CanvasLayout(sys);
     var pixels:int64=0;i=0;
     while(i<sys.elements.Len()){
-        let r=sys.elements.Get(i).draw_rect;
+        let el=sys.elements.Get(i);let bounds=el.rect;
+        var x=bounds.x;var y=bounds.y;
+        if(el.parent_id>=0){let p=sys.elements.Get(el.parent_id as int32).rect;x-=p.x;y-=p.y;}
+        if(bounds.w<1.0 || bounds.w>4096.0 || bounds.h<1.0 || bounds.h>4096.0 ||
+           Math.Abs(x)>4096.0 || Math.Abs(y)>4096.0){return Fail(i+2,"invalid resolved RectTransform");}
+        if(el.kind=="group"){i+=1;continue;}
+        let r=el.draw_rect;
         pixels+=(r.w as int64)*(r.h as int64);
         if(pixels>1048576){return Fail(i+2,"clipped element area exceeds 1048576 pixels");}
         i+=1;

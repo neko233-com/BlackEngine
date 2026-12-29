@@ -56,7 +56,7 @@ $ids=@{}
 foreach($node in $doc.nodes){
     if(!$node.Contains('ui')){continue}
     $kind='RectTransform'
-    foreach($k in 'VirtualList','Button','DateTimePicker','DatePicker','TimePicker','Slider','Toggle','Text','RawImage','Image','RectMask2D'){
+    foreach($k in 'VirtualList','Button','DateTimePicker','DatePicker','TimePicker','Slider','Toggle','ProgressBar','HealthBar','Text','RawImage','Image','RectMask2D','RectMask'){
         if($node.ui -ccontains $k){$kind=$k;break}
     }
     $parent=0L
@@ -73,8 +73,13 @@ foreach($node in $doc.nodes){
     $color=0xe2e8f0;$text=''
     if($kind -ceq 'Button'){$color=0x2362a9;$text='Button'}
     if($kind -ceq 'Text'){$color=0xffffff;$text='Text'}
+    if($kind -ceq 'ProgressBar'){$color=0x419aff;$text='50'}
+    if($kind -ceq 'HealthBar'){$color=0x36cf91;$text='100'}
     if($kind -ceq 'VirtualList'){$color=0x303744}
     [void]$body.AppendLine("    hud.Node($id,$parent,`"$kind`",$visible,$x,$y,$sx,$sy,0,0,$color,`"$text`");")
+    if($node.ui -ccontains 'RectMask2D' -or $node.ui -ccontains 'RectMask'){
+        [void]$body.AppendLine("    hud.Mask($id);")
+    }
 }
 if($objects){
     [void]$body.AppendLine(@"
@@ -92,7 +97,7 @@ if($objects){
     return output;
 "@)
 }else{[void]$body.AppendLine('    return hud.Finish();')}
-foreach($name in 'runtime/PlayerHud.wang','ui/DateTimePicker.wang'){
+foreach($name in 'runtime/PlayerHud.wang','ui/DateTimePicker.wang','ui/ProgressBar.wang'){
     $from="$engine/src/$name";$dest="$dir/$name"
     [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest))
     if(![IO.File]::Exists($dest)){[IO.File]::Copy($from,$dest)}

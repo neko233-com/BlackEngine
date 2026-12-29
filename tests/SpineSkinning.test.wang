@@ -1,0 +1,139 @@
+// Independent reconstruction of the public textures. A successful solve is
+// insufficient: compare the exact controls, vertices, UVs and emitted order.
+import spine2d;
+import "../src/lib/spine/Runtime.wang" as runtime;
+import "SpineCases.wang" as cases;
+@Version("1")
+fn Near(x:float64,y:float64){Assert(Math.Abs(x-y)<0.000001);}
+fn ComparePose(a:spine2d.Rig,b:spine2d.Rig){
+    AssertEq(a.time,b.time);AssertEq(a.solver.clock,b.solver.clock);
+    AssertEq(a.current,b.current);AssertEq(a.level,b.level);
+    AssertEq(Json.Stringify(a.Events()),Json.Stringify(b.Events()));
+    for i in 0..b.model.bones.Len(){
+        let p=b.model.bones.Get(i);let k=i*8;let g=a.gpu;
+        Near(p.a,g.palette.Get(k));Near(p.b,g.palette.Get(k+1));Near(p.tx,g.palette.Get(k+2));
+        Near(p.c,g.palette.Get(k+4));Near(p.d,g.palette.Get(k+5));Near(p.ty,g.palette.Get(k+6));
+    }
+}
+fn CompareGeometry(a:spine2d.Rig,b:spine2d.Rig){
+    let g=a.gpu;var cursor:int32=0;var slot:int32=0;
+    for i in 0..g.order.Len(){
+        let id=g.order.Get(i);let piece=g.pieces.Get(i);if(piece<0){continue;}
+        let source=a.model.pieces.Get(piece);if(source.region<0){continue;}
+        var count:int32=6;if(source.kind!=0){count=a.model.pieces.Get(source.source).indices.Len();}
+        let color=(a.model.bones.Len()+id)*8;
+        if(g.palette.Get(color+3)<=0.0){cursor+=count;continue;}
+        let surface=b.surfaces.Get(slot);slot+=1;
+        AssertEq(surface.slot,id);AssertEq(surface.indices.Len(),count);
+        Near(g.palette.Get(color+3),surface.opacity);
+        for j in 0..count{
+            let at=surface.indices.Get(j)*4;let v=g.indices.Get(cursor)*8;cursor+=1;
+            let start=g.vertices.Get(v) as int32;let size=g.vertices.Get(v+1) as int32;
+            let delta=g.vertices.Get(v+5) as int32;
+            var x=0.0;var y=0.0;
+            for h in 0..size{
+                let z=(start+h)*4;let k=(g.weights.Get(z+2) as int32)*8;
+                var u=g.weights.Get(z);var t=g.weights.Get(z+1);
+                if(delta>=0){u+=g.palette.Get(4*(delta+h));t+=g.palette.Get(4*(delta+h)+1);}
+                let weight=g.weights.Get(z+3);
+                x+=weight*(g.palette.Get(k+2)+g.palette.Get(k)*u+g.palette.Get(k+1)*t);
+                y+=weight*(g.palette.Get(k+6)+g.palette.Get(k+4)*u+g.palette.Get(k+5)*t);
+            }
+            Near(x,surface.xyuv.Get(at));Near(y,surface.xyuv.Get(at+1));
+            Near(g.vertices.Get(v+2),surface.xyuv.Get(at+2));Near(g.vertices.Get(v+3),surface.xyuv.Get(at+3));
+        }
+    }
+    AssertEq(slot,b.count);AssertEq(cursor,g.indices.Len());
+}
+fn Verify(name:string){
+    let a=cases.Rig(name);let b=cases.Rig(name);let path=runtime.Skinning("gpu");
+    let baseline=a.cpu_frames;let ticks=cases.Steps();
+    for i in 0..ticks.Len(){
+        cases.Drive(a,name,i);cases.Drive(b,name,i);
+        let n=ticks.Get(i);
+        Assert(b.Update(n));
+        if(name=="emptyThenVisible" && (i==2 || i==3)){
+            Assert(path.Update(a,n,true,4096) && path.active=="empty" && b.count==0);
+            Assert(!a.gpu.ready && a.cpu_frames==baseline && a.time==b.time);
+            AssertEq(Json.Stringify(a.Events()),Json.Stringify(b.Events()));continue;
+        }
+        if(!path.Update(a,n,true,4096) || path.active!="gpu" || !a.gpu.ready || path.fallbacks!=0){
+            Panic("GPU solve "+name+" "+a.error+" "+path.reason);
+        }
+        AssertEq(a.cpu_frames,baseline);AssertEq(a.count,0);AssertEq(a.gpu.fallbacks,0);
+        AssertEq(a.gpu.submissions,i+1-path.empty);AssertEq(a.gpu.palette.Len(),a.gpu.palette_rows*1024);
+        AssertEq(a.gpu.weights.Len(),a.gpu.weight_rows*1024);AssertEq(a.triangles*3,a.gpu.indices.Len());
+        ComparePose(a,b);
+        if(name.StartsWith("weights")){AssertEq(path.maxWeights,ParseI64(name.Substr(7,name.Len()-7)));}
+        if(!cases.HasMask(name)){CompareGeometry(a,b);}
+        else{
+            var masks:int32=1;
+            if(name=="twoClips"){masks=2;}
+            if(name=="clipSwitch" && (i==2 || i==3)){masks=0;}
+            AssertEq(path.masks,masks);
+            if(masks>0){
+                AssertEq(path.passes.Get(0).page,-1);
+                var mode:int32=1;if(name=="inverse"){mode= -1;}
+                if((name=="combined" && i==3) || (name=="disabledEnd" && (i==2 || i==3))){mode=0;} // hidden end slot
+                if(path.passes.Get(1).clip!=mode){Panic(name+" wrong clip range at "+ToString(i));}
+                AssertEq(path.passes.Get(path.used-1).clip,0);
+            }
+        }
+        if(name=="bones" || name=="physics" || name=="tint" || name=="deform" || name=="movingClip"){
+            AssertEq(a.gpu.revision,1);
+        }
+        if(name=="clip256"){AssertEq(path.maxWeights,256);}
+        if(name=="skinBone"){AssertEq(a.model.bones.Get(1).enabled,i==1);}
+        if(name=="tracks" && i==2){AssertEq(a.current,a.model.clipIds.Get("turn"));}
+        if(name=="wardrobe" && i==1){AssertEq(path.passes.Get(0).page,1);}
+        if(name=="alpha" && i==2){AssertEq(b.count,3);}
+    }
+    a.Close();b.Close();
+}
+@Test
+fn AllParsedChannelKindsAndAttachments(){
+    let seen:Map<int32,bool> = Map.New();
+    for name in cases.Names(){
+        if(name.StartsWith("weights") || name.StartsWith("version-") || (name.StartsWith("seq-") && name!="seq-loop")){continue;}
+        let a=cases.Rig(name);
+        for clip in a.model.clips{for ch in clip.channels{seen.Set(ch.kind,true);}}
+        a.Close();Verify(name);
+    }
+    for i in 0..35{if(!seen.GetOr(i as int32,false)){Panic("untested timeline "+ToString(i));}}
+    Assert(seen.Has(40) && seen.Has(41));
+}
+@Test
+fn AllSequenceModesAndJsonVersions(){
+    for name in cases.Names(){
+        if((name.StartsWith("seq-") && name!="seq-loop") || name.StartsWith("version-")){Verify(name);}
+    }
+}
+@Test
+fn BeyondSixteenNoWeightsDiscarded(){
+    for name in cases.Names(){if(name.StartsWith("weights")){Verify(name);}}
+}
+@Test
+fn EmptyLayoutRecoveryAndDeviceFailure(){
+    let a=cases.Rig("combined");let g=runtime.Skinning("gpu");let before=a.cpu_frames;
+    Assert(g.Update(a,1,true,4096));
+    for slot in ["cloth","badge","mouth","glow"]{Assert(a.Slot(slot,""));}
+    Assert(g.Update(a,3,true,4096));AssertEq(g.empty,1);AssertEq(g.active,"empty");
+    Assert(!a.gpu.ready && a.count==0 && a.triangles==0 && a.cpu_frames==before);
+    for slot in ["cloth","badge","mouth","glow"]{a.Reset(slot);}
+    Assert(g.Update(a,0,true,4096));Assert(a.gpu.ready && g.fallbacks==0);
+    Assert(g.Update(a,1,true,32));AssertEq(g.active,"cpu");AssertEq(g.reason,"GPU texture limit");
+    Assert(g.Update(a,1,true,4096) && a.gpu.ready);
+    let t=a.time;Assert(g.Fallback(a,"lost"));AssertEq(a.time,t);
+    Assert(g.Update(a,1,true,4096) && !a.gpu.ready && g.disabled);AssertEq(g.fallbacks,2);
+    a.Close();
+}
+@Test
+fn InvalidSamplesAreNeverGpuPasses(){
+    let a=cases.Rig("clip");let g=runtime.Skinning("gpu");
+    Assert(g.Update(a,1,true,4096));
+    let t=a.time;Assert(!g.Update(a,-1,true,4096) && !a.gpu.ready);
+    Assert(!g.Update(a,601,true,4096));AssertEq(a.time,t);
+    AssertEq(a.gpu.submissions,1);AssertEq(g.fallbacks,0);
+    Assert(!runtime.Skinning("bogus").Update(a,1,true,4096));
+    a.Close();Assert(!g.Update(a,1,true,4096));
+}
