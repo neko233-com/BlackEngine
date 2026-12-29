@@ -28,6 +28,10 @@ sh ./install.sh --package ./blackengine-0.4.14-preview.1-macos-arm64-Full.dmg
 
 清单在其他位置时，用 `-Checksums` 或 `--checksums` 指定文件路径。校验模式只比对安装包名称、版本和 SHA-256，不挂载映像、不调用系统安装程序。清单无对应条目、条目重复或摘要不符时都会停止。
 
+## 外部安装器计划接口（wang-pc-installer）
+
+`tools/installer.lock.json` 固定外部 `neko233-com/wang-pc-installer` 的精确提交；不 vendored、不跟随浮动分支、不执行安装或提权。`be installer manifest PAYLOAD --product blackengine.studio --version X.Y.Z --target macos-arm64 --entry BlackEngine.app/Contents/MacOS/BlackEngine --out FILE [--scope user|system]` 在明确给出的载荷目录中逐个哈希常规文件，生成 `wang-pc-installer-manifest/1` 规范清单（上限 512 文件）；`be installer verify FILE` 严格复解析校验。接收方/观察文本与回执可由 `tools/source/Installer.wang` 生成并交给外部 CLI 的只读 `manifest` 或显式 `--dry-run` 计划命令（可执行文件路径通过 `WANG_PC_INSTALLER` 指定）。上游当前仅提供清单与 dry-run 规划，不含实际安装执行器；外部 CLI 缺失或版本不匹配时显式报错，不静默跳过。
+
 ## 从稳定版安装
 
 下载并检查适用脚本后，在脚本所在目录执行。脚本通过 HTTPS 获取官方最新稳定版清单，再下载该版本的安装包。需要固定稳定版时，追加 `-Version X.Y.Z` 或 `--version X.Y.Z`。如果该版本尚未提供目标平台的安装包，脚本会退出并说明原因。

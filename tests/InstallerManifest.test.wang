@@ -1,0 +1,129 @@
+import "../tools/source/Installer.wang" as installer;
+import fs;
+@Version("1")
+
+fn Sha(s:string)->string{return Crypto.Sha256(s);}
+fn File(path:string,size:int64,sha:string)->installer.PackageFile{
+    return new installer.PackageFile{path:path,size:size,sha256:sha};
+}
+fn Files()->List<installer.PackageFile>{
+    const a=Sha("a");const b=Sha("b");const c=Sha("c");
+    return [File("BlackEngine.app/Contents/MacOS/BlackEngine",12,a),
+            File("BlackEngine.app/Contents/Resources/BlackEngine/distribution.json",9,c),
+            File("BlackEngine.app/Contents/Resources/License.txt",5,b)];
+}
+
+@Test
+fn CanonicalManifestRoundTripsAndMatchesUpstreamWireFormat(){
+    const files=Files();
+    const text=installer.Canonical("blackengine.studio","0.4.14","macos-arm64","user",
+        "BlackEngine.app/Contents/MacOS/BlackEngine",files);
+    Assert(text!="");Assert(text.StartsWith("wang-pc-installer-manifest/1\n"));
+    Assert(text.Contains("\nAOT\nBlackEngine.app/Contents/MacOS/BlackEngine\n\n\n3\n"));
+    AssertEq(text.Split("\n").Get(10),"BlackEngine.app/Contents/MacOS/BlackEngine\t12\t"+Sha("a"));
+    const check=installer.Verify(text);
+    AssertEq(check.Get("ok"),Json.FromBool(true));
+    AssertEq(check.Get("files"),Json.FromI64(3));
+    AssertEq(h_str(check,"product"),"blackengine.studio");
+    AssertEq(h_str(check,"version"),"0.4.14");
+    AssertEq(h_str(check,"target"),"macos-arm64");
+    AssertEq(h_str(check,"scope"),"user");
+    AssertEq(h_str(check,"entry"),"BlackEngine.app/Contents/MacOS/BlackEngine");
+    AssertEq(h_str(check,"sha256"),Sha(text));
+}
+
+fn h_str(o:json,key:string)->string{return Json.AsString(Json.Get(o,key));}
+
+@Test
+fn PortablePathsOrderAndEntryAreEnforced(){
+    Assert(installer.PathValid("BlackEngine-Editor.exe"));
+    Assert(installer.PathValid("BlackEngine.app/Contents/Resources/BlackEngine/be"));
+    Assert(!installer.PathValid("../escape.txt"));
+    Assert(!installer.PathValid("/abs/path"));
+    Assert(!installer.PathValid("dir\\file"));
+    Assert(!installer.PathValid("file.txt:stream"));
+    Assert(!installer.PathValid("con"));
+    Assert(!installer.PathValid("COM9.log"));
+    Assert(!installer.PathValid("trailing."));
+    Assert(!installer.PathValid(".hidden"));
+    Assert(installer.PathValid("a/b_c-1.2.txt"));
+    const entry="BlackEngine.app/Contents/MacOS/BlackEngine";const sha=Sha("x");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14-preview.1","macos-arm64","user",entry,[File(entry,1,sha)]),"");
+    AssertEq(installer.Canonical("BlackEngine","0.4.14","macos-arm64","user",entry,[File(entry,1,sha)]),"");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","linux-x64","user",entry,[File(entry,1,sha)]),"");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","macos-arm64","admin",entry,[File(entry,1,sha)]),"");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","macos-arm64","user","bootstrap/bin/Editor",
+        [File("bootstrap/bin/Editor",1,sha)]),"");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine.app/Contents/MacOS/BlackEngine",
+        [File("BlackEngine.app/Contents/MacOS/BlackEngine",1,sha)]),"");
+    // Case-only ancestor collision and duplicate case-insensitive paths.
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine-Editor.exe",
+        [File("Data/A.txt",1,sha),File("data/B.txt",1,sha),File("BlackEngine-Editor.exe",1,sha)]),"");
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine-Editor.exe",
+        [File("BlackEngine-Editor.exe",1,sha),File("BLACKENGINE-EDITOR.EXE",1,sha)]),"");
+    // Wrong ASCII case-insensitive sort order.
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine-Editor.exe",
+        [File("BlackEngine-Editor.exe",1,sha),File("a.txt",1,sha)]),"");
+    const sorted=installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine-Editor.exe",
+        [File("a.txt",1,sha),File("BlackEngine-Editor.exe",2,sha)]);
+    Assert(sorted!="");AssertEq(installer.Verify(sorted).Get("ok"),Json.FromBool(true));
+    // File count cap.
+    const many:List<installer.PackageFile> = List.New();
+    for i in 0..512{many.Push(File("f"+ToString(i)+".txt",1,sha));}
+    many.Push(File("BlackEngine-Editor.exe",1,sha));
+    AssertEq(installer.Canonical("blackengine.studio","0.4.14","windows-x64","user","BlackEngine-Editor.exe",many),"");
+}
+
+@Test
+fn ObservationsAndReceiptsUseExactCanonicalText(){
+    const rows:List<installer.Observation> = [
+        new installer.Observation{path:"b.txt",kind:"file",size:2,sha256:Sha("bb")},
+        new installer.Observation{path:"A.txt",kind:"missing",size:0,sha256:""},
+        new installer.Observation{path:"c.txt",kind:"other",size:0,sha256:""}];
+    const text=installer.ObservationsText(rows);
+    Assert(text.StartsWith("wang-pc-installer-observations/1\n"));
+    Assert(text.Contains("\nA.txt\tmissing\t0\t\n"));
+    Assert(text.Contains("\nb.txt\tfile\t2\t"+Sha("bb")+"\n"));
+    Assert(text.Contains("\nc.txt\tother\t0\t\n"));
+    Assert(text.IndexOf("A.txt")<text.IndexOf("b.txt") && text.IndexOf("b.txt")<text.IndexOf("c.txt"));
+    AssertEq(installer.ObservationsText([new installer.Observation{path:"bad",kind:"file",size:1,sha256:""}]),"");
+    AssertEq(installer.ReceiptText(-1,"absent"),"");
+    AssertEq(installer.ReceiptText(0,"absent"),"wang-pc-installer-receipt/1\n0\nabsent\n");
+    const canonical=installer.Canonical("blackengine.studio","0.4.14","macos-arm64","user",
+        "BlackEngine.app/Contents/MacOS/BlackEngine",Files());
+    const receipt=installer.ReceiptText(3,canonical);
+    Assert(receipt.StartsWith("wang-pc-installer-receipt/1\n3\npresent\n"));
+    Assert(receipt.EndsWith(canonical));
+    AssertEq(installer.ReceiptText(3,"not a manifest"),"");
+}
+
+@Test
+fn ReleaseVersionNormalizesPreviewTagsAndRejectsInvalid(){
+    AssertEq(installer.ReleaseVersion("0.4.14-preview.1"),"0.4.14");
+    AssertEq(installer.ReleaseVersion("1.0.0"),"1.0.0");
+    AssertEq(installer.ReleaseVersion("0.4.14-rc.2"),"0.4.14");
+    AssertEq(installer.ReleaseVersion(""),"");
+    AssertEq(installer.ReleaseVersion("preview"),"");
+    AssertEq(installer.ReleaseVersion("1.2"),"");
+}
+
+@Test
+fn FromDirectoryHashesOnlyDeclaredPayloadFiles(){
+    const root=fs.temp_dir("be-installer-manifest");
+    const payload=fs.join(root,"payload");
+    fs.mkdir_all(fs.join(payload,"BlackEngine.app/Contents/MacOS"));
+    fs.mkdir_all(fs.join(payload,"BlackEngine.app/Contents/Resources"));
+    const entry="BlackEngine.app/Contents/MacOS/BlackEngine";
+    const other="BlackEngine.app/Contents/Resources/License.txt";
+    fs.write_text(fs.join(payload,entry),"launcher");
+    fs.write_text(fs.join(payload,other),"MIT");
+    const result=installer.FromDirectory(payload,"blackengine.studio","0.4.14","macos-arm64","user",entry);
+    AssertEq(result.Get("ok"),Json.FromBool(true));
+    AssertEq(result.Get("files"),Json.FromI64(2));
+    AssertEq(h_str(result,"sha256"),Sha(h_str(result,"canonical")));
+    const verified=installer.Verify(h_str(result,"canonical"));
+    AssertEq(verified.Get("ok"),Json.FromBool(true));
+    const missing=installer.FromDirectory(payload,"blackengine.studio","0.4.14","macos-arm64","user","BlackEngine.app/Contents/MacOS/Absent");
+    AssertEq(missing.Get("ok"),Json.FromBool(false));
+    AssertEq(h_str(missing,"error"),"invalid_file_order_path_or_digest");
+}

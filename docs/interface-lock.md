@@ -1,6 +1,6 @@
 # BlackEngine — interface lock & lane ownership
 
-The checkout CLI is `tools/be.wang`. Use `be impact`, `be test`, `be unit`, `be stage --out DIR`, `be verify --out DIR`, `be accept DIR --demos` and `be pack --out DIR`. Native `be player wechat|douyin PROJECT [OUT]` exports 2D projects through the Web SDK and Node. The installation CLI remains separate from checkout-only build and test operations.
+The checkout CLI is `tools/be.wang`. Use `be impact`, `be test`, `be unit`, `be stage --out DIR`, `be verify --out DIR`, `be accept DIR --demos` and `be pack --out DIR`. `be installer manifest|verify|cli` produces canonical `wang-pc-installer-manifest/1` text from an explicit payload directory and bridges to the externally pinned `wang-pc-installer` read-only dry-run CLI. Native `be player wechat|douyin PROJECT [OUT]` exports 2D projects through the Web SDK and Node. The installation CLI remains separate from checkout-only build and test operations.
 
 Frozen contract for parallel lanes. **Do not change a signature here without editing this file in the same commit.**
 

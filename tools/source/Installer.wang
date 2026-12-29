@@ -1,0 +1,279 @@
+// Integration with the external wang-pc-installer toolchain. This module owns
+// canonical wang-pc-installer-manifest/1 generation, receipt/observation text
+// and an explicit read-only CLI bridge. It never installs, elevates, deletes,
+// modifies registry state or follows a floating upstream branch.
+import os;
+import "Host.wang" as h;
+@Version("1")
+
+const HEADER:string="wang-pc-installer-manifest/1";
+const OBSERVATIONS:string="wang-pc-installer-observations/1";
+const RECEIPT:string="wang-pc-installer-receipt/1";
+const MAX_FILES:int32=512;
+const MAX_BYTES:int64=1099511627776;
+const MAX_MANIFEST:int32=196608;
+const MAX_OBSERVATIONS:int32=524288;
+
+pub class PackageFile { path:string;size:int64;sha256:string; }
+pub class Observation { path:string;kind:string;size:int64;sha256:string; }
+
+fn Lower(s:string)->string{return s.ToLower();}
+fn Digit(c:int64)->bool{return c>=48 && c<=57;}
+fn Alpha(c:int64)->bool{return c>=65 && c<=90 || c>=97 && c<=122;}
+fn LowerAlpha(c:int64)->bool{return c>=97 && c<=122;}
+fn Hex(text:string,n:int32)->bool{
+    if(text.Len()!=n){return false;}
+    for i in 0..n{
+        const c=text.AsBytes()[i] as int64;
+        if(!Digit(c) && !(c>=97 && c<=102)){return false;}
+    }
+    return true;
+}
+fn ProductId(text:string)->bool{
+    if(text.Len()<3 || text.Len()>96){return false;}
+    const parts=text.Split(".");if(parts.Len()<2 || parts.Len()>8){return false;}
+    for i in 0..parts.Len(){
+        const b=parts.Get(i as int32).AsBytes();
+        if(b.Len()<1 || b.Len()>32 || !LowerAlpha(b[0] as int64) ||
+           !(LowerAlpha(b[b.Len()-1] as int64) || Digit(b[b.Len()-1] as int64))){return false;}
+        for j in 0..b.Len(){
+            const c=b[j] as int64;
+            if(!LowerAlpha(c) && !Digit(c) && c!=45){return false;}
+        }
+    }
+    return true;
+}
+fn VersionParts(text:string)->List<int32>{
+    const out:List<int32> = List.New();
+    if(text.Len()<5 || text.Len()>20){return out;}
+    const p=text.Split(".");if(p.Len()!=3){return out;}
+    for i in 0..3{
+        const b=p.Get(i as int32).AsBytes();
+        if(b.Len()<1 || b.Len()>6 || (b.Len()>1 && b[0]==48)){return List.New();}
+        var value:int32=0;
+        for j in 0..b.Len(){
+            const c=b[j] as int32;
+            if(c<48 || c>57){return List.New();}
+            value=value*10+c-48;
+        }
+        out.Push(value);
+    }
+    return out;
+}
+// Release tags such as 0.4.14-preview.1 map to the canonical numeric version.
+pub fn ReleaseVersion(raw:string)->string{
+    const core=raw.Split("-").Get(0);
+    if(VersionParts(core).Len()==3){return core;}
+    return "";
+}
+pub fn TargetValid(target:string)->bool{
+    return target=="windows-x64" || target=="macos-arm64" || target=="macos-x64";
+}
+fn SegmentReserved(segment:string)->bool{
+    const base=segment.ToLower().Split(".").Get(0);
+    if(["con","prn","aux","nul","conin$","conout$"].Contains(base)){return true;}
+    if(base.Len()==4 && (base.StartsWith("com") || base.StartsWith("lpt"))){
+        const c=base.AsBytes()[3] as int64;if(Digit(c)){return true;}
+    }
+    return false;
+}
+pub fn PathValid(path:string)->bool{
+    if(path.Len()<1 || path.Len()>240){return false;}
+    const segments=path.Split("/");if(segments.Len()<1 || segments.Len()>24){return false;}
+    for i in 0..segments.Len(){
+        const s=segments.Get(i as int32);const b=s.AsBytes();
+        if(b.Len()<1 || b.Len()>64){return false;}
+        const first=b[0] as int64;const last=b[b.Len()-1] as int64;
+        if(!(Alpha(first) || Digit(first) || first==95) || last==46){return false;}
+        if(SegmentReserved(s)){return false;}
+        for j in 0..b.Len(){
+            const c=b[j] as int64;
+            if(!(Alpha(c) || Digit(c) || c==45 || c==46 || c==95)){return false;}
+        }
+    }
+    return true;
+}
+fn EntryValid(target:string,entry:string)->bool{
+    if(!PathValid(entry)){return false;}
+    if(target=="windows-x64"){return entry.ToLower().EndsWith(".exe");}
+    const parts=entry.Split("/");
+    return parts.Len()==4 && parts.Get(0).EndsWith(".app") &&
+        parts.Get(1)=="Contents" && parts.Get(2)=="MacOS" && parts.Get(3)!="";
+}
+fn CompareLower(a:string,b:string)->int32{
+    const x=a.ToLower().AsBytes();const y=b.ToLower().AsBytes();
+    var n=x.Len();if(y.Len()<n){n=y.Len();}
+    var i:int32=0;
+    while(i<n){
+        if(x[i]<y[i]){return -1;}
+        if(x[i]>y[i]){return 1;}
+        i+=1;
+    }
+    if(x.Len()<y.Len()){return -1;}
+    if(x.Len()>y.Len()){return 1;}
+    return 0;
+}
+fn HasAncestor(lower:string,seen:Map<string,bool>)->bool{
+    const parts=lower.Split("/");var prefix="";var i:int32=0;
+    while(i<parts.Len()-1){
+        if(i>0){prefix+="/";}
+        prefix+=parts.Get(i);
+        if(seen.Has(prefix)){return true;}
+        i+=1;
+    }
+    return false;
+}
+// Exact canonical text accepted by wang-pc-installer ParseCanonicalManifest.
+pub fn Canonical(product:string,version:string,target:string,scope:string,entry:string,files:List<PackageFile>)->string{
+    if(!ProductId(product) || VersionParts(version).Len()!=3 || !TargetValid(target) ||
+       !(scope=="user" || scope=="system") || !EntryValid(target,entry) ||
+       files.Len()<1 || files.Len()>MAX_FILES){return "";}
+    var canonical=HEADER+"\n"+product+"\n"+version+"\n"+target+"\n"+scope+"\nAOT\n"+entry+"\n\n\n"+
+        ToString(files.Len())+"\n";
+    const seen:Map<string,bool> = Map.New();const spellings:Map<string,string> = Map.New();
+    var previous="";var total:int64=0;var entryFound=false;
+    var i:int32=0;
+    while(i<files.Len()){
+        const f=files.Get(i);const lower=Lower(f.path);
+        if(!PathValid(f.path) || f.size<0 || f.size>MAX_BYTES || !Hex(f.sha256,64) ||
+           total>MAX_BYTES-f.size || seen.Has(lower) || HasAncestor(lower,seen) ||
+           (i>0 && CompareLower(previous,lower)>=0)){return "";}
+        const parts=f.path.Split("/");var prefix="";var j:int32=0;
+        while(j<parts.Len()){
+            if(j>0){prefix+="/";}
+            prefix+=parts.Get(j);
+            const key=Lower(prefix);
+            if(spellings.Has(key) && spellings.Get(key)!=prefix){return "";}
+            spellings.Set(key,prefix);j+=1;
+        }
+        if(f.path==entry){entryFound=true;}
+        total+=f.size;seen.Set(lower,true);previous=lower;
+        canonical+=f.path+"\t"+ToString(f.size)+"\t"+f.sha256+"\n";
+        if(canonical.Len()>MAX_MANIFEST){return "";}
+        i+=1;
+    }
+    if(!entryFound){return "";}
+    return canonical;
+}
+pub fn Verify(text:string)->json{
+    const result=h.Report();
+    const lines=text.Split("\n");
+    if(text.Len()<1 || text.Len()>MAX_MANIFEST || lines.Len()<12 ||
+       lines.Get(0)!=HEADER || lines.Get(lines.Len()-1)!=""){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_manifest_header");return result;
+    }
+    const count=ParseI64(lines.Get(9));
+    if(count<1 || count>MAX_FILES || lines.Len()!=11+(count as int32)){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_manifest_file_count");return result;
+    }
+    const files:List<PackageFile> = List.New();var i:int32=0;
+    while(i<(count as int32)){
+        const cols=lines.Get(10+i).Split("\t");
+        if(cols.Len()!=3){
+            Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_file_line");return result;
+        }
+        const size=ParseI64(cols.Get(1));
+        if(size<0 || size>MAX_BYTES){
+            Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_file_size");return result;
+        }
+        files.Push(new PackageFile{path:cols.Get(0),size:size,sha256:cols.Get(2)});i+=1;
+    }
+    const rebuilt=Canonical(lines.Get(1),lines.Get(2),lines.Get(3),lines.Get(4),lines.Get(6),files);
+    if(rebuilt!=text || rebuilt==""){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","noncanonical_manifest");return result;
+    }
+    h.Text(result,"product",lines.Get(1));h.Text(result,"version",lines.Get(2));
+    h.Text(result,"target",lines.Get(3));h.Text(result,"scope",lines.Get(4));
+    h.Text(result,"entry",lines.Get(6));h.Text(result,"sha256",Crypto.Sha256(text));
+    Json.Put(result,"files",Json.FromI64(count));return result;
+}
+pub fn ObservationsText(rows:List<Observation>)->string{
+    if(rows.Len()>MAX_FILES*2 || rows.Len()>MAX_OBSERVATIONS/120){return "";}
+    const sorted:List<Observation> = List.New();
+    for r in rows{
+        if(!PathValid(r.path) || !(r.kind=="file" || r.kind=="missing" || r.kind=="other")){return "";}
+        if(r.kind=="file"){
+            if(r.size<0 || r.size>MAX_BYTES || !Hex(r.sha256,64)){return "";}
+        }else if(r.size!=0 || r.sha256!=""){return "";}
+        sorted.Push(new Observation{path:r.path,kind:r.kind,size:r.size,sha256:r.sha256});
+    }
+    var i:int32=1;
+    while(i<sorted.Len()){
+        const key=sorted.Get(i as int32);var j:int32=i-1;
+        while(j>=0 && CompareLower(sorted.Get(j as int32).path,key.path)>0){j-=1;}
+        sorted.Insert(j+1,key);sorted.Remove(i+1);i+=1;
+    }
+    var text=OBSERVATIONS+"\n";var previous="";
+    for i in 0..sorted.Len(){
+        const r=sorted.Get(i as int32);const lower=Lower(r.path);
+        if(i>0 && CompareLower(previous,lower)>=0){return "";}
+        previous=lower;text+=r.path+"\t"+r.kind+"\t"+ToString(r.size)+"\t"+r.sha256+"\n";
+        if(text.Len()>MAX_OBSERVATIONS){return "";}
+    }
+    return text;
+}
+pub fn ReceiptText(revision:int64,canonical:string)->string{
+    if(revision<0){return "";}
+    if(canonical=="absent"){return RECEIPT+"\n"+ToString(revision)+"\nabsent\n";}
+    if(Verify(canonical).Get("ok")!=Json.FromBool(true)){return "";}
+    return RECEIPT+"\n"+ToString(revision)+"\npresent\n"+canonical;
+}
+// Build a canonical manifest from an explicitly provided payload directory.
+// Only regular files inside the directory are hashed; unrelated user files are
+// never scanned. The entry must be declared among the payload files.
+pub fn FromDirectory(dir:string,product:string,version:string,target:string,scope:string,entry:string)->json{
+    const result=h.Report();
+    if(!h.Exists(dir) || h.File(dir)){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_payload_directory");return result;
+    }
+    if(VersionParts(version).Len()!=3 || !ProductId(product) || !TargetValid(target) ||
+       !(scope=="user" || scope=="system") || !EntryValid(target,entry)){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_manifest_scope");return result;
+    }
+    const paths=h.Walk(dir);
+    if(paths.Len()>MAX_FILES){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","file_count_limit");return result;
+    }
+    const files:List<PackageFile> = List.New();var total:int64=0;
+    for raw in paths{
+        const path=raw.Replace("\\","/");
+        if(!h.File(dir+"/"+raw)){continue;}
+        const size=h.Bytes(dir+"/"+raw);total+=size;
+        files.Push(new PackageFile{path:path,size:size,sha256:h.Digest(dir+"/"+raw)});
+    }
+    if(total>MAX_BYTES){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","logical_size_limit");return result;
+    }
+    const canonical=Canonical(product,version,target,scope,entry,files);
+    if(canonical==""){
+        Json.Put(result,"ok",Json.FromBool(false));h.Text(result,"error","invalid_file_order_path_or_digest");return result;
+    }
+    h.Text(result,"canonical",canonical);h.Text(result,"sha256",Crypto.Sha256(canonical));
+    Json.Put(result,"files",Json.FromI64(files.Len()));Json.Put(result,"totalBytes",Json.FromI64(total));
+    return result;
+}
+// Explicit external CLI bridge. Requires an authorized binary path in
+// WANG_PC_INSTALLER; only read-only manifest checks and --dry-run plans pass.
+pub fn Cli(args:List<string>)->json{
+    const result=h.Report();
+    const exe=h.Path(os.env("WANG_PC_INSTALLER"));
+    if(exe=="" || !h.File(exe)){
+        Json.Put(result,"ok",Json.FromBool(false));
+        h.Text(result,"error","Set WANG_PC_INSTALLER to the pinned wang-pc-installer binary");
+        return result;
+    }
+    h.Need(args.Len()>0,"Select an installer command");
+    const cmd=args.Get(0);
+    const allowed=["manifest","install","repair","update","uninstall"];
+    h.Need(allowed.Contains(cmd),"Unsupported installer command "+cmd);
+    const call:List<string> = [cmd];var i:int32=1;
+    while(i<args.Len()){call.Push(args.Get(i));i+=1;}
+    if(cmd!="manifest"){
+        h.Need(call.Contains("--dry-run"),"Installer planning requires --dry-run");
+    }
+    const run=Sys.Exec(exe,call,h.Root());
+    Json.Put(result,"exit",Json.FromI64(Json.AsI64(Json.Get(run,"code"))));
+    h.Text(result,"stdout",h.Str(run,"stdout"));h.Text(result,"stderr",h.Str(run,"stderr"));
+    Json.Put(result,"ok",Json.FromBool(h.Success(run)));
+    return result;
+}
