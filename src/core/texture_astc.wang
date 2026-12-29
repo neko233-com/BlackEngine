@@ -1584,10 +1584,22 @@ fn hdr_alpha(v6in: int64, v7in: int64) -> List<int64> {
     return out;
 }
 
+class HdrFlags {
+    rgb: int64;
+    alpha: int64;
+
+    fn SetEncoding(rgbLns: bool, alphaLns: bool) {
+        self.rgb = 0;
+        self.alpha = 0;
+        if (rgbLns) { self.rgb = 1; }
+        if (alphaLns) { self.alpha = 1; }
+    }
+}
+
 // astcenc unpack_color_endpoints() for the HDR profiles: HDR modes keep their
 // 16-bit values, LDR modes are expanded by 257. flags receives rgb_lns and
 // alpha_lns (1/0).
-fn color_unpack_hdr(format: int64, values: List<int64>, base: int64, flags: List<int64>) -> List<int64> {
+fn color_unpack_hdr(format: int64, values: List<int64>, base: int64, flags: HdrFlags) -> List<int64> {
     const v0 = values.Get(base as int32);
     const v1 = values.Get((base + 1) as int32);
     const v2 = values.Get((base + 2) as int32);
@@ -1630,8 +1642,7 @@ fn color_unpack_hdr(format: int64, values: List<int64>, base: int64, flags: List
         e.Set(7 as int32, al.Get(1 as int32));
     } else {
         // LDR endpoint mode (or HDR error colour): same unpack as the LDR path.
-        flags.Push(0);
-        flags.Push(0);
+        flags.SetEncoding(false, false);
         return color_unpack(format, values, base);
     }
     if (alpha_default) {
@@ -1643,16 +1654,7 @@ fn color_unpack_hdr(format: int64, values: List<int64>, base: int64, flags: List
         e.Set(3 as int32, e.Get(3 as int32) * 257);
         e.Set(7 as int32, e.Get(7 as int32) * 257);
     }
-    if (rgb_lns) {
-        flags.Push(1);
-    } else {
-        flags.Push(0);
-    }
-    if (alpha_lns) {
-        flags.Push(1);
-    } else {
-        flags.Push(0);
-    }
+    flags.SetEncoding(rgb_lns, alpha_lns);
     return e;
 }
 
@@ -1668,15 +1670,15 @@ fn astc_decode_weight_block_hdr16(b: AstcBlockSym) -> List<int64> {
     var alpha_lns: List<int64> = List.New();
     var p: int64 = 0;
     while (p < b.partition_count) {
-        var flags: List<int64> = List.New();
+        const flags = new HdrFlags { rgb: 0, alpha: 0 };
         const e = color_unpack_hdr(b.color_formats.Get(p as int32), b.color_values, p * 8, flags);
         var j: int64 = 0;
         while (j < 8) {
             ep.Push(e.Get(j as int32));
             j += 1;
         }
-        rgb_lns.Push(flags.Get(0 as int32));
-        alpha_lns.Push(flags.Get(1 as int32));
+        rgb_lns.Push(flags.rgb);
+        alpha_lns.Push(flags.alpha);
         p += 1;
     }
     var out: List<int64> = List.New();
@@ -1845,14 +1847,18 @@ const ASTC_ENC_BLOCK_MODE: int64 = 578;
 const ASTC_ENC_WEIGHT_METHOD: int64 = 8;
 
 // LSB-first bit write into a zeroed byte list; fields never overlap.
-fn write_bits(out: List<int64>, value: int64, bitcount: int64, bitoffset: int64) {
-    var k: int64 = 0;
-    while (k < bitcount) {
-        if ((value / pow2(k)) % 2 == 1) {
-            const pos = bitoffset + k;
-            out.Set((pos / 8) as int32, out.Get((pos / 8) as int32) + pow2(pos % 8));
+class BlockWriter {
+    bytes: List<int64>;
+
+    fn WriteBits(value: int64, bitcount: int64, bitoffset: int64) {
+        var k: int64 = 0;
+        while (k < bitcount) {
+            if ((value / pow2(k)) % 2 == 1) {
+                const pos = bitoffset + k;
+                self.bytes.Set((pos / 8) as int32, self.bytes.Get((pos / 8) as int32) + pow2(pos % 8));
+            }
+            k += 1;
         }
-        k += 1;
     }
 }
 
@@ -1886,7 +1892,7 @@ fn quint_code(d0: int64, d1: int64, d2: int64, limit: int64) -> int64 {
 
 // astcenc encode_ise(): low binary bits per value plus the shared radix
 // fragments, written LSB-first.
-fn ise_encode_into(out: List<int64>, values: List<int64>, count: int64, method: int64, bit_offset: int64) {
+fn ise_encode_into(out: BlockWriter, values: List<int64>, count: int64, method: int64, bit_offset: int64) {
     const bits = ise_low_bits(method);
     const use_trit = method % 3 == 1;
     const use_quint = method % 3 == 0 && method > 0;
@@ -1896,19 +1902,19 @@ fn ise_encode_into(out: List<int64>, values: List<int64>, count: int64, method: 
     if (use_trit) {
         while (i + 5 <= count) {
             const t = trit_code((values.Get(i as int32) / mask) % 3, (values.Get((i + 1) as int32) / mask) % 3, (values.Get((i + 2) as int32) / mask) % 3, (values.Get((i + 3) as int32) / mask) % 3, (values.Get((i + 4) as int32) / mask) % 3, 256);
-            write_bits(out, values.Get(i as int32) % mask + (t % 4) * mask, bits + 2, off);
+            out.WriteBits(values.Get(i as int32) % mask + (t % 4) * mask, bits + 2, off);
             off += bits + 2;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 4) % 4) * mask, bits + 2, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 4) % 4) * mask, bits + 2, off);
             off += bits + 2;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 16) % 2) * mask, bits + 1, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 16) % 2) * mask, bits + 1, off);
             off += bits + 1;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 32) % 4) * mask, bits + 2, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 32) % 4) * mask, bits + 2, off);
             off += bits + 2;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 128) % 2) * mask, bits + 1, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 128) % 2) * mask, bits + 1, off);
             off += bits + 1;
             i += 1;
         }
@@ -1939,7 +1945,7 @@ fn ise_encode_into(out: List<int64>, values: List<int64>, count: int64, method: 
             if (j == 1) { shift = 2; }
             if (j == 2) { shift = 4; }
             if (j == 3) { shift = 5; }
-            write_bits(out, values.Get(i as int32) % mask + ((t / pow2(shift)) % pow2(width)) * mask, bits + width, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / pow2(shift)) % pow2(width)) * mask, bits + width, off);
             off += bits + width;
             i += 1;
             j += 1;
@@ -1947,13 +1953,13 @@ fn ise_encode_into(out: List<int64>, values: List<int64>, count: int64, method: 
     } else if (use_quint) {
         while (i + 3 <= count) {
             const t = quint_code((values.Get(i as int32) / mask) % 5, (values.Get((i + 1) as int32) / mask) % 5, (values.Get((i + 2) as int32) / mask) % 5, 128);
-            write_bits(out, values.Get(i as int32) % mask + (t % 8) * mask, bits + 3, off);
+            out.WriteBits(values.Get(i as int32) % mask + (t % 8) * mask, bits + 3, off);
             off += bits + 3;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 8) % 4) * mask, bits + 2, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 8) % 4) * mask, bits + 2, off);
             off += bits + 2;
             i += 1;
-            write_bits(out, values.Get(i as int32) % mask + ((t / 32) % 4) * mask, bits + 2, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / 32) % 4) * mask, bits + 2, off);
             off += bits + 2;
             i += 1;
         }
@@ -1974,14 +1980,14 @@ fn ise_encode_into(out: List<int64>, values: List<int64>, count: int64, method: 
             var width: int64 = 2;
             if (j == 0) { width = 3; }
             const shift = 3 * j;
-            write_bits(out, values.Get(i as int32) % mask + ((t / pow2(shift)) % pow2(width)) * mask, bits + width, off);
+            out.WriteBits(values.Get(i as int32) % mask + ((t / pow2(shift)) % pow2(width)) * mask, bits + width, off);
             off += bits + width;
             i += 1;
             j += 1;
         }
     } else {
         while (i < count) {
-            write_bits(out, values.Get(i as int32), bits, off);
+            out.WriteBits(values.Get(i as int32), bits, off);
             off += bits;
             i += 1;
         }
@@ -2121,22 +2127,22 @@ pub fn astc_encode_block(px: List<int64>) -> List<int64> {
         wvals.Push(nearest_weight_index(ASTC_ENC_WEIGHT_METHOD, w));
         i += 1;
     }
-    var weightbuf: List<int64> = List.New();
+    const weightbuf = new BlockWriter { bytes: List.New() };
     i = 0;
     while (i < 16) {
-        weightbuf.Push(0);
+        weightbuf.bytes.Push(0);
         i += 1;
     }
     ise_encode_into(weightbuf, wvals, 16, ASTC_ENC_WEIGHT_METHOD, 0);
-    var pcb: List<int64> = List.New();
+    const pcb = new BlockWriter { bytes: List.New() };
     i = 0;
     while (i < 16) {
-        pcb.Push(bitrev8(weightbuf.Get((15 - i) as int32)));
+        pcb.bytes.Push(bitrev8(weightbuf.bytes.Get((15 - i) as int32)));
         i += 1;
     }
     ise_encode_into(pcb, qe, 8, color_quant, 17);
-    write_bits(pcb, ASTC_ENC_BLOCK_MODE, 11, 0);
-    write_bits(pcb, 0, 2, 11);
-    write_bits(pcb, 12, 4, 13);
-    return pcb;
+    pcb.WriteBits(ASTC_ENC_BLOCK_MODE, 11, 0);
+    pcb.WriteBits(0, 2, 11);
+    pcb.WriteBits(12, 4, 13);
+    return pcb.bytes;
 }
