@@ -37,7 +37,7 @@ function Assert-BeProjectVerb([string]$Key,[string]$Name) {
         throw "Invalid project verb for $Name"
     }
 }
-function Invoke-BeInstalledDiagnostic([string]$Executable,[string[]]$Flags) {
+function Invoke-BeInstalledDiagnostic([string]$Executable,[string[]]$Flags,[string]$SimdMode='') {
     $info=[Diagnostics.ProcessStartInfo]::new($Executable)
     $info.WorkingDirectory=$LogDir
     $info.UseShellExecute=$false
@@ -45,6 +45,10 @@ function Invoke-BeInstalledDiagnostic([string]$Executable,[string[]]$Flags) {
     $info.RedirectStandardError=$true
     $info.StandardOutputEncoding=[Text.Encoding]::UTF8
     $info.Environment['BLACKENGINE_OFFLINE']='1'
+    if($SimdMode){
+        $info.Environment['BLACKENGINE_SIMD']=$SimdMode
+        $null=$info.Environment.Remove('WANG_SIMD')
+    }
     foreach($arg in $Flags){$info.ArgumentList.Add($arg)}
     $process=[Diagnostics.Process]::Start($info)
     try {
@@ -97,6 +101,11 @@ try {
         if(!$startup.ok -or $startup.mode -cne 'project-hub' -or $startup.created -or $startup.project -or
             $startup.engine.Replace('/','\') -ine $target){throw "Unexpected startup for $entry"}
     }
+    $be=Join-Path $target 'be.exe'
+    $auto=Invoke-BeInstalledDiagnostic $be @('simd') 'auto' | ConvertFrom-Json
+    $off=Invoke-BeInstalledDiagnostic $be @('simd') 'off' | ConvertFrom-Json
+    if(!$auto.ok -or $auto.backend -cnotin 'scalar','sse2' -or $auto.enabled -ne ($auto.backend -ceq 'sse2') -or
+       !$off.ok -or $off.enabled -or $off.backend -cne 'scalar'){throw 'Invalid installed SIMD dispatch.'}
     $installedVersion=Invoke-BeInstalledDiagnostic (Join-Path $target 'blackengine.exe') @('--mode','version')
     if($installedVersion -cne "blackengine $($meta.release)"){ throw "Installed executable failed version check: $installedVersion" }
     $repair=Invoke-BeTestInstaller '/i' 'repair.log' @('REINSTALL=ALL','REINSTALLMODE=vomus')

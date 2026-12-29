@@ -33,7 +33,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -Pr
 
 接入此接口的 `demo3d` 工程可以用 `-DisplayPack <暂存目录>` 和同一套命名配置导出。项目构建工具先运行 `tools/wechat-wang.ps1 -Source <入口> -Stage <暂存目录>`，再准备 `display.wasm` 和 `pack/`。导出工具只读取产物。普通 3D 工程需先适配下列接口。
 
-- Wang 入口导出 `Boot(lang)`、`Input(player, kind, id, x, y)` 和 `Present(player, ticks, keys)`。玩家提供 `ops`、`s.poses` 和 `labels`。运行时从固定版本的 Wang 源码在临时目录编译，与 Editor 一起锁定 Wang 1.0.9。模块安装时校验整份字节码和栈图，复用只读模块，逐次检查入参。拒绝未完整编译的入口。
+- Wang 入口导出 `Boot(lang)`、`Input(player, kind, id, x, y)` 和 `Present(player, ticks, keys)`。玩家提供 `ops`、`s.poses` 和 `labels`。运行时从固定版本的 Wang 源码在临时目录编译，与 Editor 一起锁定 Wang 1.0.10。模块安装时校验整份字节码和栈图，复用只读模块，逐次检查入参。拒绝未完整编译的入口。
 - 渲染模块导出 `memory`、`_initialize`、`receive`、`render`、`warm`，导入接口见 `minigame/display/runtime.js` 和 `webgl.js`。帧数据为 4 个小端 u32，依次记录绘制数值个数、姿态数值个数、文本条数和保留位。两组数值用 f64，每条 UTF-8 文本以 u32 字节长度开头。
 - `pack/` 存放 `textures`、`audio`、`worlds`、资源文件、`shaders/uniforms` 及 GLSL ES 3.00 源码。WebGL2 使用设备像素，触摸坐标按同一视口转换。资源随包提供，大文件独立无损切片，导出和 IDE 检查都会解压并核对摘要。启动时加载所有资源分包。
 - `subpackages.prefetch` 启用时，加载期间并行发起着色器链接、分包读取和本地音效解码，按真实顶点布局预热图形管线。项目可提供 Wang 的 `DisplayPreview(lang, phase)`，用独立玩家生成阶段 1 和 2 的绘制列表。渲染模块通过 `prepared()` 通知初始资源就绪，`render(width, height, phase)` 必须在预热时抑制声音，实时帧的阶段为 0。预热后在同一任务内重绘初始页面。

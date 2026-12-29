@@ -55,7 +55,7 @@ pwsh -NoProfile -File ./tools/ios/test-presentation-feed.ps1
 
 Player 通过 `-PresentationUrl`、`-PresentationPublicKey`、`-PresentationChannel` 选择项目的演出频道。进入 Player 后，应用用签名数据更新 Timeline、Director、后处理参数、淡出和字幕。导演可用 `confirm`、`back` 及 `score`。macOS 在等待选择时也可用数字键发送对应分支的信号。2D Sprite 玩家保留自己的画布坐标。iOS 随包提供本地 Wang 解释模块，商店配置只接收演出数据。
 
-所有 Embed 目标与 Editor 共用 [Wang 1.0.9 发布锁](../editor/wang-release.json)。Apple arm64 的签名代码接管仅用于 macOS 的受保护配置。iOS 商店包只更新资源，WBC 通过完整安装包交付。macOS Demo3D 无窗口测试验证了签名接管、拒绝不兼容候选和状态保留。
+所有 Embed 目标与 Editor 共用 [Wang 1.0.10 发布锁](../editor/wang-release.json)。Apple arm64 的签名代码接管仅用于 macOS 的受保护配置。iOS 商店包只更新资源，WBC 通过完整安装包交付。macOS Demo3D 无窗口测试验证了签名接管、拒绝不兼容候选和状态保留。
 
 Windows 的演出频道使用 D3D12。按固定模拟 tick 提交完整的已验签快照，包括 3D 镜头、2D/3D 调色、淡出、字幕和剧情输入。当前已通过 Windows x64 生成代码交叉语法检查、着色器验证和 Apple Silicon 上的 WBC 互操作测试。以下读回命令必须在原生 Windows x64 宿主运行。它对照正式打包的签名演出镜头、调色、淡出、字幕和篡改拒绝。
 
