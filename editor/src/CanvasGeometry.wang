@@ -1,6 +1,7 @@
 // The draft owns document state and undo. Geometry owns a transient local
 // rectangle and projects it through the same clipped hierarchy as the asset.
 import "CanvasDraft.wang" as draft;
+import "../../src/ui/Canvas.wang" as canvas;
 @Version("1")
 
 pub class Rect {x:int64;y:int64;w:int64;h:int64;
@@ -9,6 +10,7 @@ pub class Rect {x:int64;y:int64;w:int64;h:int64;
 class HandleRect { rect:Rc<Rect>; }
 class Placed {
     clipParent:int32;parent:int32;first:int32;next:int32;x:int64;y:int64;w:int64;h:int64;
+    docX:int64;docY:int64;
     full:Rc<Rect>;clipped:Rc<Rect>;moving:bool;hidden:bool;
 }
 // Compare the pointer's unrounded motion in screen pixels. Keep both the
@@ -16,9 +18,9 @@ class Placed {
 pub class Guide {
     active:bool;pixel:int64;distance:int64;delta:int64;
     origin:int64;scale:int64;motion:int64;low:int64;high:int64;
-    fn Reset(base:int64,start:int64,extent:int64,scale:int64,motion:int64,leading:bool,trailing:bool,limit:int64){
-        self.origin=base+start*scale;self.scale=scale;self.motion=motion;
-        self.distance=6;self.low= -4096-start;self.high=limit-start;
+    fn Reset(start:int64,extent:int64,num:int64,den:int64,motion:int64,leading:bool,trailing:bool,limit:int64){
+        self.origin=start;self.scale=num;self.motion=motion;
+        self.distance=6*den;self.low= -4096-start;self.high=limit-start;
         if(!trailing){
             self.low=Math.Imax(self.low,extent-4096);self.high=Math.Imin(self.high,extent-1);
         }else if(!leading){self.low=1-extent;self.high=4096-extent;}
@@ -30,8 +32,8 @@ pub class Guide {
         if(distance>=self.distance){return;}
         self.distance=distance;self.active=true;self.delta=change;self.pixel=pixel;
     }
-    fn Target(start:int64,size:int64,clip:int64,end:int64,extent:int64,leading:bool,trailing:bool){
-        const a=(start-self.origin)/self.scale;const b=a+size/self.scale;
+    fn Target(local:int64,length:int64,start:int64,size:int64,clip:int64,end:int64,extent:int64,leading:bool,trailing:bool){
+        const a=local-self.origin;const b=a+length;
         if(start>=clip){
             if(leading){self.Consider(a,start);}
             if(trailing){self.Consider(a-extent,start);}
@@ -54,22 +56,28 @@ pub class Guide {
     }
 }
 pub class View {
+    // 'scale' is the legacy integral display step, clamped to at least 1.
+    // All coordinate conversion uses inverse (fixed document units per
+    // screen pixel). The fit step remains a detent when zooming back out.
+    inverse:int64;fitStep:int64;preciseFit:bool;
+    fitNum:int64;fitDen:int64;frameX:int64;frameY:int64;
     scale:int64;left:int64;top:int64;dragging:bool;changed:bool;
     index:int32;edge:int32;rect:Rect;
     // Bounds in the common parent's coordinates at pointer down. Movement
     // always uses this snapshot, never the previous rounded preview.
     original:Rect;limitX:int64;limitY:int64;
+    preset:string;pivotX:int64;pivotY:int64;
     startX:int64;startY:int64;ox:int64;oy:int64;fitted:bool;
     viewport:Rect;canvas:Rc<Rect>;visible:Rc<Rect>;empty:Rc<Rect>;
     width:int64;height:int64;count:int32;items:List<Placed>;handles:List<HandleRect>;
     order:List<int32>;guideX:Guide;guideY:Guide;
-    fn Align(guide:Guide,horizontal:bool,motion:int64,leading:bool,trailing:bool)->int64{
+    fn Align(guide:Guide,horizontal:bool,motion:int64,num:int64,den:int64,leading:bool,trailing:bool)->int64{
         if(motion==0 || (!leading && !trailing)){return motion;}
-        const p=self.original;const parent=self.items.Get(self.index).parent;const root=Full(self,parent);
-        var start=p.x;var extent=p.w;var base=root.x;
-        if(!horizontal){start=p.y;extent=p.h;base=root.y;}
+        const p=self.original;const parent=self.items.Get(self.index).parent;
+        var start=p.x;var extent=p.w;
+        if(!horizontal){start=p.y;extent=p.h;}
         var limit=self.limitX;if(!horizontal){limit=self.limitY;}
-        guide.Reset(base,start,extent,self.scale,motion,leading,trailing,limit);
+        guide.Reset(start,extent,num,den,motion,leading,trailing,limit);
         // Stable tie order: parent first, then visible siblings in file order.
         var i:int32= -1;
         while(i<self.count){
@@ -78,31 +86,42 @@ pub class View {
             else if(self.items.Get(id).moving || self.items.Get(id).parent!=parent){continue;}
             const c=Clipped(self,id);if(c.w==0 || c.h==0){continue;}
             const f=Full(self,id);
-            if(horizontal){guide.Target(f.x,f.w,c.x,c.x+c.w,extent,leading,trailing);}
-            else{guide.Target(f.y,f.h,c.y,c.y+c.h,extent,leading,trailing);}
+            var local:int64=0;var length=self.width;
+            if(!horizontal){length=self.height;}
+            if(id>=0){
+                const target=self.items.Get(id);length=target.w;
+                if(!horizontal){length=target.h;}
+                if(id!=parent){local=target.x;if(!horizontal){local=target.y;}}
+            }
+            if(horizontal){guide.Target(local,length,f.x,f.w,c.x,c.x+c.w,extent,leading,trailing);}
+            else{guide.Target(local,length,f.y,f.h,c.y,c.y+c.h,extent,leading,trailing);}
             if(guide.distance==0){break;}
         }
-        if(guide.active){return guide.delta*self.scale;}
+        if(guide.active){return guide.delta*num;}
         return motion;
     }
     fn Project(){
-        const s=self.scale;
-        self.left=Nearest(self.ox*s,UNIT);self.top=Nearest(self.oy*s,UNIT);
-        Set(self.canvas.Get(),self.left,self.top,self.width*s,self.height*s);
+        self.left=ScreenX(self,0);self.top=ScreenY(self,0);
+        Set(self.canvas.Get(),self.left,self.top,Math.Imax(1,ScreenX(self,self.width)-self.left),
+            Math.Imax(1,ScreenY(self,self.height)-self.top));
         Intersect(self.visible.Get(),self.canvas.Get(),self.viewport);
         var i:int32=0;
         while(i<self.count){
             const item=self.items.Get(i);
-            const root=Full(self,item.parent);
+            var x=item.x;var y=item.y;var w=item.w;var h=item.h;
             if(self.dragging && item.moving && self.edge<0){
-                const dx=self.rect.x-self.original.x;const dy=self.rect.y-self.original.y;
-                Set(item.full.Get(),root.x+(item.x+dx)*s,root.y+(item.y+dy)*s,item.w*s,item.h*s);
+                x+=self.rect.x-self.original.x;y+=self.rect.y-self.original.y;
             }else if(i==self.index && self.dragging){
                 const r=self.rect;
-                Set(item.full.Get(),root.x+r.x*s,root.y+r.y*s,r.w*s,r.h*s);
-            }else{
-                Set(item.full.Get(),root.x+item.x*s,root.y+item.y*s,item.w*s,item.h*s);
+                x=r.x;y=r.y;w=r.w;h=r.h;
             }
+            if(item.parent>=0){
+                const root=self.items.Get(item.parent);x+=root.docX;y+=root.docY;
+            }
+            // Project absolute edges once. Sharing the same edge keeps
+            // adjacent and deeply nested RectTransforms free of seams.
+            item.docX=x;item.docY=y;const l=ScreenX(self,x);const t=ScreenY(self,y);
+            Set(item.full.Get(),l,t,ScreenX(self,x+w)-l,ScreenY(self,y+h)-t);
             // The FULL parent defines the child's origin, never its clipped edge.
             Intersect(item.clipped.Get(),item.full.Get(),Clipped(self,item.clipParent));
             if(item.hidden){Set(item.clipped.Get(),0,0,0,0);}
@@ -144,21 +163,37 @@ pub class View {
         }
     }
     fn Shift(dx:int64,dy:int64){
-        const unit=UNIT/self.scale;
-        self.ox=Clamp(self.ox+Clamp(dx,-BOUND,BOUND)*unit,-BOUND*UNIT,BOUND*UNIT);
-        self.oy=Clamp(self.oy+Clamp(dy,-BOUND,BOUND)*unit,-BOUND*UNIT,BOUND*UNIT);
+        self.ox=Clamp(self.ox+Clamp(dx,-BOUND,BOUND)*self.inverse,-LIMIT,LIMIT);
+        self.oy=Clamp(self.oy+Clamp(dy,-BOUND,BOUND)*self.inverse,-LIMIT,LIMIT);
+    }
+    fn Frame(x:int64,y:int64,w:int64,h:int64,marginX:int64,marginY:int64,l:int64,t:int64,width:int64,height:int64){
+        var padx=marginX;var pady=marginY;
+        if(self.preciseFit){padx=w*6/100;pady=h*12/100;}
+        const availW=w-2*padx;const availH=h-2*pady;
+        var num=availW;var den=width;
+        if(availH*width<availW*height){num=availH;den=height;}
+        if(num>=16*den){num=16;den=1;}
+        else if(8*num<=den){num=1;den=8;}
+        else if(!self.preciseFit && num>=den){num/=den;den=1;}
+        // Keep the exact ratio for edge ties and the on-screen percentage.
+        // The rounded inverse is used for reversible pointer arithmetic.
+        self.fitNum=num;self.fitDen=den;self.frameX=l;self.frameY=t;
+        const inv=(UNIT*den+num-1)/num;
+        self.inverse=inv;self.fitStep=inv;self.scale=Math.Imax(1,UNIT/inv);
+        const pw=Math.Imax(1,Nearest(width*num,den));const ph=Math.Imax(1,Nearest(height*num,den));
+        self.ox=(x+(w-pw)/2)*inv-l*UNIT;self.oy=(y+(h-ph)/2)*inv-t*UNIT;
     }
     pub fn Arrange(d:draft.Draft,x:int64,y:int64,w:int64,h:int64)->bool{
         if(!d.valid || w<1 || h<1 || w>BOUND || h>BOUND || x< -BOUND || y< -BOUND || x>BOUND || y>BOUND ||
-           d.width<1 || d.width>768 || d.height<1 || d.height>512 || d.rows.Len()>256){return Invalid(self);}
+           d.width<1 || d.width>2048 || d.height<1 || d.height>2048 || d.width*d.height>2073600 ||
+           (d.nextUid==0 && (d.width>768 || d.height>512)) || d.rows.Len()>256){return Invalid(self);}
         const v=self.viewport;
         const resized=v.x!=x || v.y!=y || v.w!=w || v.h!=h;
         if(self.width!=d.width || self.height!=d.height){self.fitted=true;Stop(self);}
-        if(self.dragging && (resized || d.selected!=self.index || d.rows.Len()!=self.count)){Stop(self);}
+        if(self.dragging && (resized || d.selected!=self.index || d.rows.Len()!=self.count ||
+           d.rows.Get(self.index).preset!=self.preset)){Stop(self);}
         if(self.fitted){
-            self.scale=Clamp(Math.Imin(w/d.width,h/d.height),1,16);
-            self.ox=(x+(w-d.width*self.scale)/2)*(UNIT/self.scale);
-            self.oy=(y+(h-d.height*self.scale)/2)*(UNIT/self.scale);
+            self.Frame(x,y,w,h,0,0,0,0,d.width,d.height);
         }else if(resized){
             Shift(self,x+w/2-v.x-v.w/2,y+h/2-v.y-v.h/2);
         }
@@ -197,12 +232,15 @@ pub class View {
     }
     pub fn Zoom(x:int64,y:int64,steps:int64)->bool{
         if(self.dragging || !Contains(self.viewport,x,y)){return false;}
-        const s=Clamp(self.scale+Clamp(steps,-16,16),1,16);
-        if(s==self.scale){return false;}
-        const diff=UNIT/s-UNIT/self.scale;
-        self.ox=Clamp(self.ox+x*diff,-BOUND*UNIT,BOUND*UNIT);
-        self.oy=Clamp(self.oy+y*diff,-BOUND*UNIT,BOUND*UNIT);
-        self.scale=s;self.fitted=false;Project(self);return true;
+        var inv=self.inverse;
+        for i in 0..Math.Iabs(Clamp(steps,-24,24)){inv=NextStep(inv,self.fitStep,steps>0);}
+        if(inv==self.inverse){return false;}
+        // Retain the exact unrounded point under the cursor; reversing the
+        // wheel restores the original offset even after fractional zooms.
+        const diff=inv-self.inverse;
+        self.ox=Clamp(self.ox+x*diff,-LIMIT,LIMIT);
+        self.oy=Clamp(self.oy+y*diff,-LIMIT,LIMIT);
+        self.inverse=inv;self.scale=Math.Imax(1,UNIT/inv);self.fitted=false;Project(self);return true;
     }
     pub fn Begin(d:draft.Draft,x:int64,y:int64)->bool{
         if(self.dragging || !Contains(self.viewport,x,y)){return false;}
@@ -215,6 +253,11 @@ pub class View {
             if(d.SelectionCount()<=1 || !d.Chosen(Peer(d,hit))){d.Select(hit);}
         }
         if(d.selected<0){return false;}
+        self.preset=d.rows.Get(d.selected).preset;
+        var key=self.preset;if(key==""){key="LT";}
+        if(!canvas.ValidPreset(key)){return false;}
+        const pivot=canvas.RtPreset(key,0,0,1,1).pivot;
+        self.pivotX=(2.0*pivot.x) as int64;self.pivotY=(2.0*pivot.y) as int64;
         self.index=d.selected;self.edge=edge;self.startX=x;self.startY=y;
         self.changed=false;self.dragging=true;
         const p=self.items.Get(self.index);
@@ -234,6 +277,7 @@ pub class View {
     }
     pub fn CommitDrag(d:draft.Draft)->bool{
         if(!self.dragging || !self.changed || self.index!=d.selected || d.rows.Len()!=self.count){return false;}
+        if(d.rows.Get(self.index).preset!=self.preset){return false;}
         for i in 0..self.count{
             const at=i as int32;const before=self.items.Get(at);const r=d.rows.Get(at);
             if(before.moving!=d.Chosen(at) || before.parent!=r.parent ||
@@ -245,34 +289,67 @@ pub class View {
     }
     pub fn Update(x:int64,y:int64,grid:int64)->bool{return self.Drag(x,y,grid,false,false);}
     pub fn Drag(x:int64,y:int64,grid:int64,guides:bool,axisLock:bool)->bool{
+        return self.DragModified(x,y,grid,guides,axisLock && self.edge<0,false);
+    }
+    pub fn DragModified(x:int64,y:int64,grid:int64,guides:bool,shift:bool,alt:bool)->bool{
         if(!self.dragging){return false;}
         const p=self.original;const k=self.edge;const r=self.rect;
         var dx=Clamp(x,-BOUND*2,BOUND*2)-self.startX;
         var dy=Clamp(y,-BOUND*2,BOUND*2)-self.startY;
-        if(axisLock && k<0){
+        if(shift && k<0){
             if(Math.Imax(dx,-dx)>=Math.Imax(dy,-dy)){dy=0;}else{dx=0;}
         }
+        // side = -1 for left/top, +1 for right/bottom. With Shift alone
+        // the opposite handle stays fixed. Alt fixes the authored pivot.
+        var sideX:int64=0;var sideY:int64=0;
+        if(k==0 || k>=6){sideX= -1;}else if(k>=2 && k<=4){sideX=1;}
+        if(k>=0 && k<=2){sideY= -1;}else if(k>=4 && k<=6){sideY=1;}
+        var fixedX=1-sideX;var fixedY=1-sideY;
+        if(alt && k>=0){
+            fixedX=self.pivotX;fixedY=self.pivotY;
+            // If the grab point is the pivot, mirror its displacement to
+            // the opposite edge. That edge also owns grid/guide snapping.
+            if(sideX!=0 && fixedX==sideX+1){sideX= -sideX;dx= -dx;}
+            if(sideY!=0 && fixedY==sideY+1){sideY= -sideY;dy= -dy;}
+        }
+        // Keep both pointer and document coordinates in the same exact
+        // numerator through guide comparisons and the final grid rounding.
+        var num=UNIT;var den=self.inverse;
+        if(self.inverse==self.fitStep){num=self.fitNum;den=self.fitDen;}
+        dx*=den;dy*=den;
         var step=Clamp(grid,1,4096);
         self.guideX.active=false;self.guideY.active=false;
         if(guides){
             step=1;
-            dx=self.Align(self.guideX,true,dx,k<=0 || k>=6,k<0 || (k>=2 && k<=4));
-            dy=self.Align(self.guideY,false,dy,k<=2,k<0 || (k>=4 && k<=6));
+            dx=self.Align(self.guideX,true,dx,num,den,k<0 || sideX<0,k<0 || sideX>0);
+            dy=self.Align(self.guideY,false,dy,num,den,k<0 || sideY<0,k<0 || sideY>0);
         }
         var left=p.x;var top=p.y;var w=p.w;var h=p.h;
         if(k<0){
-            left=Clamp(Snap(p.x,dx,self.scale,step),-4096,self.limitX);
-            top=Clamp(Snap(p.y,dy,self.scale,step),-4096,self.limitY);
+            left=Clamp(Snap(p.x,dx,num,step),-4096,self.limitX);
+            top=Clamp(Snap(p.y,dy,num,step),-4096,self.limitY);
         }else{
-            const right=p.x+p.w;const bottom=p.y+p.h;
-            if(k==0 || k==6 || k==7){
-                left=Clamp(Snap(p.x,dx,self.scale,step),Math.Imax(-4096,right-4096),Math.Imin(4096,right-1));
-                w=right-left;
-            }else if(k>=2 && k<=4){w=Clamp(Snap(right,dx,self.scale,step)-p.x,1,4096);}
-            if(k<=2){
-                top=Clamp(Snap(p.y,dy,self.scale,step),Math.Imax(-4096,bottom-4096),Math.Imin(4096,bottom-1));
-                h=bottom-top;
-            }else if(k>=4 && k<=6){h=Clamp(Snap(bottom,dy,self.scale,step)-p.y,1,4096);}
+            const wantW=Requested(p.x,p.w,sideX,fixedX,dx,num,step);
+            const wantH=Requested(p.y,p.h,sideY,fixedY,dy,num,step);
+            const minW=Lower(p.x,p.w,fixedX);const maxW=Upper(p.x,p.w,fixedX);
+            const minH=Lower(p.y,p.h,fixedY);const maxH=Upper(p.y,p.h,fixedY);
+            w=Clamp(wantW,minW,maxW);h=Clamp(wantH,minH,maxH);
+            if(shift){
+                // A snapped handle drives the aspect. Otherwise the larger
+                // relative change wins, so side handles also scale uniformly.
+                var horizontal=sideY==0 || (sideX!=0 && Math.Iabs(wantW-p.w)*p.h>=Math.Iabs(wantH-p.h)*p.w);
+                if(self.guideX.active!=self.guideY.active){horizontal=self.guideX.active;}
+                if(horizontal){
+                    w=Extent(wantW,1,p.w,fixedX,Math.Imax(minW,(minH*p.w+p.h-1)/p.h),Math.Imin(maxW,maxH*p.w/p.h));
+                    h=Extent(w*p.h,p.w,p.h,fixedY,minH,maxH);
+                }else{
+                    h=Extent(wantH,1,p.h,fixedY,Math.Imax(minH,(minW*p.h+p.w-1)/p.w),Math.Imin(maxH,maxW*p.h/p.w));
+                    w=Extent(h*p.w,p.h,p.w,fixedX,minW,maxW);
+                }
+            }
+            left=p.x+(p.w-w)*fixedX/2;top=p.y+(p.h-h)*fixedY/2;
+            if(w!=wantW){self.guideX.active=false;}
+            if(h!=wantH){self.guideY.active=false;}
         }
         if(r.x==left && r.y==top && r.w==w && r.h==h){return false;}
         Set(r,left,top,w,h);
@@ -282,11 +359,35 @@ pub class View {
     pub fn Fit(d:draft.Draft,x:int64,y:int64,w:int64,h:int64)->bool{
         Stop(self);self.fitted=true;return Arrange(self,d,x,y,w,h);
     }
+    // Frame all selected roots in their solved canvas coordinates. Clipping
+    // and visibility affect picking, never the focus rectangle. Always start
+    // from the integer document, so repeating F cannot accumulate drift.
+    pub fn Focus(d:draft.Draft)->bool{
+        const v=self.viewport;
+        if(self.dragging || v.w<1 || v.h<1){return false;}
+        if(d.SelectionCount()==0){return self.Fit(d,v.x,v.y,v.w,v.h);}
+        if(!self.Arrange(d,v.x,v.y,v.w,v.h)){return false;}
+        var x0:int64=0;var y0:int64=0;var x1:int64=0;var y1:int64=0;var found=false;
+        for i in 0..self.count{
+            if(!d.Chosen(i)){continue;}
+            const r=self.items.Get(i);
+            const x=r.docX;const y=r.docY;const w=r.w;const h=r.h;
+            if(!found){x0=x;y0=y;x1=x+w;y1=y+h;found=true;}
+            else{
+                x0=Math.Imin(x0,x);y0=Math.Imin(y0,y);
+                x1=Math.Imax(x1,x+w);y1=Math.Imax(y1,y+h);
+            }
+        }
+        if(!found){return false;}
+        self.Frame(v.x,v.y,v.w,v.h,Math.Imin(48,v.w/10),Math.Imin(48,v.h/10),x0,y0,x1-x0,y1-y0);
+        self.fitted=false;self.Project();return true;
+    }
 }
-// LCM(1..16) represents every supported zoom step exactly. Converting the
-// same mouse anchor up and down never accumulates rounded pixel offsets.
-const UNIT:int64=720720;
+// 64 times LCM(1..16) makes integer and eighth-step zooms exact. Fit may
+// add an arbitrary step; its inverse is fixed until the next fit.
+const UNIT:int64=46126080;
 const BOUND:int64=100000000;
+const LIMIT:int64=110702592000000000; // 24 * BOUND * UNIT, including 8x inverse zoom
 
 fn Blank()->Rect{return new Rect{x:0,y:0,w:0,h:0};}
 fn NewGuide()->Guide{
@@ -298,6 +399,42 @@ fn Nearest(n:int64,d:int64)->int64{
     if(n<0){return -((-n+d/2)/d);}
     return (n+d/2)/d;
 }
+fn FloorDiv(n:int64,d:int64)->int64{
+    if(n<0){return -((-n+d-1)/d);}
+    return n/d;
+}
+fn ProjectEdge(n:int64,inv:int64)->int64{return FloorDiv(n+inv/2,inv);}
+fn Screen(g:View,origin:int64,frame:int64,local:int64)->int64{
+    const inv=g.inverse;const value=Clamp(local,-BOUND,BOUND);
+    if(inv!=g.fitStep || inv*g.fitNum==UNIT*g.fitDen){return ProjectEdge(origin+value*UNIT,inv);}
+    // Rebase at the framed edge and round the sum only once. Splitting
+    // the integer parts out keeps the remaining products inside int64.
+    const offset=origin+frame*UNIT;const pos=(value-frame)*g.fitNum;
+    const whole=offset/inv+pos/g.fitDen;
+    return whole+ProjectEdge((offset%inv)*g.fitDen+(pos%g.fitDen)*inv,inv*g.fitDen);
+}
+fn NextStep(inv:int64,fit:int64,inward:bool)->int64{
+    var next=8*UNIT;if(inward){next=UNIT/16;}
+    for n in 1..24{
+        var step=8*UNIT/n;
+        if(n>8){step=UNIT/(n-7);}
+        if(inward && step<inv && step>next){next=step;}
+        if(!inward && step>inv && step<next){next=step;}
+    }
+    if(inward && fit<inv && fit>next){next=fit;}
+    if(!inward && fit>inv && fit<next){next=fit;}
+    return next;
+}
+pub fn ZoomPercent(g:View)->int64{
+    if(g.inverse==g.fitStep){return Nearest(100*g.fitNum,g.fitDen);}
+    return Nearest(100*UNIT,g.inverse);
+}
+// Local coordinates identify the document pixel under the pointer. They
+// are deliberately not clamped to the canvas (dragging can cross an edge).
+pub fn LocalX(g:View,x:int64)->int64{return FloorDiv(Clamp(x,-3*BOUND,3*BOUND)*g.inverse-g.ox,UNIT);}
+pub fn LocalY(g:View,y:int64)->int64{return FloorDiv(Clamp(y,-3*BOUND,3*BOUND)*g.inverse-g.oy,UNIT);}
+pub fn ScreenX(g:View,x:int64)->int64{return Screen(g,g.ox,g.frameX,x);}
+pub fn ScreenY(g:View,y:int64)->int64{return Screen(g,g.oy,g.frameY,y);}
 fn Intersect(dst:Rect,a:Rect,b:Rect){
     const x=Math.Imax(a.x,b.x);const y=Math.Imax(a.y,b.y);
     const w=Math.Imin(a.x+a.w,b.x+b.w)-x;const h=Math.Imin(a.y+a.h,b.y+b.h)-y;
@@ -308,11 +445,13 @@ fn Contains(r:Rect,x:int64,y:int64)->bool{
     return x>=r.x && x<r.x+r.w && y>=r.y && y<r.y+r.h;
 }
 pub fn View()->View{
-    const g=new View{guideX:NewGuide(),guideY:NewGuide(),scale:1,left:0,top:0,dragging:false,changed:false,index: -1,edge: -1,
+    const g=new View{guideX:NewGuide(),guideY:NewGuide(),scale:1,inverse:UNIT,fitStep:UNIT,preciseFit:false,
+        preset:"",pivotX:0,pivotY:0,
+        fitNum:1,fitDen:1,frameX:0,frameY:0,left:0,top:0,dragging:false,changed:false,index: -1,edge: -1,
         rect:Blank(),original:Blank(),limitX:4096,limitY:4096,startX:0,startY:0,ox:0,oy:0,fitted:true,viewport:Blank(),canvas:Rc.New(Blank()),
         visible:Rc.New(Blank()),empty:Rc.New(Blank()),width:0,height:0,count:0,items:List.New(),handles:List.New(),order:List.New()};
     while(g.items.Len()<256){
-        g.items.Push(new Placed{clipParent: -1,parent: -1,first: -1,next: -1,x:0,y:0,w:0,h:0,moving:false,hidden:false,full:Rc.New(Blank()),clipped:Rc.New(Blank())});
+        g.items.Push(new Placed{clipParent: -1,parent: -1,first: -1,next: -1,x:0,y:0,w:0,h:0,docX:0,docY:0,moving:false,hidden:false,full:Rc.New(Blank()),clipped:Rc.New(Blank())});
         g.order.Push(0);
     }
     g.order.Clear();
@@ -344,6 +483,7 @@ fn Preorder(g:View){g.Preorder();}
 fn Shift(g:View,dx:int64,dy:int64){g.Shift(dx,dy);}
 pub fn Arrange(g:View,d:draft.Draft,x:int64,y:int64,w:int64,h:int64)->bool{return g.Arrange(d,x,y,w,h);}
 pub fn Fit(g:View,d:draft.Draft,x:int64,y:int64,w:int64,h:int64)->bool{return g.Fit(d,x,y,w,h);}
+pub fn Focus(g:View,d:draft.Draft)->bool{return g.Focus(d);}
 pub fn Pan(g:View,dx:int64,dy:int64)->bool{return g.Pan(dx,dy);}
 pub fn Zoom(g:View,x:int64,y:int64,steps:int64)->bool{return g.Zoom(x,y,steps);}
 
@@ -432,6 +572,33 @@ pub fn Begin(g:View,d:draft.Draft,x:int64,y:int64)->bool{return g.Begin(d,x,y);}
 fn Snap(origin:int64,delta:int64,scale:int64,grid:int64)->int64{
     if(delta==0){return origin;}
     return Nearest(origin*scale+delta,scale*grid)*grid;
+}
+fn Requested(origin:int64,size:int64,side:int64,fixed:int64,motion:int64,num:int64,grid:int64)->int64{
+    if(side==0){return size;}
+    var edge=origin;if(side>0){edge+=size;}
+    const change=side*(Snap(edge,motion,num,grid)-edge);
+    if(fixed==1){return size+change*2;}
+    return size+change;
+}
+// The fixed reference is in half-pixels. Keeping the original parity
+// under a centred pivot prevents a half-pixel jump when the edit is saved.
+fn Lower(origin:int64,size:int64,fixed:int64)->int64{
+    if(fixed==0){return 1;}
+    var low=Math.Imax(1,size-(4096-origin)*2/fixed);
+    if(fixed==1 && low%2!=size%2){low+=1;}
+    return low;
+}
+fn Upper(origin:int64,size:int64,fixed:int64)->int64{
+    if(fixed==0){return 4096;}
+    var high=Math.Imin(4096,size+(origin+4096)*2/fixed);
+    if(fixed==1 && high%2!=size%2){high-=1;}
+    return high;
+}
+fn Extent(n:int64,d:int64,original:int64,fixed:int64,lo:int64,hi:int64)->int64{
+    if(fixed!=1){return Clamp(Nearest(n,d),lo,hi);}
+    const parity=original%2;var low=lo;var high=hi;
+    if(low%2!=parity){low+=1;}if(high%2!=parity){high-=1;}
+    return Clamp(Nearest(n-parity*d,2*d)*2+parity,low,high);
 }
 // Every sample is relative to the press snapshot. Snap the moving edge in
 // parent-local units; clamp after snapping to keep the opposite edge fixed.

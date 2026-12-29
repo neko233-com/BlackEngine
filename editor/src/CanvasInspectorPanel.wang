@@ -1,0 +1,633 @@
+// Property controls use the same draft, stable UIDs and transactions as
+// hierarchy commands. The panel never owns a second copy of the draft.
+import gui;
+import "CanvasDraft.wang" as draft;
+import "CanvasObjects.wang" as objects;
+import "CanvasAutoReferences.wang" as refs;
+import "CanvasAnchors.wang" as anchors;
+import "CanvasGeometry.wang" as geo;
+import "Local.wang" as lang;
+import "Chrome.wang" as chrome;
+import "../../src/ui/RichLabel.wang" as rich;
+import "../../src/ui/ProgressBar.wang" as bars;
+import "../../src/ui/Canvas.wang" as canvas;
+@Version("1")
+
+const BG:int64=0x383838;
+const HEADER:int64=0x414141;
+const INPUT:int64=0x272727;
+const EDGE:int64=0x202020;
+const TEXT:int64=0xd6d6d6;
+const DIM:int64=0xababab;
+const LINK:int64=0x85cafa;
+const LINE:int64=26;
+const SECTION:int64=24;
+const OBJECT:int64=64;
+const RECT_MENU:int64=84;
+const RESET_RECT:string="BERT1\t0\t0\t100\t100\tCC";
+
+fn Mask(kind:string)->bool{return kind=="RectMask2D" || kind=="RectMask";}
+fn Number(v:int64)->string{if(v==1){return "0.5";}return ToString(v/2);}
+fn Channel(v:int64)->int64{
+    if(v>=48 && v<=57){return v-48;}if(v>=65 && v<=70){return v-55;}
+    if(v>=97 && v<=102){return v-87;}return -1;
+}
+fn RGB(s:string)->int64{
+    if(s.Len()!=6){return -1;}
+    var n:int64=0;for c in s.AsBytes(){const v=Channel(c);if(v<0){return -1;}n=n*16+v;}return n;
+}
+// Component names are API identifiers, independent of the editor locale.
+// Authored layer names and Label contents stay in the document unchanged.
+pub fn ComponentName(kind:string)->string{
+    if(kind=="button"){return "Button";}
+    if(kind=="panel"){return "Panel";}
+    if(kind=="text"){return "Text";}
+    if(kind=="particles"){return "ParticleSystem";}
+    if(kind=="RectTransform"){return "Rect Transform";}
+    if(Mask(kind)){return "RectMask2D";}
+    return kind;
+}
+fn Selected(d:draft.Draft)->bool{return d.valid && d.selected>=0 && d.SelectionCount()==1;}
+
+// Snapshot anchored offsets and size deltas before pixel snapping. Replaying
+// those values via the target parent preserves insets on stretched axes.
+fn CopyRect(d:draft.Draft)->string{
+    const f=d.lines.Get(d.selected+1).Split("\t");
+    var token="LT";if(f.Len()>=10){token=f.Get(9);}
+    return "BERT1\t"+f.Get(2)+"\t"+f.Get(3)+"\t"+f.Get(4)+"\t"+f.Get(5)+"\t"+token;
+}
+fn ApplyRect(d:draft.Draft,source:string)->bool{
+    if(!Selected(d) || d.nextUid<=0){return d.Reject("Select one V2 object");}
+    if(source==""){return d.Reject("Copy a Rect Transform first");}
+    if(source.Len()>64 || source.Contains("\r") || source.Contains("\n")){
+        return d.Reject("Invalid Rect Transform data");
+    }
+    const values=(source+"\t!").Split("\t");
+    if(values.Len()!=7 || values.Get(0)!="BERT1" || canvas.DecodePreset(values.Get(5)).key==""){
+        return d.Reject("Invalid Rect Transform data");
+    }
+    if(source==CopyRect(d)){return d.Reject("");}
+    const at=d.selected+1;const target=d.lines.Get(at).Split("\t");
+    // Copy only fields 2..5 and 9. Keep target color, encoded text/path,
+    // UID and every optional metadata column. Edit validates descendants
+    // and the final canvas before changing either side of the undo stack.
+    const next=values.Get(1)+"\t"+values.Get(2)+"\t"+values.Get(3)+"\t"+values.Get(4)+
+        "\t"+target.Get(6)+"\t"+target.Get(7)+"\t"+target.Get(8)+"\t"+values.Get(5);
+    return draft.Edit(d,at,2,Math.Imin(target.Len(),10) as int32,next);
+}
+
+// This asset format has one primary graphic per object. Attach a graphic
+// to an empty object or enable input on a panel without replacing a graphic.
+pub fn Attach(d:draft.Draft,kind:string,zh:bool,inherited:string)->bool{
+    if(!Selected(d) || d.nextUid==0){return d.Reject("Select a V2 object");}
+    const i=d.selected;const row=d.rows.Get(i);
+    if(row.kind=="Label" && (kind=="stroke" || kind=="shadow")){
+        var extra=d.extras.Get(i);if(extra==""){extra=inherited;}
+        if(!rich.ValidSpec(extra)){return d.Reject("Invalid Label effects");}
+        const fields=draft.EffectSpec(extra).Split(";").Get(0).Split(",");
+        if(fields.Len()!=8){return d.Reject("Invalid Label effects");}
+        var at:int32=1;if(kind=="shadow"){at=7;}
+        if(ParseI64(fields.Get(at))>0){return d.Reject("");}
+        return draft.ToggleEffectFrom(d,kind,inherited);
+    }
+    if(row.kind=="panel" && kind=="button"){return draft.Edit(d,i+1,0,1,"button");}
+    if(row.kind!="RectTransform" || !objects.Supported(kind) || kind=="RectTransform"){
+        return d.Reject(lang.Pick(zh,"当前对象已有图形组件","This object already has a graphic"));
+    }
+    if(kind=="RectMask2D"){return draft.ToggleMask(d);}
+    if(kind=="particles" && anchors.Key(row.preset).Contains("S")){
+        return d.Reject(lang.Pick(zh,"粒子需要固定尺寸","Particles require fixed dimensions"));
+    }
+    var ink="FFFFFF";var value="-";var style="-";
+    if(kind=="Label"){style="action";value=lang.Pick(zh,"文本","Text");}
+    if(kind=="panel"){ink="27374D";}
+    if(kind=="button"){ink="347BD5";}
+    if(kind=="HealthBar"){ink="36CF91";value="100";}
+    if(kind=="ProgressBar"){ink="509BFF";value="50";}
+    if(kind=="particles"){ink="FFD166";value="add,24,4,255,0,-24,90,42";}
+    const f=d.lines.Get(i+1).Split("\t");
+    // Component attachment must not drop the Z suffix from the preset.
+    var key="LT";if(f.Len()>9){key=f.Get(9);}
+    var name=d.names.Get(i);if(name==""){name="-";}
+    var visible="0";if(d.shown.Get(i)){visible="1";}
+    const line=kind+"\t"+f.Get(1)+"\t"+f.Get(2)+"\t"+f.Get(3)+"\t"+f.Get(4)+"\t"+f.Get(5)+
+        "\t"+ink+"\t"+value+"\t"+ToString(row.uid)+"\t"+key+"\t"+name+"\t"+visible+"\t"+style;
+    return draft.Edit(d,i+1,0,f.Len(),line);
+}
+fn Axis(d:draft.Draft,field:string,value:string,zh:bool){
+    if(!Selected(d) || value.Len()!=1){return;}
+    const r=d.rows.Get(d.selected);const pivot=field.StartsWith("pivot");
+    var key=anchors.Key(r.preset);var mode="keep";
+    if(pivot){key=anchors.Pivot(r.preset);mode="pivot";}
+    if(field.EndsWith("X")){key=value+key.Substr(1,1);}else{key=key.Substr(0,1)+value;}
+    anchors.Preset(d,key,mode,false,false,zh);
+}
+fn Allow(v:gui.Ui,id:string,x:int64,y:int64,w:int64,h:int64){
+    if(id!=""){gui.hit(v,"cd:"+id,x,y,w,h);}
+}
+fn Arrow(v:gui.Ui,x:int64,y:int64,down:bool,ink:int64){
+    for k in 0..4{
+        if(down){gui.box(v,x+k,y+k,7-2*k,1,ink);}
+        else{gui.box(v,x+k,y+k-1,1,7-2*k,ink);}
+    }
+}
+fn Caption(v:gui.Ui,x:int64,y:int64,w:int64,s:string,bg:int64,fg:int64){
+    var size=s.Len()*9+6;if(s.AsBytes().Len()!=s.Len()){size=s.Len()*16+4;}
+    const pad=Math.Imax(3,(w-size)/2);
+    gui.label(v,x+pad,y,w-pad-2,s,fg,bg);
+}
+fn LabelHeight(kind:string)->int64{
+    if(kind=="Label"){return 9*LINE;}
+    if(kind=="particles"){return 9*LINE;}
+    if(kind=="button" || bars.IsBar(kind)){return 3*LINE;}
+    if(kind=="Image" || kind=="ModelView" || kind=="text"){return 2*LINE;}
+    return LINE;
+}
+fn Stretch(d:draft.Draft)->bool{
+    return d.nextUid>0 && anchors.Key(d.rows.Get(d.selected).preset).Contains("S");
+}
+// Leave room for three numeric fields even beside the 64 px anchor tile
+// when a splitter and the scroll bar reduce the available inspector width.
+fn RectInset(width:int64)->int64{
+    return Math.Imax(76,Math.Imin(Math.Imin(216,width*2/5),width-254));
+}
+pub class Panel {
+    references:refs.AutoRefComp;
+    closeRect:bool;closeAnchors:bool;closeComponent:bool;closeCanvas:bool;
+    rectMenu:bool;rectOwner:int64;rectCopy:string;
+    menu:bool;axis:string;
+    field:string;buffer:string;caret:int32;replace:bool;enabled:bool;prefab:bool;zh:bool;
+    extra:string;mode:string;
+    l:int64;w:int64;a:int64;
+    pub fn Reset(){
+        self.axis="";self.menu=false;self.references.Reset();
+        self.rectMenu=false;self.rectOwner= -1;
+    }
+    fn RectOpen(d:draft.Draft)->bool{
+        return self.rectMenu && Selected(d) && d.nextUid>0 && self.rectOwner==d.rows.Get(d.selected).uid;
+    }
+    pub fn Event(d:draft.Draft,id:string,zh:bool,extra:string)->bool{
+        const opened=self.RectOpen(d);self.rectMenu=false;
+        if(id=="rectMenu" && Selected(d) && d.nextUid>0){
+            self.menu=false;self.axis="";self.rectOwner=d.rows.Get(d.selected).uid;
+            self.rectMenu=!opened;return true;
+        }
+        if(opened && id.StartsWith("rect:")){
+            if(id=="rect:copy"){self.rectCopy=CopyRect(d);d.Reject("");return true;}
+            if(id=="rect:paste"){ApplyRect(d,self.rectCopy);return true;}
+            if(id=="rect:reset"){ApplyRect(d,RESET_RECT);return true;}
+        }
+        if(id=="addComponent" && Selected(d) && d.nextUid>0){
+            self.menu=!self.menu;self.axis="";return true;
+        }
+        const choosing=self.menu;self.menu=false;
+        if(id.StartsWith("axis:") && Selected(d) && d.nextUid>0){
+            const field=id.Substr(5,id.Len()-5);
+            if(!["minX","minY","maxX","maxY","pivotX","pivotY"].Contains(field)){return false;}
+            if(self.axis==field){self.axis="";}else{self.axis=field;}
+            return true;
+        }
+        if(id.StartsWith("chooseAxis:") && self.axis!=""){
+            Axis(d,self.axis,id.Substr(11,id.Len()-11),zh);self.axis="";return true;
+        }
+        self.axis="";
+        if(id=="rectPanel"){self.closeAnchors=false;return false;}
+        if(id=="section:rect"){self.closeRect=!self.closeRect;return true;}
+        if(id=="section:anchors"){self.closeAnchors=!self.closeAnchors;return true;}
+        if(id=="section:component"){self.closeComponent=!self.closeComponent;return true;}
+        if(id=="section:canvas"){self.closeCanvas=!self.closeCanvas;return true;}
+        if(refs.Supports(d) && id=="section:references"){
+            self.references.closed=!self.references.closed;return true;
+        }
+        if(id.StartsWith("refs:") && refs.Supports(d) && !self.references.closed){
+            if(id=="refs:copy"){
+                const code=self.references.Code(d);
+                if(code!=""){
+                    self.references.copied=gui.copy(code);
+                    if(!self.references.copied){d.Reject(lang.Pick(zh,"无法使用剪贴板","Clipboard unavailable"));}
+                }
+            }else{self.references.Browse(d,id.Substr(5,id.Len()-5));}
+            return true;
+        }
+        if(choosing && id.StartsWith("attach:")){
+            if(Attach(d,id.Substr(7,id.Len()-7),zh,extra)){self.closeComponent=false;}
+            return true;
+        }
+        return false;
+    }
+    fn MenuRows(kind:string)->int64{
+        if(kind=="RectTransform"){return 5;}
+        if(kind=="Label" || kind=="panel"){return 1;}
+        return 0;
+    }
+    fn RectHeight(d:draft.Draft)->int64{
+        var h=SECTION;if(self.RectOpen(d)){h+=RECT_MENU;}
+        if(self.closeRect){return h;}
+        h+=106;
+        if(d.nextUid>0){
+            if(Stretch(d)){h+=50;}
+            h+=SECTION+LINE;
+            if(!self.closeAnchors){h+=2*LINE;}
+            if(self.axis!=""){h+=LINE;}
+        }
+        return h;
+    }
+    fn CanvasHeight()->int64{
+        if(self.closeCanvas){return SECTION;}
+        return SECTION+3*LINE+8;
+    }
+    fn ReferenceHeight(d:draft.Draft)->int64{
+        if(!refs.Supports(d)){return 0;}
+        const list=self.references;list.Sync(d);
+        if(list.closed){return SECTION;}
+        var h=SECTION+2*LINE+10;
+        if(list.expanded){
+            h+=LINE*Math.Imin(refs.PAGE,list.ids.Len()-list.first);
+            if(list.ids.Len()>refs.PAGE){h+=LINE;}
+        }
+        return h;
+    }
+    pub fn Height(d:draft.Draft)->int64{
+        var h=SECTION+self.CanvasHeight()+10;
+        if(!Selected(d)){return h;}
+        const modern=d.nextUid>0;const kind=d.rows.Get(d.selected).kind;
+        h+=OBJECT+self.RectHeight(d)+self.ReferenceHeight(d);
+        if(kind!="RectTransform"){
+            h+=SECTION;if(!self.closeComponent){h+=LabelHeight(kind)+10;}
+        }
+        if(modern){
+            h+=44;if(self.menu){h+=LINE*(4+self.MenuRows(kind))+8;}
+        }
+        return h;
+    }
+    pub fn Bind(field:string,buffer:string,caret:int32,replace:bool,enabled:bool,prefab:bool,extra:string,mode:string){
+        self.field=field;self.buffer=buffer;self.caret=caret;self.replace=replace;
+        self.enabled=enabled;self.prefab=prefab;self.extra=extra;self.mode=mode;
+    }
+    fn Hit(v:gui.Ui,id:string,x:int64,y:int64,w:int64,h:int64){
+        if(self.enabled){Allow(v,id,x,y,w,h);}
+    }
+    fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,text:string,active:bool,enabled:bool){
+        var bg:int64=0x525252;var fg=TEXT;
+        if(active){bg=0x355d81;fg=0xffffff;}
+        const live=self.enabled && enabled;
+        if(!live){fg=0x929292;bg=HEADER;}
+        if(live && chrome.Over(v,x,y,w,24)){bg=0x606060;if(active){bg=0x42739c;}}
+        gui.box(v,x,y,w,24,bg);Caption(v,x,y,w,text,bg,fg);
+        if(live){Allow(v,id,x,y,w,24);}
+    }
+    fn Header(v:gui.Ui,id:string,y:int64,text:string,closed:bool){
+        self.Section(v,id,y,text,closed,false);
+    }
+    fn Section(v:gui.Ui,id:string,y:int64,text:string,closed:bool,options:bool){
+        const x=self.l;var w=self.w;var bg=HEADER;
+        if(options){w-=30;}
+        if(self.enabled && chrome.Over(v,x,y,w,SECTION)){bg=0x484848;}
+        gui.box(v,x,y,w,SECTION,bg);
+        Arrow(v,x+7,y+10,!closed,TEXT);
+        gui.label(v,x+22,y,w-29,text,TEXT,bg);
+        gui.box(v,x,y,w,1,EDGE);gui.box(v,x,y+SECTION-1,w,1,EDGE);
+        self.Hit(v,"section:"+id,x,y,w,SECTION);
+        if(options){
+            var shade=HEADER;
+            if(self.rectMenu){shade=0x355d81;}
+            else if(self.enabled && chrome.Over(v,x+w,y,30,SECTION)){shade=0x545454;}
+            gui.box(v,x+w,y,30,SECTION,EDGE);gui.box(v,x+w+1,y+1,29,SECTION-2,shade);
+            for i in 0..3{gui.box(v,x+w+14,y+5+5*i,3,3,TEXT);}
+            self.Hit(v,"rectMenu",x+w,y,30,SECTION);
+        }
+    }
+    fn RectAction(v:gui.Ui,id:string,title:string,y:int64,available:bool){
+        const left=self.l+5;const width=self.w-10;var bg=INPUT;var fg=TEXT;
+        if(!available || !self.enabled){fg=0x8c8c8c;}
+        else{
+            if(chrome.Over(v,left,y,width,24)){bg=0x355d81;}
+            self.Hit(v,"rect:"+id,left,y,width,24);
+        }
+        gui.box(v,left,y,width,24,bg);
+        gui.label(v,left+16,y,width-24,title,fg,bg);
+    }
+    fn RectActions(v:gui.Ui,y:int64){
+        gui.box(v,self.l,y,self.w,RECT_MENU,INPUT);
+        self.RectAction(v,"reset","Reset",y+3,true);
+        gui.box(v,self.l+10,y+29,self.w-20,1,HEADER);
+        self.RectAction(v,"copy","Copy Component",y+32,true);
+        self.RectAction(v,"paste","Paste Component Values",y+57,self.rectCopy!="");
+        gui.box(v,self.l,y+RECT_MENU-1,self.w,1,EDGE);
+    }
+    fn Field(v:gui.Ui,id:string,x:int64,y:int64,w:int64,value:string){
+        const active=self.field==id;var bg=INPUT;var shown=value;
+        if(active){shown=self.buffer;if(self.replace){bg=0x365873;}}
+        gui.box(v,x,y,w,24,bg);
+        var left=x+6;if(w<92){left=x+3;}
+        if(id=="background" || id=="color"){
+            const color=RGB(shown);
+            gui.box(v,x+5,y+4,28,16,EDGE);
+            if(color>=0){gui.box(v,x+6,y+5,26,14,color);}
+            gui.label(v,x+38,y,16,"#",DIM,bg);left+=49;
+        }
+        if(id=="label"){shown=shown.Replace("\n","↵");}
+        const room=x+w-left-4;
+        if(active && !self.replace){
+            const at=Math.Imin(self.caret,shown.Len()) as int32;
+            var advance:int64=10;if(shown.AsBytes().Len()!=shown.Len()){advance=16;}
+            const start=Math.Imax(0,at-Math.Imax(1,(room-19)/advance)) as int32;
+            var prefix="";if(start>0){prefix="…";}
+            shown=prefix+shown.Substr(start,at-start)+"│"+shown.Substr(at,shown.Len()-at);
+        }
+        if(shown.Len()>room){shown=shown.Substr(0,room as int32);}
+        gui.label(v,left,y,room,shown,TEXT,bg);
+        if(active){gui.box(v,x,y+23,w,1,LINK);}
+        self.Hit(v,"field:"+id,x,y,w,24);
+    }
+    fn Row(v:gui.Ui,id:string,y:int64,label:string,value:string){
+        gui.label(v,self.l+14,y,self.a-18,label,TEXT,BG);
+        self.Field(v,id,self.l+self.a,y,self.w-self.a-8,value);
+    }
+    fn Object(v:gui.Ui,d:draft.Draft,y:int64){
+        const x=self.l+8;const w=self.w-16;const i=d.selected;const r=d.rows.Get(i);
+        var copyTitle=lang.Pick(self.zh,"复制","Duplicate");var copyWidth:int64=100;
+        if(w<370){copyTitle=lang.Pick(self.zh,"复制","Clone");copyWidth=64;}
+        const tools=w-132-copyWidth;
+        if(d.nextUid>0){
+            const shown=d.shown.Get(i);
+            gui.box(v,x,y+9,16,16,EDGE);gui.box(v,x+1,y+10,14,14,INPUT);
+            if(shown){gui.label(v,x+1,y+5,16,"✓",TEXT,INPUT);}
+            self.Hit(v,"visible",x-2,y+4,22,24);
+            self.Field(v,"name",x+25,y+5,w-25,d.names.Get(i));
+            if(d.names.Get(i)=="" && self.field!="name"){
+                gui.label(v,x+31,y+5,w-42,ComponentName(r.kind),DIM,INPUT);
+            }
+            var uid="UID  "+ToString(r.uid);
+            if(tools<126 && r.uid>=10000000){uid="#"+ToString(r.uid);}
+            gui.label(v,x,y+34,tools-2,uid,DIM,BG);
+        }else{
+            gui.label(v,x,y+5,w,ComponentName(r.kind),TEXT,BG);
+            gui.label(v,x,y+34,tools-2,"#"+ToString(i),DIM,BG);
+        }
+        const right=x+w;
+        self.Button(v,"earlier",x+tools,y+33,26,"↑",false,draft.CanMove(d,-1));
+        self.Button(v,"later",x+tools+28,y+33,26,"↓",false,draft.CanMove(d,1));
+        const edit=objects.CanEditBranch(d,self.prefab);
+        self.Button(v,"duplicate",x+tools+56,y+33,copyWidth,copyTitle,false,edit && d.rows.Len()<256);
+        self.Button(v,"delete",right-74,y+33,74,lang.Pick(self.zh,"删除","Delete"),false,edit);
+    }
+    fn PresetTile(v:gui.Ui,f:anchors.Fields,x:int64,y:int64){
+        var bg=INPUT;
+        if(chrome.Over(v,x,y,64,64)){bg=0x343c43;}
+        gui.box(v,x,y,64,64,EDGE);gui.box(v,x+1,y+1,62,62,bg);
+        gui.box(v,x+11,y+11,42,42,0x878787);gui.box(v,x+12,y+12,40,40,bg);
+        var width:int64=16;var height:int64=16;
+        if(f.stretchX){width=32;}if(f.stretchY){height=32;}
+        const left=x+16+(32-width)*f.ax/2;const top=y+16+(32-height)*f.ay/2;
+        gui.box(v,left,top,width,height,0x70bfd9);gui.box(v,left+1,top+1,width-2,height-2,0x335469);
+        const px=left+f.px*(width-1)/2;const py=top+f.py*(height-1)/2;
+        gui.box(v,px-2,py-2,5,5,0x87d4ee);
+        for i in 0..2{for j in 0..2{
+            var ax=f.ax;var ay=f.ay;if(f.stretchX){ax=2*i;}if(f.stretchY){ay=2*j;}
+            gui.box(v,x+9+ax*20,y+9+ay*20,5,5,0xf6bd53);
+        }}
+        self.Hit(v,"rectPanel",x,y,64,64);
+    }
+    fn Pair(v:gui.Ui,y:int64,id:string,name:string,fx:string,fy:string){
+        const inset=RectInset(self.w);const x=self.l+inset;const w=(self.w-inset-8)/3;
+        gui.label(v,self.l+18,y,inset-22,name,TEXT,BG);
+        for k in 0..2{
+            var axis="X";var raw=fx;if(k==1){axis="Y";raw=fy;}
+            const l=x+k*w;const open=self.axis==id+axis;
+            gui.label(v,l,y,15,axis,DIM,BG);
+            var bg=INPUT;if(open){bg=0x365873;}
+            gui.box(v,l+15,y,w-17,24,bg);
+            gui.label(v,l+20,y,w-37,raw,TEXT,bg);
+            Arrow(v,l+w-15,y+10,true,DIM);
+            self.Hit(v,"axis:"+id+axis,l,y,w-2,24);
+        }
+    }
+    fn AxisOptions(v:gui.Ui,y:int64){
+        const pivot=self.axis.StartsWith("pivot");const vertical=self.axis.EndsWith("Y");
+        var keys="LCRS";if(vertical){keys="BCTS";}
+        var count:int64=4;if(pivot){count=3;}
+        const size=(self.w-16)/count;
+        for i in 0..count{
+            var title=Number(i);if(i==3){title=lang.Pick(self.zh,"拉伸","Stretch");}
+            const key=keys.Substr(i as int32,1);
+            self.Button(v,"chooseAxis:"+key,self.l+8+size*i,y,size-2,title,false,true);
+        }
+    }
+    fn RectField(v:gui.Ui,f:anchors.Fields,x:int64,y:int64,w:int64,id:string,title:string){
+        gui.label(v,x,y,w-3,title,TEXT,BG);
+        self.Field(v,id,x,y+24,w-3,f.Read(id));
+    }
+    fn Transform(v:gui.Ui,d:draft.Draft,g:geo.View,y:int64){
+        self.Section(v,"rect",y,"Rect Transform",self.closeRect,d.nextUid>0);
+        var base=y+SECTION;
+        if(self.RectOpen(d)){self.RectActions(v,base);base+=RECT_MENU;}
+        if(self.closeRect){return;}
+        const f=anchors.Get(d);
+        if(g.dragging && g.changed && g.index==d.selected){f.Preview(g.rect.x,g.rect.y,g.rect.w,g.rect.h);}
+        if(d.nextUid==0){
+            const x=self.l+self.a;const w=(self.w-self.a-8)/2;
+            gui.label(v,self.l+12,base+37,self.a-16,lang.Pick(self.zh,"局部像素","Local px"),DIM,BG);
+            self.RectField(v,f,x,base+3,w,"x","X");self.RectField(v,f,x+w,base+3,w,"y","Y");
+            self.RectField(v,f,x,base+53,w,"w","Width");self.RectField(v,f,x+w,base+53,w,"h","Height");
+            return;
+        }
+        const inset=RectInset(self.w);const x=self.l+inset;const w=(self.w-inset-8)/3;
+        self.PresetTile(v,f,self.l+(inset-64)/2,base+20);
+        var left="Pos X";var top="Pos Y";var right="Width";var bottom="Height";
+        if(f.stretchX){left="Left";right="Right";}
+        if(f.stretchY){top="Top";bottom="Bottom";}
+        self.RectField(v,f,x,base+3,w,"x",left);
+        self.RectField(v,f,x+w,base+3,w,"y",top);
+        self.RectField(v,f,x+2*w,base+3,w,"posZ","Pos Z");
+        self.RectField(v,f,x,base+53,w,"w",right);
+        self.RectField(v,f,x+w,base+53,w,"h",bottom);
+        var at=base+106;
+        if(f.stretchX){self.RectField(v,f,x,base+103,w,"posX","Pos X");}
+        if(f.stretchY){self.RectField(v,f,x+w,base+103,w,"posY","Pos Y");}
+        if(f.stretchX || f.stretchY){at+=50;}
+        Arrow(v,self.l+7,at+10,!self.closeAnchors,TEXT);
+        gui.label(v,self.l+19,at,self.w-28,"Anchors",TEXT,BG);
+        self.Hit(v,"section:anchors",self.l,at,self.w,SECTION);
+        at+=SECTION;
+        if(!self.closeAnchors){
+            var minX=Number(f.ax);var maxX=minX;var minY=Number(2-f.ay);var maxY=minY;
+            if(f.stretchX){minX="0";maxX="1";}if(f.stretchY){minY="0";maxY="1";}
+            self.Pair(v,at,"min","Min",minX,minY);at+=LINE;
+            if(self.axis.StartsWith("min")){self.AxisOptions(v,at);at+=LINE;}
+            self.Pair(v,at,"max","Max",maxX,maxY);at+=LINE;
+            if(self.axis.StartsWith("max")){self.AxisOptions(v,at);at+=LINE;}
+        }
+        self.Pair(v,at,"pivot","Pivot",Number(f.px),Number(2-f.py));
+        if(self.axis.StartsWith("pivot")){self.AxisOptions(v,at+LINE);}
+    }
+    fn Label(v:gui.Ui,d:draft.Draft,y:int64){
+        const i=d.selected;const x=self.l+8;const w=self.w-16;const zh=self.zh;
+        const key=d.styles.Get(i);
+        self.Row(v,"label",y,lang.Pick(zh,"文本","Text"),d.rows.Get(i).label);
+        self.Row(v,"style",y+LINE,lang.Pick(zh,"样式","Style"),key);
+        const ids=["title","heading","body","caption","action","number"];
+        const titles=[lang.Pick(zh,"标题","Title"),lang.Pick(zh,"小标题","Heading"),lang.Pick(zh,"正文","Body"),
+            lang.Pick(zh,"说明","Caption"),lang.Pick(zh,"按钮","Action"),lang.Pick(zh,"数字","Number")];
+        for j in 0..6{
+            const id=ids.Get(j as int32);
+            self.Button(v,"style:"+id,x+j%3*w/3,y+(2+j/3)*LINE,w/3-2,titles.Get(j as int32),key==id,true);
+        }
+        var stroke=false;var shadow=false;var mixed=false;
+        if(self.extra!="" && self.extra!="-"){
+            const runs=self.extra.Split(";");const head=runs.Get(0).Split(",");
+            mixed=runs.Len()>1;stroke=ParseI64(head.Get(1))>0;shadow=ParseI64(head.Get(7))>0;
+        }
+        self.Button(v,"fx:stroke",x,y+4*LINE,w/3-2,lang.Pick(zh,"描边","Stroke"),stroke,true);
+        self.Button(v,"fx:shadow",x+w/3,y+4*LINE,w/3-2,lang.Pick(zh,"投影","Shadow"),shadow,true);
+        self.Button(v,"fx:base",x+2*w/3,y+4*LINE,w/3-2,lang.Pick(zh,"统一字体","Unify"),false,mixed);
+        self.Row(v,"rich",y+5*LINE,lang.Pick(zh,"分段规格","Font runs"),d.extras.Get(i));
+        var typeTitle=lang.Pick(zh,"字体与排版","Typography");if(self.mode=="sdf"){typeTitle+="   SDF";}
+        self.Button(v,"typePanel",x,y+6*LINE,w/2-2,typeTitle,false,true);
+        self.Button(v,"effectsPanel",x+w/2,y+6*LINE,w/2,lang.Pick(zh,"描边与投影","Text effects"),false,true);
+    }
+    fn Component(v:gui.Ui,d:draft.Draft,y:int64){
+        const i=d.selected;const r=d.rows.Get(i);const zh=self.zh;const kind=r.kind;
+        self.Header(v,"component",y,ComponentName(kind),self.closeComponent);
+        if(self.closeComponent){return;}
+        const x=self.l+8;const w=self.w-16;const start=y+SECTION+5;
+        if(Mask(kind)){
+            self.Button(v,"mask",x,start,w,lang.Pick(zh,"移除 RectMask2D","Remove RectMask2D"),false,true);return;
+        }
+        self.Row(v,"color",start,lang.Pick(zh,"颜色","Color"),r.color);const at=start+LINE;
+        if(kind=="Label"){
+            self.Label(v,d,at);
+            const count=ToString(r.label.Len())+" / 1024";
+            gui.label(v,x,at+7*LINE,w-130,lang.Pick(zh,"Shift + Enter 换行","Shift+Enter newline"),DIM,BG);
+            gui.label(v,x+w-115,at+7*LINE,115,count,DIM,BG);
+        }else if(kind=="button"){
+            const caption=objects.CaptionRow(d,i);var name="–";
+            if(caption>=0){name=d.rows.Get(caption).label.Replace("\n"," ");}
+            gui.label(v,self.l+14,at,self.a-18,lang.Pick(zh,"按钮文本","Caption"),TEXT,BG);
+            gui.label(v,self.l+self.a,at,self.w-self.a-10,name,DIM,BG);
+            if(d.nextUid>0){
+                var action=lang.Pick(zh,"添加按钮文本","Add button text");
+                if(caption>=0){action=lang.Pick(zh,"编辑按钮文本","Edit button text");}
+                self.Button(v,"caption",x,at+LINE,w,action,false,caption>=0 || d.rows.Len()<256);
+            }
+        }else if(kind=="Image" || kind=="ModelView"){
+            var title=lang.Pick(zh,"源图片","Source PNG");
+            if(kind=="ModelView"){title=lang.Pick(zh,"模型","Model");}
+            self.Row(v,"label",at,title,r.label);
+        }else if(kind=="text"){
+            self.Row(v,"label",at,lang.Pick(zh,"文本","Text"),r.label);
+        }else if(bars.IsBar(kind)){
+            self.Row(v,"label",at,lang.Pick(zh,"百分比","Percent"),r.label);
+            gui.box(v,x,at+LINE+7,w,9,INPUT);const fill=w*ParseI64(r.label)/100;
+            if(fill>0){gui.box(v,x,at+LINE+7,fill,9,RGB(r.color));}
+        }else if(kind=="particles"){
+            const parts=r.label.Split(",");if(parts.Len()!=8){return;}
+            var mode="Alpha";if(parts.Get(0)=="add"){mode=lang.Pick(zh,"加色","Additive");}
+            gui.label(v,self.l+14,at,self.a-18,lang.Pick(zh,"混合","Blending"),TEXT,BG);
+            self.Button(v,"blend",self.l+self.a,at,self.w-self.a-8,mode,false,true);
+            const ids=["count","size","alpha","dx","dy","period","seed"];
+            const labels=[lang.Pick(zh,"粒子数量","Count"),lang.Pick(zh,"尺寸","Size"),lang.Pick(zh,"不透明度","Opacity"),
+                lang.Pick(zh,"位移 X","Travel X"),lang.Pick(zh,"位移 Y","Travel Y"),lang.Pick(zh,"周期","Period"),lang.Pick(zh,"种子","Seed")];
+            for j in 0..7{
+                self.Row(v,ids.Get(j as int32),at+(1+j)*LINE,labels.Get(j as int32),parts.Get(j as int32+1));
+            }
+        }
+    }
+    fn DrawAutoRefComp(v:gui.Ui,d:draft.Draft,y:int64){
+        const list=self.references;const zh=self.zh;const x=self.l+8;const w=self.w-16;
+        self.Header(v,"references",y,"AutoRefComp",list.closed);
+        if(list.closed){return;}
+        const n=list.ids.Len();const count=ToString(n);
+        var at=y+SECTION+4;
+        gui.label(v,x,at,w-102,lang.Pick(zh,"已命名后代   ","Named descendants   ")+count,TEXT,BG);
+        gui.label(v,x+w-98,at,98,"doc.Id(uid)",DIM,BG);
+        at+=LINE;
+        var browse=lang.Pick(zh,"浏览引用","Browse");if(list.expanded){browse=lang.Pick(zh,"收起列表","Hide list");}
+        var copy=lang.Pick(zh,"复制 Wang 引用","Copy Wang code");if(list.copied){copy=lang.Pick(zh,"已复制","Copied");}
+        self.Button(v,"refs:toggle",x,at,w/2-2,browse,list.expanded,n>0);
+        self.Button(v,"refs:copy",x+w/2,at,w/2,copy,true,n>0);
+        if(!list.expanded){return;}
+        at+=LINE;
+        for j in list.first..Math.Imin(n,list.first+refs.PAGE){
+            const uid=list.ids.Get(j as int32);const row=draft.Resolve(d,uid);
+            if(row>=0){
+                const id="refs:select:"+ToString(uid);
+                var bg=INPUT;if(self.enabled && chrome.Over(v,x,at,w,24)){bg=HEADER;}
+                gui.box(v,x,at,w,24,bg);
+                gui.label(v,x+5,at,w-158,d.names.Get(row),TEXT,bg);
+                gui.label(v,x+w-150,at,93,"#"+ToString(uid),DIM,bg);
+                gui.label(v,x+w-55,at,53,lang.Pick(zh,"定位","Select"),LINK,bg);
+                self.Hit(v,id,x,at,w,24);
+            }
+            at+=LINE;
+        }
+        if(n>refs.PAGE){
+            self.Button(v,"refs:prev",x,at,42,"<",false,list.first>0);
+            const page=ToString(list.first+1)+"–"+ToString(Math.Imin(n,list.first+refs.PAGE))+" / "+count;
+            Caption(v,x+44,at,w-88,page,BG,DIM);
+            self.Button(v,"refs:next",x+w-42,at,42,">",false,list.first+refs.PAGE<n);
+        }
+    }
+    fn Canvas(v:gui.Ui,d:draft.Draft,y:int64){
+        self.Header(v,"canvas",y,"Canvas",self.closeCanvas);if(self.closeCanvas){return;}
+        const at=y+SECTION+4;
+        gui.label(v,self.l+14,at,self.a-18,lang.Pick(self.zh,"尺寸","Size"),TEXT,BG);
+        gui.label(v,self.l+self.a,at,self.w-self.a-8,ToString(d.width)+" × "+ToString(d.height)+" px",DIM,BG);
+        self.Row(v,"background",at+LINE,lang.Pick(self.zh,"背景色","Background"),d.background);
+        self.Row(v,"radius",at+2*LINE,lang.Pick(self.zh,"圆角半径","Radius"),ToString(d.radius));
+    }
+    fn Add(v:gui.Ui,d:draft.Draft,y:int64){
+        const x=self.l+8;const w=self.w-16;const zh=self.zh;
+        const kind=d.rows.Get(d.selected).kind;
+        const bw=Math.Imin(230,w);
+        self.Button(v,"addComponent",x+(w-bw)/2,y+9,bw,lang.Pick(zh,"添加组件","Add Component"),self.menu,true);
+        if(!self.menu){return;}
+        var at=y+44;
+        if(kind=="RectTransform"){
+            const kinds=["Image","Label","button","RectMask2D","ProgressBar","HealthBar","particles","ModelView","panel"];
+            for i in 0..9{
+                const id=kinds.Get(i as int32);
+                const allowed=id!="particles" || !anchors.Key(d.rows.Get(d.selected).preset).Contains("S");
+                self.Button(v,"attach:"+id,x+i%2*w/2,at+i/2*LINE,w/2-2,ComponentName(id),false,allowed);
+            }
+        }else if(kind=="Label"){
+            const fx=draft.EffectSpec(self.extra).Split(";").Get(0).Split(",");
+            self.Button(v,"attach:stroke",x,at,w/2-2,"Stroke",false,ParseI64(fx.Get(1))==0);
+            self.Button(v,"attach:shadow",x+w/2,at,w/2-2,"Shadow",false,ParseI64(fx.Get(7))==0);
+        }else if(kind=="panel"){
+            self.Button(v,"attach:button",x,at,w,"Button",false,true);
+        }
+        at+=self.MenuRows(kind)*LINE;
+        gui.label(v,x,at,w,lang.Pick(zh,"添加子对象","Add child object"),DIM,BG);
+        const kinds=["Image","Label","button","RectMask2D","ProgressBar","HealthBar"];
+        for i in 0..6{
+            const id=kinds.Get(i as int32);var budget:int32=1;if(id=="button"){budget=2;}
+            self.Button(v,id,x+i%2*w/2,at+(1+i/2)*LINE,w/2-2,ComponentName(id),false,d.rows.Len()+budget<=256);
+        }
+    }
+    pub fn Draw(v:gui.Ui,d:draft.Draft,g:geo.View,x:int64,y:int64,width:int64,zh:bool){
+        self.l=x;self.w=width;self.a=Math.Imax(108,Math.Imin(216,width*2/5));self.zh=zh;
+        gui.box(v,x,y,width,SECTION,0x2a2a2a);gui.box(v,x,y,121,SECTION,BG);
+        gui.label(v,x+10,y,108,lang.Pick(zh,"检查器","Inspector"),TEXT,BG);
+        var at=y+SECTION;
+        if(Selected(d)){
+            self.Object(v,d,at);at+=OBJECT;
+            self.Transform(v,d,g,at);at+=self.RectHeight(d);
+            const kind=d.rows.Get(d.selected).kind;
+            if(kind!="RectTransform"){
+                self.Component(v,d,at);at+=SECTION;
+                if(!self.closeComponent){at+=LabelHeight(kind)+10;}
+            }
+            const refsH=self.ReferenceHeight(d);
+            if(refsH>0){self.DrawAutoRefComp(v,d,at);at+=refsH;}
+        }
+        self.Canvas(v,d,at);at+=self.CanvasHeight();
+        gui.box(v,x,at,width,1,EDGE);
+        if(Selected(d) && d.nextUid>0){self.Add(v,d,at);}
+    }
+}
+pub fn New()->Panel{
+    return new Panel{references:refs.New(),closeRect:false,closeAnchors:false,closeComponent:false,closeCanvas:false,menu:false,axis:"",
+        rectMenu:false,rectOwner: -1,rectCopy:"",
+        field:"",buffer:"",caret:0,replace:false,enabled:true,prefab:false,zh:false,extra:"",mode:"",l:0,w:0,a:0};
+}

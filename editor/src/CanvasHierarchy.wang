@@ -1,0 +1,126 @@
+// Hierarchy hit semantics and the matching atomic branch edit. Source rows
+// are parent-before-child, but siblings' descendants need not be contiguous.
+import "CanvasDraft.wang" as draft;
+@Version("1")
+
+// The end quarters show insertion lines. The centre half is a parent target.
+// Only the caller knows whether a blank hit is inside the list: pass -1 and
+// "root" there, and do not turn an outside release into a move.
+pub fn Zone(offset:int64,rowHeight:int64)->string{
+    if(offset<0 || offset>=rowHeight || rowHeight<3){return "";}
+    const band=Math.Imax(1,rowHeight/4);
+    if(offset<band){return "before";}
+    if(offset>=rowHeight-band){return "after";}
+    return "child";
+}
+fn Parent(d:draft.Draft,target:int32,zone:string)->int32{
+    if(zone=="root"){return -1;}
+    if(zone=="child"){return target;}
+    return d.rows.Get(target).parent;
+}
+fn Gap(n:int32,target:int32,zone:string)->int32{
+    if(zone=="before"){return target;}
+    if(zone=="after"){return target+1;}
+    return n;
+}
+// Preview is read-only, including the draft's error and history. Never offer
+// a cue at the original gap or within any of the branches being moved.
+pub fn CanDrop(d:draft.Draft,source:int32,target:int32,zone:string)->bool{
+    const n=d.rows.Len();
+    if(!d.valid || n<1 || n>256 || !d.Chosen(source) || d.SelectionCount()==0){return false;}
+    const insertion=zone=="before" || zone=="after";
+    if(zone=="root"){if(target!= -1){return false;}}
+    else if((!insertion && zone!="child") || target<0 || target>=n){return false;}
+    const old=d.rows.Get(source).parent;const parent=Parent(d,target,zone);
+    if(d.nextUid==0 && (!insertion || parent!=old || d.SelectionCount()!=1)){return false;}
+    var cursor=target;
+    while(cursor>=0){
+        if(d.Chosen(cursor)){return false;}
+        const p=d.rows.Get(cursor).parent;if(p< -1 || p>=cursor){return false;}cursor=p;
+    }
+    const gap=Gap(n,target,zone);
+    var peers:int32=0;var first:int32= -1;var dest:int32=0;var split=false;
+    for i in 0..n{
+        const r=d.rows.Get(i);
+        if(r.parent< -1 || r.parent>=i){return false;}
+        if(d.Chosen(i)){
+            if(r.parent!=old){return false;}
+            if(first<0){first=peers;}else if(first!=peers){split=true;}
+        }else if(r.parent==old){peers+=1;if(i<gap){dest+=1;}}
+    }
+    if(parent==old){return split || first!=dest;}
+    // Both the solved position and the stored anchored offset must fit
+    // the asset. A stretch delta can differ from the solved width.
+    const dx=draft.Absolute(d,old,true)-draft.Absolute(d,parent,true);
+    const dy=draft.Absolute(d,old,false)-draft.Absolute(d,parent,false);
+    for i in 0..n{
+        if(!d.Chosen(i)){continue;}
+        const r=d.rows.Get(i);const x=r.x+dx;const y=r.y+dy;
+        if(x< -4096 || x>4096 || y< -4096 || y>4096){return false;}
+        if(r.preset!=""){
+            for value in draft.EncodeRect(d,parent,r.preset,x,y,r.w,r.h).Split("\t"){
+                const v=ParseI64(value);if(v< -4096 || v>4096){return false;}
+            }
+        }
+    }
+    return true;
+}
+
+class Selection {
+    owner:Rc<draft.Draft>;
+    fn Restore(roots:List<int32>,active:int32,anchor:int32){
+        const d=self.owner.Get();
+        draft.SelectCopies(d,roots,active);
+        if(d.Chosen(anchor)){d.anchor=anchor;}
+    }
+}
+pub fn Drop(d:draft.Draft,source:int32,target:int32,zone:string)->bool{
+    if(!CanDrop(d,source,target,zone)){return false;}
+    const parent=Parent(d,target,zone);const old=d.rows.Get(source).parent;
+    if(parent==old && d.SelectionCount()==1 && (zone=="before" || zone=="after")){
+        // Preserve the editor's minimal permutation, including V1 indices.
+        return draft.MoveTo(d,target,zone=="after");
+    }
+    const n=d.rows.Len();const gap=Gap(n,target,zone);
+    const moved=Bytes.New(n);const order:List<int32> = List.New();const map:List<int32> = List.New();
+    for i in 0..n{
+        const p=d.rows.Get(i).parent;
+        if(d.Chosen(i) || (p>=0 && moved[p]!=0)){moved[i]=1;}
+        map.Push(-1);
+    }
+    // Insert the whole forest, in its original relative order, once at
+    // the source gap. A child drop appends after every existing child.
+    for i in 0..(n+1){
+        if(i==gap){for j in 0..n{if(moved[j]!=0){order.Push(j);}}}
+        if(i<n && moved[i]==0){order.Push(i);}
+    }
+    for i in 0..n{map.Set(order.Get(i),i);}
+    const dx=draft.Absolute(d,old,true)-draft.Absolute(d,parent,true);
+    const dy=draft.Absolute(d,old,false)-draft.Absolute(d,parent,false);
+    const lines:List<string> = [draft.BranchHeader(d,d.lines.Get(0)),d.endings.Get(0)];
+    const roots:List<int32> = List.New();
+    for i in 0..n{
+        const at=order.Get(i);const r=d.rows.Get(at);var p=r.parent;
+        var line=d.lines.Get(at+1);
+        if(d.Chosen(at)){
+            roots.Push(i);p=parent;
+            if(parent!=old){
+                const rect=draft.EncodeRect(d,parent,r.preset,r.x+dx,r.y+dy,r.w,r.h);
+                line=draft.Patch(line,2,6,rect);
+            }
+        }
+        if(p>=0){p=map.Get(p);}
+        if(p!=r.parent){line=draft.Patch(line,1,2,ToString(p));}
+        var ending=d.endings.Get(at+1);
+        if(d.endings.Get(n)==""){
+            if(i+1==n){ending="";}
+            else if(at+1==n){ending=d.endings.Get(order.Get(n-1)+1);}
+        }
+        lines.Push(line);lines.Push(ending);
+    }
+    const active=map.Get(d.selected);var anchor=active;
+    if(d.Chosen(d.anchor)){anchor=map.Get(d.anchor);}
+    if(!draft.Commit(d,lines.Join(""),active)){return false;}
+    const selection=new Selection{owner:Rc.New(d)};
+    selection.Restore(roots,active,anchor);return true;
+}

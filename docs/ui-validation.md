@@ -2,6 +2,26 @@
 
 ## 配装界面、场景交互和混合负载
 
+`be unit CanvasDock CanvasGeometry CanvasHierarchy CanvasProject CanvasInspectorPanel` 检查四栏边界、坐标逆变换、目录筛选、组件编辑和引用定位。`be ui verify-designer` 在临时项目中构建一个 360×780 的背包预制体以及其中可复用的真实分支。设计器验收只运行英文界面，检查 `portrait-en.png`、`references-en.png`、`game-en.png` 和 `playback-en.png`。回放覆盖切换 Scene / Game、角色装备按钮命中、切换预制体并取消未保存的返回、通过面包屑返回父资源。
+
+### 英文桌面输入验收
+
+`be ui verify-input` 打开独立的 1280×760 英文窗口，使用临时项目，不会修改当前工程。验收程序只观察窗口输入和编辑结果。十分钟内完成以下操作，全程使用鼠标左键，macOS 的 Alt 对应 Option。
+
+1. 在 Hierarchy 选中 CurrencyBar。可先拖动右下角改变大小，再点一次 Undo 恢复到 146×34。
+2. 单击 Rect Transform 左侧的方块，打开 Anchor Presets。按下表顺序点击同一弹窗中的预设，行名与列名可用于单轴操作。
+
+| 操作 | 锚点 | 轴心 | Pos X / Y |
+|---|---|---|---|
+| 单击 | Center / Top | 左上 | -162 / -32 |
+| Shift + 单击 | Right / Bottom | 右下 | -196 / 714 |
+| Alt + 单击 | Center / Middle | 右下 | 73 / -17 |
+| Shift + Alt + 单击 | Right / Top | 右上 | 0 / 0 |
+
+3. 按 Enter 关闭弹窗，点击 Save，再点 Reload。只有 UID 2、矩形、磁盘内容与重载结果全部吻合才算通过。输出目录保存 `input.jsonl`、`diagnostics.txt` 和每一步的英文 PNG。若按步骤调整过尺寸，还会有 `resize-en.png`。
+
+### 设计稿与场景
+
 执行 `be ui verify-psd`。在临时工程中，从带透明蒙版、多行与分段字体的 PSD 导入角色卡。通过画布设计器事务修改字体与锚点，再用 Agent 命令修改另一处锚点和按钮文案。检查过期的 revision 被拒绝，重新导入能保留 UID、手工控制和独立的事件配置。截断受管理的 PNG 后再次导入，检查会生成修复后的资源。程序在屏幕和透视场景中各绘制两帧并比较，点击 UID 41 的按钮都应得到 `party.recruit`。在输出目录检查 `psd-2d.png`、`psd-world.png` 和 `diagnostics.txt`。
 
 用 `be build --entry tests/UiTypeShowcase.wang --out build/rich-label-proof` 构建并运行 `build/rich-label-proof/blackengine`，检查 `build/shots/ui-type-screen.png` 和 `build/shots/ui-type-world.png` 中的字形分段、描边、投影和切换后的进度。
@@ -10,7 +30,8 @@
 
 - `be test UiDocument CollectionView LayoutGroup Navigation Sprite2D UiStress PsdReader PsdCanvas` 覆盖绑定、翻译、缩放、滚动复用、模态输入、拾取、混合帧重放和分层导入。
 - `be unit CanvasDraft CanvasGeometry Browser WorkspaceState` 验证手工操作与 JSON 编辑共用同一套坐标、UID、分支、显隐与历史记录。
-- `be ui verify-designer` 在临时工程内通过编辑器命中区域执行点击和文本事件，检查锚点、中文改名、字体样式、撤销、保存与重载。需要本地桌面 GL 上下文，输出 6 张 1080p PNG 和渲染诊断。此测试注入的是已提交文本，不覆盖系统输入法的候选窗口。
+- `be unit CanvasObjects CanvasAnchors CanvasHierarchy` 验证创建按钮分支、树形折叠、16 个预设和 8 个单轴入口、Shift 和 Alt 组合、跨父级移动，以及 Inspector 与 Agent 数值往返。
+- `be ui verify-designer` 在临时工程内通过编辑器命中区域执行点击和文本事件，检查层级菜单、锚点、英文改名、字体样式、撤销、保存与重载。对照 `anchor-en.png`、`anchor-align-en.png`、`anchor-stretch-en.png`、`position-fixed-en.png` 和 `position-stretch-en.png`，检查弹窗与 Inspector 中的 Pos X、Pos Y、Pos Z。窄窗口也要能切换播放速度和关闭弹窗。它还在相同的拖动目标判定及提交函数内验证改父级和保存为预制体，检查重新插入、单根保护与自动保存。需要本地桌面 GL 上下文，输出 1080p PNG 和渲染诊断。此测试注入已提交文本、修饰键状态和指针坐标，不覆盖系统输入法候选窗口或操作系统的原始鼠标捕获。
 - `be ui verify-mixed` 和 `be spine verify-gpu` 独立记录原生 GPU 数据。UiStress 的静止帧检查只统计绘制准备与缓存复用。实际帧耗时应查原生报告的 benchmarks。
 
 默认视觉验收输出两套 1920 × 1080 图。欧美卡通聊天界面和二次元战斗界面使用[现成 CC0 美术资源](../tests/fixtures/ui/README.md)及 OFL 字体。小尺寸逻辑测试保留位图字形回归，以便独立检查虚拟列表、事件、批次和可重放性。

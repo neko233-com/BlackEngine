@@ -1,0 +1,552 @@
+// Project browser for isolated prefab editing. Only explicit navigation,
+// expansion and refresh read project metadata. No image decoding, project
+// callbacks or filesystem work in Draw, filtering or scrolling.
+import gui;
+import "Browser.wang" as browser;
+import "AssetIcons.wang" as icons;
+import "Local.wang" as lang;
+import "Host.wang" as host;
+import "Pointer.wang" as pointer;
+import "../../src/ui/TextField.wang" as field;
+@Version("1")
+
+const PREFIX="cd:project:";
+const BG:int64=0x383838;
+const HEAD:int64=0x414141;
+const FIELD:int64=0x272727;
+const RULE:int64=0x202020;
+const BLUE:int64=0x2c5e90;
+const INK:int64=0xdedede;
+const MUTED:int64=0xababab;
+const ROW:int64=22;
+const BAR:int64=48;
+
+fn Button(v:gui.Ui,id:string,x:int64,y:int64,w:int64,label:string,active:bool){
+    var ink=INK;var base=HEAD;
+    if(!active){ink=MUTED;}
+    else if(v.host.x>=x+v.origin_x && v.host.x<x+w+v.origin_x && v.host.y>=y+v.origin_y &&
+            v.host.y<y+ROW+v.origin_y){base=0x565656;}
+    gui.box(v,x,y,w,ROW,base);gui.label(v,x+5,y-1,w-6,label,ink,base);
+    if(active){gui.hit(v,PREFIX+id,x,y,w,ROW);}
+}
+fn FolderIcon(v:gui.Ui,x:int64,y:int64){
+    gui.box(v,x,y,6,3,0xc6c6c6);gui.box(v,x,y+2,13,9,0xc6c6c6);
+}
+fn Scrollbar(v:gui.Ui,x:int64,y:int64,count:int64,shown:int64,offset:int64,id:string){
+    if(count<=shown){return;}
+    const h=shown*ROW;const span=Math.Imax(18,shown*h/count);
+    gui.box(v,x,y,10,h,0x303030);
+    gui.box(v,x+1,y+offset*(h-span)/(count-shown),8,span,0x686868);
+    gui.hit(v,PREFIX+id,x,y,10,h);
+}
+fn Advance(value:string,i:int64)->int64{
+    if(value.Substr(i as int32,1).AsBytes().Len()>1){return 17;}
+    return 9;
+}
+fn First(value:string,at:int64,w:int64)->int64{
+    var start=at;var space=w-18;
+    while(start>0 && space>0){
+        const advance=Advance(value,start-1);
+        if(advance>space){break;}
+        space-=advance;start-=1;
+    }
+    return start;
+}
+fn SearchLabel(q:field.Field,w:int64)->string{
+    const value=field.Display(q);
+    if(!q.focused){return value;}
+    const at=field.Cursor(q);const start=First(value,at,w);
+    var space=w-18;
+    for i in start..at{space-=Advance(value,i);}
+    var end=at;
+    while(end<value.Len() && space>0){
+        const advance=Advance(value,end);
+        if(advance>space){break;}
+        space-=advance;end+=1;
+    }
+    return value.Substr(start as int32,(at-start) as int32)+"|"+value.Substr(at as int32,(end-at) as int32);
+}
+
+fn Folder(path:string)->bool{
+    return (path=="assets" || path.StartsWith("assets/")) && browser.Directory(path);
+}
+fn TrimSlash(path:string)->string{
+    if(path.EndsWith("/")){return path.Substr(0,path.Len()-1);}
+    return path;
+}
+fn Leaf(path:string)->string{const p=path.Split("/");return p.Get(p.Len()-1);}
+fn Parent(path:string)->string{
+    if(path=="assets"){return path;}
+    const p=path.Split("/");p.Pop();return p.Join("/");
+}
+fn Clamp(offset:int64,total:int64,shown:int64)->int64{
+    return Math.Imax(0,Math.Imin(total-shown,offset));
+}
+fn Reveal(offset:int64,index:int64,total:int64,shown:int64)->int64{
+    var top=offset;
+    if(index>=0 && index<top){top=index;}
+    if(index>=top+shown){top=index-shown+1;}
+    return Clamp(top,total,shown);
+}
+fn Name(kind:int32,zh:bool)->string{
+    if(kind==1){return lang.Pick(zh,"预制体","Prefab");}
+    if(kind==2){return "PNG";}return lang.Pick(zh,"全部","All");
+}
+
+class Branch {children:List<string>;expanded:bool;}
+class Row {
+    path:string;name:string;kind:int32;search:string;size:string;large:bool;
+    fn Matches(words:List<string>,kind:int32)->bool{
+        if(kind!=0 && self.kind!=kind){return false;}
+        for word in words{
+            if(word=="t:prefab"){
+                if(self.kind!=1){return false;}
+            }else if(word=="t:png" || word=="t:image" || word=="t:texture" || word=="t:texture2d" || word=="t:sprite"){
+                if(self.kind!=2){return false;}
+            }else if(!self.search.Contains(word)){return false;}
+        }
+        return true;
+    }
+}
+pub class View {
+    root:string;folder:string;assets:List<string>;editing:bool;focused:bool;
+    query:field.Field;selection:string;filter:int32;menu:bool;menuRow:int32;
+    pages:Map<string,Branch>;tree:List<string>;files:List<Row>;rows:List<int32>;
+    treeFocus:bool;cursor:int32;active:int32;treeTop:int64;fileTop:int64;
+    treeRows:int64;fileRows:int64;reads:int64;
+    last:string;lastAt:int64;lastX:int64;lastY:int64;
+    x:int64;y:int64;w:int64;h:int64;split:int64;inputX:int64;inputW:int64;
+
+    fn Remember(dir:string,paths:List<string>,expanded:bool){
+        const page=new Branch{children:List.New(),expanded:expanded};
+        for path in paths{
+            if(!path.EndsWith("/")){continue;}
+            const child=TrimSlash(path);
+            if(Folder(child) && Parent(child)==dir){page.children.Push(child);}
+        }
+        self.pages.Set(dir,page);
+    }
+    fn Flatten(dir:string){
+        self.tree.Push(dir);
+        if(!self.pages.Has(dir)){return;}
+        const page=self.pages.Get(dir);
+        if(page.expanded){for child in page.children{self.Flatten(child);}}
+    }
+    fn Tree(cursor:string){
+        self.tree.Clear();self.Flatten("assets");self.cursor=0;
+        for i in 0..self.tree.Len(){if(self.tree.Get(i)==cursor){self.cursor=i;break;}}
+        self.treeTop=Reveal(self.treeTop,self.cursor,self.tree.Len(),self.treeRows);
+    }
+    fn Populate(paths:List<string>){
+        self.assets.Clear();self.files.Clear();self.last="";
+        for path in paths{
+            if(path.EndsWith("/")){self.assets.Push(path);continue;}
+            const leaf=Leaf(path);const lower=leaf.ToLower();var kind:int32=0;var trim:int32=0;
+            if(lower.EndsWith(".prefab.canvas")){kind=1;trim=14;}
+            else if(lower.EndsWith(".png")){kind=2;trim=4;}
+            if(kind==0 || leaf.Len()<=trim || Parent(path)!=self.folder || !browser.Allowed(leaf)){continue;}
+            var size:int64= -1;
+            if(self.root!=""){
+                const info=Sys.FsStat(self.root+"/"+path,false);
+                if(!Json.AsBool(Json.Get(info,"ok")) || !Json.AsBool(Json.Get(info,"value.is_file"))){continue;}
+                size=Json.AsI64(Json.Get(info,"value.size"));
+                if(size<1 || size>16777216 || (kind==1 && size>32768)){continue;}
+            }
+            const caption=leaf.Substr(0,leaf.Len()-trim);
+            self.files.Push(new Row{path:path,name:caption,kind:kind,search:lower,
+                size:browser.Size(size).Replace(" ",""),large:size>=1048576});
+            self.assets.Push(path);
+        }
+        self.Filter();self.Tree(self.folder);
+    }
+    pub fn Open(root:string,folder:string){
+        const next=TrimSlash(folder);
+        if(!Folder(next)){return;}
+        if(root!=self.root || self.pages.Len()>=64){self.pages.Clear();}
+        if(root!=self.root || next!=self.folder){
+            self.selection="";self.fileTop=0;self.filter=0;
+            field.Focus(self.query,"");self.Blur();
+        }
+        self.root=root;self.folder=next;
+        const parts=next.Split("/");var dir="assets";
+        for i in 1..parts.Len(){
+            if(!self.pages.Has(dir)){
+                self.reads+=1;self.Remember(dir,browser.UiAssets(root,dir),true);
+            }
+            const page=self.pages.Get(dir);page.expanded=true;
+            dir+="/"+parts.Get(i as int32);
+        }
+        self.Refresh();
+    }
+    pub fn Refresh(){
+        self.reads+=1;const paths=browser.UiAssets(self.root,self.folder);
+        self.Remember(self.folder,paths,true);self.Populate(paths);
+    }
+    pub fn Up(){
+        if(self.folder!="assets"){self.Open(self.root,Parent(self.folder));}
+    }
+    fn Fold(path:string){
+        if(!self.pages.Has(path)){
+            if(self.pages.Len()>=64){self.Open(self.root,self.folder);}
+            self.reads+=1;self.Remember(path,browser.UiAssets(self.root,path),true);
+        }else{
+            const page=self.pages.Get(path);page.expanded=!page.expanded;
+        }
+        self.Tree(path);self.treeFocus=true;self.focused=true;
+    }
+    fn File(index:int32){
+        self.active=index;self.selection="";
+        if(index>=0 && index<self.rows.Len()){self.selection=self.files.Get(self.rows.Get(index)).path;}
+        self.fileTop=Reveal(self.fileTop,index,self.rows.Len(),self.fileRows);
+    }
+    fn Filter(){
+        self.rows.Clear();self.last="";
+        const words:List<string> = List.New();
+        for word in self.query.value.Trim().ToLower().Split(" "){if(word!=""){words.Push(word);}}
+        var active:int32= -1;
+        for i in 0..self.files.Len(){
+            const item=self.files.Get(i);
+            if(item.Matches(words,self.filter)){
+                if(item.path==self.selection){active=self.rows.Len();}
+                self.rows.Push(i);
+            }
+        }
+        self.File(active);
+    }
+    pub fn Select(path:string)->bool{
+        if(path=="" || path.EndsWith("/") || !self.assets.Contains(path)){return false;}
+        for i in 0..self.rows.Len(){
+            if(self.files.Get(self.rows.Get(i)).path==path){self.File(i);self.treeFocus=false;return true;}
+        }
+        // Reveal an explicitly selected export even if the old search
+        // excluded prefabs. Ordinary filtering never changes its own query.
+        self.Blur();self.filter=0;field.Focus(self.query,"");field.Blur(self.query);
+        self.selection=path;self.treeFocus=false;self.Filter();return self.active>=0;
+    }
+    pub fn Selected()->string{return self.selection;}
+    pub fn Blur(){
+        self.focused=false;self.editing=false;self.menu=false;self.last="";
+        field.Blur(self.query);
+    }
+    fn Search(){
+        self.editing=true;self.focused=true;self.treeFocus=false;self.menu=false;self.last="";
+        field.Focus(self.query,self.query.value);field.Key(self.query,"ctrl+a");
+    }
+    fn ClearSearch(){
+        self.Search();field.Focus(self.query,"");self.fileTop=0;self.Filter();
+    }
+    fn SetFilter(kind:int32){
+        if(kind<0 || kind>2){return;}
+        self.filter=kind;self.menu=false;self.fileTop=0;self.Filter();
+    }
+    fn ToggleFilter(){
+        self.last="";self.menuRow=self.filter;self.menu=!self.menu;
+    }
+    fn FilterStep(delta:int64){
+        self.menuRow=Math.Imax(0,Math.Imin(2,self.menuRow+delta)) as int32;
+    }
+    fn Scroll(tree:bool,delta:int64){
+        self.last="";
+        if(tree){self.treeTop=Clamp(self.treeTop+delta,self.tree.Len(),self.treeRows);}
+        else{self.fileTop=Clamp(self.fileTop+delta,self.rows.Len(),self.fileRows);}
+    }
+    fn Navigate(tree:bool,key:int64){
+        var n=self.rows.Len();var current=self.active;var page=self.fileRows;
+        if(tree){n=self.tree.Len();current=self.cursor;page=self.treeRows;}
+        if(n==0){return;}
+        var i=current as int64;
+        if(key==36){i=0;}else if(key==35){i=n-1;}
+        else if(key==33){i-=page;}else if(key==34){i+=page;}
+        else if(key==38){i-=1;}else{i+=1;}
+        const next=Math.Imax(0,Math.Imin(n-1,i)) as int32;
+        if(tree){self.cursor=next;self.treeTop=Reveal(self.treeTop,next,n,page);}
+        else{self.File(next);}
+    }
+    fn Visit(dir:string){
+        self.Open(self.root,dir);self.focused=true;self.treeFocus=true;
+    }
+    fn Key(code:int64,ctrl:bool,shift:bool,text:string)->string{
+        if(!self.focused || code==0 || code>=512){return "";}
+        self.last="";
+        // A popup owns the keyboard. Enter must not open or insert the
+        // selected asset behind it, even when the list has a selection.
+        if(self.menu){
+            if(code==27 || code==9){self.menu=false;}
+            else if(code==38 || code==37){self.FilterStep(-1);}
+            else if(code==40 || code==39){self.FilterStep(1);}
+            else if(code==36){self.menuRow=0;}
+            else if(code==35){self.menuRow=2;}
+            else if(code==13 || code==32){self.SetFilter(self.menuRow);}
+            return "handled";
+        }
+        if(code==27){
+            if(self.editing){field.Blur(self.query);self.editing=false;return "handled";}
+            self.Blur();return "";
+        }
+        if(ctrl && code==70){self.Search();return "handled";}
+        if(!self.editing && code==116){self.Refresh();return "handled";}
+        if(code==9 || (self.editing && (code==38 || code==40 || code==13))){
+            if(self.editing){field.Blur(self.query);self.editing=false;self.treeFocus=false;}
+            else{self.treeFocus=!self.treeFocus;}
+            if(code==9 || code==13){
+                if(!self.treeFocus && self.active<0 && self.rows.Len()>0){self.File(0);}
+                return "handled";
+            }
+        }
+        if(self.editing){
+            const prev=self.query.value;
+            var action="";
+            if(code==258 || (ctrl && code==86)){field.Insert(self.query,text);}
+            else if(ctrl){
+                if(code==65){action="ctrl+a";}
+                if(code==90){action="ctrl+z";}
+                if(code==89){action="ctrl+y";}
+            }else if(code==8){action="backspace";}
+            else if(code==46){action="delete";}
+            else{
+                if(code==37){action="left";}if(code==39){action="right";}
+                if(code==36){action="home";}if(code==35){action="end";}
+                if(shift && action!=""){action="shift+"+action;}
+            }
+            if(action!=""){field.Key(self.query,action);}
+            if(self.query.value!=prev){self.fileTop=0;self.Filter();}
+            return "handled";
+        }
+        if(code==46 || code==113 || (ctrl && (code==65 || code==67 || code==86 || code==88 || code==68))){return "handled";}
+        if(ctrl){return "";}
+        if(code==8){self.Up();self.focused=true;return "handled";}
+        if(code==13){
+            if(self.treeFocus && self.tree.Len()>0){self.Visit(self.tree.Get(self.cursor));}
+            else if(self.selection!=""){return "insert";}
+            return "handled";
+        }
+        if(code==37 || code==39){
+            if(self.treeFocus && self.tree.Len()>0){
+                const dir=self.tree.Get(self.cursor);
+                const open=self.pages.Has(dir) && self.pages.Get(dir).expanded;
+                if(open==(code==37)){self.Fold(dir);}
+                else if(code==37){self.Tree(Parent(dir));}
+                else if(self.pages.Get(dir).children.Len()>0){self.Navigate(true,40);}
+                else{self.treeFocus=false;}
+            }else{self.treeFocus=code==37;}
+            return "handled";
+        }
+        if(code==38 || code==40 || (code>=33 && code<=36)){
+            self.Navigate(self.treeFocus,code);return "handled";
+        }
+        return "";
+    }
+    fn Pick(index:int32,x:int64,y:int64,now:int64,limit:int64)->string{
+        if(index<0 || index>=self.rows.Len()){return "handled";}
+        self.File(index);
+        if(self.selection==self.last && now>=self.lastAt && now-self.lastAt<=limit &&
+           Math.Iabs(x-self.lastX)<=5 && Math.Iabs(y-self.lastY)<=5){
+            self.last="";return "insert";
+        }
+        self.last=self.selection;self.lastX=x;self.lastY=y;self.lastAt=now;
+        return "drag";
+    }
+    fn Contains(x:int64,y:int64)->bool{
+        return x>=self.x && x<self.x+self.w && y>=self.y && y<self.y+self.h;
+    }
+    pub fn Event(v:gui.Ui)->string{
+        const x=v.host.x;const y=v.host.y;
+        if(v.wheel!=0){
+            if(!self.Contains(x,y)){return "";}
+            if(self.menu){self.FilterStep(-v.wheel);return "handled";}
+            self.Scroll(x<self.x+self.split,-3*v.wheel);return "handled";
+        }
+        if(v.key==513 || v.key==516 || v.key==519){
+            if(!v.target.StartsWith(PREFIX) || !self.Contains(x,y)){self.Blur();return "";}
+            const id=v.target.Substr(PREFIX.Len(),v.target.Len()-PREFIX.Len());
+            self.focused=true;self.treeFocus=false;
+            if(v.key!=513){self.last="";return "handled";}
+            if(self.menu && id!="filter" && !id.StartsWith("kind:")){self.menu=false;return "handled";}
+            if(id=="search"){
+                if(!self.editing){self.Search();return "handled";}
+                const q=self.query;var caret=First(q.value,q.caret,self.inputW);var left=self.inputX;
+                while(caret<q.value.Len()){
+                    const width=Advance(q.value,caret);if(x<left+width/2){break;}
+                    left+=width;caret+=1;
+                }
+                var anchor=caret;if(pointer.Pressed(v,16)){anchor=q.anchor;}
+                field.Select(q,anchor,caret);return "handled";
+            }
+            field.Blur(self.query);self.editing=false;
+            if(id=="filter"){self.ToggleFilter();return "handled";}
+            self.menu=false;
+            if(id.StartsWith("row:")){
+                return self.Pick(ParseI32(id.Substr(4,id.Len()-4)),x,y,Time.NowMs(),host.DoubleClickMs());
+            }
+            self.last="";
+            if(id=="export"){return "export";}
+            if(id=="insert" && self.selection!=""){return "insert";}
+            if(id=="up"){self.Up();self.focused=true;}
+            else if(id=="reload"){self.Refresh();}
+            else if(id=="clear"){self.ClearSearch();}
+            else if(id.StartsWith("kind:")){self.SetFilter(ParseI32(id.Substr(5,id.Len()-5)));}
+            else if(id.StartsWith("tree:") || id.StartsWith("fold:")){
+                const i=ParseI32(id.Substr(5,id.Len()-5));
+                if(i>=0 && i<self.tree.Len()){
+                    const path=self.tree.Get(i);
+                    if(id.StartsWith("fold:")){self.Fold(path);}else{self.Visit(path);}
+                }
+            }else if(id=="treebar" || id=="filebar"){
+                const tree=id=="treebar";
+                var height=self.treeRows*ROW;var top=self.y+BAR;var total=self.tree.Len();
+                if(!tree){height=self.fileRows*ROW;top+=ROW;total=self.rows.Len();}
+                const i=(y-top)*total/height;
+                if(tree){self.Scroll(true,i-self.treeTop-self.treeRows/2);}
+                else{self.Scroll(false,i-self.fileTop-self.fileRows/2);}
+            }else if(id=="panel"){self.File(-1);self.treeFocus=x<self.x+self.split;}
+            return "handled";
+        }
+        if(!self.focused || v.key==0 || v.key>=512){return "";}
+        var text=v.text;
+        if(self.editing && v.ctrl && v.key==86){text=gui.paste();}
+        if(self.editing && v.ctrl && (v.key==67 || v.key==88)){
+            const f=self.query;const lo=Math.Imin(f.anchor,f.caret);const hi=Math.Imax(f.anchor,f.caret);
+            if(hi>lo && gui.copy(f.value.Substr(lo as int32,(hi-lo) as int32)) && v.key==88){
+                return self.Key(46,false,false,"");
+            }
+            return "handled";
+        }
+        return self.Key(v.key,v.ctrl,self.editing && pointer.Pressed(v,16),text);
+    }
+    fn Header(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        gui.box(v,x,y,w,ROW,FIELD);gui.box(v,x+1,y,96,ROW,HEAD);
+        gui.box(v,x+1,y,96,1,0x5b9fda);FolderIcon(v,x+8,y+6);
+        gui.label(v,x+27,y-1,65,lang.Pick(zh,"项目","Project"),INK,HEAD);
+        Button(v,"export",x+w-101,y,100,lang.Pick(zh,"+ 预制体","+ Prefab"),true);
+        const top=y+ROW;
+        gui.box(v,x,top,w,BAR-ROW,HEAD);
+        Button(v,"up",x+5,top+2,31,"↑",self.folder!="assets");
+        Button(v,"reload",x+37,top+2,32,"↻",true);
+        var sx=x+73;
+        if(w>=420){sx=x+self.split+4;}
+        var filterWidth:int64=79;if(w<350){filterWidth=38;}
+        const fx=x+w-filterWidth-4;
+        gui.box(v,fx,top+3,filterWidth,20,FIELD);
+        if(w>=350){gui.label(v,fx+6,top+1,filterWidth-20,Name(self.filter,zh),INK,FIELD);}
+        else{
+            if(self.filter==0){gui.label(v,fx+5,top+1,16,"T",INK,FIELD);}
+            else{var icon="image";if(self.filter==1){icon="prefab";}icons.Draw(v,fx+3,top+5,16,icon);}
+        }
+        gui.draw_icon(v,fx+filterWidth-17,top+5,16,"caret-down",INK);
+        gui.hit(v,PREFIX+"filter",fx,top+1,filterWidth,24);
+        const sw=fx-sx-4;var border=RULE;if(self.editing){border=0x4797d6;}
+        gui.box(v,sx,top+2,sw,22,border);gui.box(v,sx+1,top+3,sw-2,20,FIELD);
+        gui.hit(v,PREFIX+"search",sx,top+1,sw,24);
+        var room=sw-11;
+        if(self.query.value!=""){
+            room-=20;gui.label(v,sx+sw-18,top+1,17,"×",INK,FIELD);
+            gui.hit(v,PREFIX+"clear",sx+sw-22,top+2,22,22);
+        }
+        self.inputX=sx+6+v.origin_x;self.inputW=room;
+        var label=SearchLabel(self.query,room);var ink=INK;
+        if(label==""){label=lang.Pick(zh,"搜索","Search");ink=MUTED;}
+        gui.label(v,sx+6,top+1,room,label,ink,FIELD);
+        gui.box(v,x,y+BAR-1,w,1,RULE);
+    }
+    fn Folders(v:gui.Ui,x:int64,top:int64){
+        var width=self.split-1;if(self.tree.Len()>self.treeRows){width-=10;}
+        const stop=Math.Imin(self.tree.Len(),self.treeTop+self.treeRows);
+        for i in self.treeTop..stop{
+            const path=self.tree.Get(i as int32);const depth=path.Split("/").Len()-1;
+            const y=top+(i-self.treeTop)*ROW;
+            var color=BG;
+            if(self.treeFocus && self.focused && i==self.cursor){color=BLUE;}
+            else if(path==self.folder){color=0x505050;}
+            else if(v.host.x>=self.x && v.host.x<self.x+width && v.host.y>=y+v.origin_y && v.host.y<y+ROW+v.origin_y){color=0x454545;}
+            gui.box(v,x,y,width,ROW,color);
+            gui.hit(v,PREFIX+"tree:"+ToString(i),x,y,width,ROW);
+            const start=x+Math.Imax(0,Math.Imin(depth*14,width-88));
+            if(!self.pages.Has(path) || self.pages.Get(path).children.Len()>0){
+                var arrow="caret-right";
+                if(self.pages.Has(path) && self.pages.Get(path).expanded){arrow="caret-down";}
+                gui.draw_icon(v,start,y+3,16,arrow,MUTED);
+                gui.hit(v,PREFIX+"fold:"+ToString(i),start,y,15,ROW);
+            }
+            FolderIcon(v,start+16,y+6);
+            var label=Leaf(path);if(path=="assets"){label="Assets";}
+            if(width<120){gui.label_sized(v,start+33,y+2,x+width-start-35,18,label,INK,color);}
+            else{gui.label(v,start+33,y-1,x+width-start-35,label,INK,color);}
+        }
+        Scrollbar(v,x+self.split-11,top,self.tree.Len(),self.treeRows,self.treeTop,"treebar");
+    }
+    fn Files(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64){
+        gui.box(v,x,y,w,ROW,HEAD);
+        var scope=self.folder.Replace("/","  /  ");
+        if(w<190){scope=Leaf(self.folder);}
+        gui.label(v,x+6,y-1,w-55,scope,INK,HEAD);
+        gui.label(v,x+w-43,y-1,40,ToString(self.rows.Len()),MUTED,HEAD);
+        const top=y+ROW;var width=w;if(self.rows.Len()>self.fileRows){width-=10;}
+        if(self.rows.Len()==0){
+            var empty=lang.Pick(zh,"没有匹配的资源","No matches");
+            if(self.files.Len()==0){empty=lang.Pick(zh,"无预制体或 PNG","No prefabs or PNGs");}
+            gui.label(v,x+8,top+4,width-12,empty,MUTED,BG);
+        }
+        const stop=Math.Imin(self.rows.Len(),self.fileTop+self.fileRows);
+        var info:int64=0;if(width>=225){info=76;}
+        for i in self.fileTop..stop{
+            const row=self.files.Get(self.rows.Get(i as int32));
+            const py=top+(i-self.fileTop)*ROW;
+            var color=BG;
+            if(i==self.active){color=BLUE;}
+            else if(v.host.x>=x+v.origin_x && v.host.x<x+width+v.origin_x && v.host.y>=py+v.origin_y &&
+                v.host.y<py+ROW+v.origin_y){color=0x454545;}
+            gui.box(v,x,py,width,ROW,color);
+            var symbol="image";if(row.kind==1){symbol="prefab";}
+            icons.Draw(v,x+5,py+3,16,symbol);
+            if(width<175){gui.label_sized(v,x+25,py+2,width-29-info,18,row.name,INK,color);}
+            else{gui.label(v,x+25,py-1,width-29-info,row.name,INK,color);}
+            if(info>0){
+                var tint:int64=0x7ccc75;if(row.large){tint=0xff9779;}
+                var base:int64=0x292929;if(i==self.active){base=BLUE;}
+                gui.box(v,x+width-info,py,info,ROW,base);
+                gui.label(v,x+width-info+5,py-1,info-6,row.size,tint,base);
+            }
+            gui.hit(v,PREFIX+"row:"+ToString(i),x,py,width,ROW);
+        }
+        Scrollbar(v,x+w-10,top,self.rows.Len(),self.fileRows,self.fileTop,"filebar");
+    }
+    pub fn Draw(v:gui.Ui,zh:bool,x:int64,y:int64,w:int64,h:int64){
+        self.x=x+v.origin_x;self.y=y+v.origin_y;self.w=w;self.h=h;
+        if(w<200 || h<BAR+3*ROW){return;}
+        self.split=Math.Imax(99,w/3);
+        self.treeRows=(h-BAR-ROW)/ROW;self.fileRows=self.treeRows-1;
+        self.ScrollBounds();
+        gui.box(v,x,y,w,h,BG);gui.hit(v,PREFIX+"panel",x,y,w,h);
+        self.Header(v,zh,x,y,w);self.Folders(v,x,y+BAR);
+        self.Files(v,zh,x+self.split,y+BAR,w-self.split);
+        gui.box(v,x+self.split-1,y+BAR,1,h-BAR-ROW,RULE);
+        const bottom=y+h-ROW;
+        gui.box(v,x,bottom,w,ROW,HEAD);
+        var path=self.folder;if(self.selection!=""){path=self.selection;}
+        gui.label(v,x+5,bottom-1,w-86,path,MUTED,HEAD);
+        Button(v,"insert",x+w-74,bottom,73,lang.Pick(zh,"插入","Insert"),self.selection!="");
+        gui.box(v,x,bottom,w,1,RULE);
+        if(self.menu){
+            const left=x+w-117;const top=y+BAR;
+            gui.box(v,left-2,top-2,117,ROW*3+4,RULE);
+            for i in 0..3{
+                const py=top+i*ROW;var color=HEAD;
+                if(i==self.menuRow){color=BLUE;}
+                gui.box(v,left,py,113,ROW,color);
+                if(i==self.filter){gui.draw_icon(v,left+3,py+3,16,"check",INK);}
+                gui.label(v,left+23,py-1,88,Name(i,zh),INK,color);
+                gui.hit(v,PREFIX+"kind:"+ToString(i),left,py,113,ROW);
+            }
+        }
+    }
+    fn ScrollBounds(){
+        self.treeTop=Clamp(self.treeTop,self.tree.Len(),self.treeRows);
+        self.fileTop=Clamp(self.fileTop,self.rows.Len(),self.fileRows);
+    }
+}
+pub fn New()->View{
+    return new View{root:"",folder:"assets",assets:List.New(),editing:false,focused:false,
+        query:field.Create(128),selection:"",filter:0,menu:false,menuRow:0,pages:Map.New(),tree:List.New(),files:List.New(),
+        rows:List.New(),treeFocus:false,cursor:0,active: -1,treeTop:0,fileTop:0,treeRows:1,fileRows:1,reads:0,
+        last:"",lastAt:0,lastX:0,lastY:0,x:0,y:0,w:0,h:0,split:0,inputX:0,inputW:0};
+}

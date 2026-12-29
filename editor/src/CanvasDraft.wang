@@ -9,6 +9,7 @@ import "../../src/ui/CanvasAsset.wang" as asset;
 
 pub class Row {
     preset:string;kind:string;parent:int32;x:int64;y:int64;w:int64;h:int64;color:string;label:string;uid:int64;
+    z:float64;
 }
 class Revision {body:string;selected:int32;anchor:int32;marks:bytes;count:int32;}
 pub class Draft {
@@ -159,7 +160,10 @@ pub class Draft {
                 const parent=ParseI64(f.Get(1));
                 var uid:int64=0;
                 if(self.nextUid>0){uid=ParseI64(f.Get(8));}
-                var preset="";if(f.Len()>=10){preset=f.Get(9);}
+                var preset="";var z=0.0;
+                if(f.Len()>=10){
+                    const decoded=canvas.DecodePreset(f.Get(9));preset=decoded.key;z=decoded.z;
+                }
                 var name="";var shown=true;var style="";
                 var extra="";var label=f.Get(7);
                 if(f.Len()==14){
@@ -181,7 +185,7 @@ pub class Draft {
                     const rect=canvas.RtLocal(canvas.RtPreset(preset,x,y,w,h),pw,ph);
                     x=rect.x as int64;y=rect.y as int64;w=rect.w as int64;h=rect.h as int64;
                 }
-                self.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,preset:preset,
+                self.rows.Push(new Row{kind:f.Get(0),parent:parent as int32,preset:preset,z:z,
                     x:x,y:y,w:w,h:h,
                     color:f.Get(6),label:label,uid:uid});
             }
@@ -480,6 +484,32 @@ fn Batch(d:Draft,mode:string,dx:int64,dy:int64)->bool{
 }
 pub fn Translate(d:Draft,dx:int64,dy:int64)->bool{return Batch(d,"move",dx,dy);}
 pub fn ArrangeSelection(d:Draft,mode:string)->bool{return Batch(d,mode,0,0);}
+// The editor exposes a bare anchor key to all existing anchor operations.
+// Serialize depth only when reconstituting the on-disk preset column.
+pub fn PresetToken(r:Row,key:string)->string{
+    var anchor=key;if(anchor==""){anchor="LT";}
+    return canvas.EncodePreset(anchor,r.z);
+}
+fn ExistingPreset(d:Draft,index:int32,key:string)->string{
+    const r=d.rows.Get(index);
+    if(r.preset==""){return PresetToken(r,key);}
+    // Retain the exact spelling of an existing decimal during unrelated
+    // edits, including explicit zero and trailing fractional zeroes.
+    const raw=d.lines.Get(index+1).Split("\t").Get(9);
+    if(key==r.preset){return raw;}
+    return key+raw.Substr(r.preset.Len(),raw.Len()-r.preset.Len());
+}
+pub fn SetZ(d:Draft,z:float64)->bool{
+    if(!SelectedRow(d) || d.nextUid==0){return Reject(d,"Select a V2 canvas element");}
+    if(!canvas.ValidZValue(z)){return Reject(d,"Pos Z must be finite and within -4096..4096");}
+    if(canvas.ParseZ(canvas.FormatZ(z))!=z){return Reject(d,"Pos Z accepts up to six decimal places");}
+    const r=d.rows.Get(d.selected);var key=r.preset;if(key==""){key="LT";}
+    const token=canvas.EncodePreset(key,z);
+    if(token==PresetToken(r,key)){return Reject(d,"");}
+    // Older V2 rows can end at UID. Replace from that field to allow
+    // appending the preset without changing metadata or rich text fields.
+    return Edit(d,d.selected+1,8,10,ToString(r.uid)+"\t"+token);
+}
 pub fn Anchor(d:Draft,key:string,align:bool)->bool{
     if(!SelectedRow(d) || d.nextUid==0 || !canvas.ValidPreset(key)){return Reject(d,"Invalid V2 anchor");}
     const r=d.rows.Get(d.selected);
@@ -490,8 +520,18 @@ pub fn Anchor(d:Draft,key:string,align:bool)->bool{
         if(key.Substr(1,1)=="S"){dh=0;}
         rect=Rect(0,0,dw,dh);
     }
+    return CommitAnchor(d,key,rect);
+}
+// Align the outer box independently of pivot selection. Persist both
+// changes in one revision, preserving all non-layout fields verbatim.
+pub fn AnchorRect(d:Draft,key:string,x:int64,y:int64,w:int64,h:int64)->bool{
+    if(!SelectedRow(d) || d.nextUid==0 || !canvas.ValidPreset(key)){return Reject(d,"Invalid V2 anchor");}
+    return CommitAnchor(d,key,EncodeRect(d,d.rows.Get(d.selected).parent,key,x,y,w,h));
+}
+fn CommitAnchor(d:Draft,key:string,rect:string)->bool{
+    const r=d.rows.Get(d.selected);
     const line=d.lines.Get(d.selected+1);const fields=line.Split("\t");
-    const tail=rect+"\t"+r.color+"\t"+fields.Get(7)+"\t"+ToString(r.uid)+"\t"+key;
+    const tail=rect+"\t"+r.color+"\t"+fields.Get(7)+"\t"+ToString(r.uid)+"\t"+ExistingPreset(d,d.selected,key);
     return Edit(d,d.selected+1,2,Math.Imin(fields.Len(),10) as int32,tail);
 }
 // Editing metadata is one revision. A name never substitutes for a UID.
@@ -504,7 +544,7 @@ pub fn Details(d:Draft,name:string,shown:bool,style:string)->bool{
     if(r.kind=="Label"){
         if(!typography.Token(style) && !typography.Valid(style)){return Reject(d,"Expected a preset or family,size,alignment,overflow");}
     }else if(style!=""){return Reject(d,"Only Label has typography");}
-    var preset=r.preset;if(preset==""){preset="LT";}
+    const preset=ExistingPreset(d,d.selected,r.preset);
     var title=name;if(title==""){title="-";}
     var value=style;if(value==""){value="-";}
     var flag="0";if(shown){flag="1";}
@@ -523,7 +563,7 @@ fn RichFields(d:Draft,color:string,label:string,style:string,extra:string)->bool
     if(!Field(color,6) || label.Len()>1024 || label.Contains("\r") || label.Contains("\t") || !rich.ValidSpec(extra)){
         return Reject(d,"Invalid Label text or effects");
     }
-    var preset=row.preset;if(preset==""){preset="LT";}
+    const preset=ExistingPreset(d,i,row.preset);
     var name=d.names.Get(i);if(name==""){name="-";}
     var effects=extra;if(extra==""){effects="-";}
     var visible="0";if(d.shown.Get(i)){visible="1";}
@@ -609,6 +649,14 @@ pub fn SetCanvas(d:Draft,radius:int64,background:string)->bool {
     if(!d.valid){return false;}
     if(!Field(background,6)){return Reject(d,"Invalid canvas background");}
     return Edit(d,0,3,5,ToString(radius)+"\t"+background);
+}
+// The same validator solves every descendant before committing a resize.
+// Keep the original anchor deltas, IDs, text and PSD revision intact.
+pub fn ResizeCanvas(d:Draft,w:int64,h:int64)->bool{
+    if(!d.valid || d.nextUid==0 || w<1 || h<1 || w>2048 || h>2048 || w*h>2073600){
+        return Reject(d,"Expected a V2 canvas within 2048 per axis and 2073600 pixels");
+    }
+    return Edit(d,0,1,3,ToString(w)+"\t"+ToString(h));
 }
 
 // A subtree is allocated in a single transaction. Only publish advances
@@ -784,7 +832,8 @@ pub fn CopyBranches(d:Draft)->string{
     const root=d.rows.Get(d.selected);
     var w=d.width;var h=d.height;
     if(root.parent>=0){
-        const p=d.rows.Get(root.parent);w=Math.Imin(768,p.w);h=Math.Imin(512,p.h);
+        const p=d.rows.Get(root.parent);w=p.w;h=p.h;
+        if(w>2048 || h>2048 || w*h>2073600){Reject(d,"Parent exceeds the prefab canvas size limit");return "";}
     }
     const rows:List<string> = List.New();const map:List<int32> = List.New();
     for i in 0..d.rows.Len(){

@@ -12,7 +12,7 @@
 //     elements never double-scale. Offsets are pixels, anchors are fractions.
 //   - Visibility (parent hides subtree) + rectangular clip mask inherited down
 //     the hierarchy. Draw/hit use the clipped rect.
-//   - Point hit test (topmost by z) and pointer event routing through the
+//   - Point hit test (topmost by paint order) and pointer routing through the
 //     read-only Event.wang UiEvent / dispatch.
 //   - Particles and controls share one ordered stream. Only compatible runs merge.
 
@@ -50,6 +50,7 @@ pub class CanvasElement {
     canvas_id: int64;
     parent_id: int64;          // -1 = root of its canvas
     rt: canvas.RectTransform;
+    worldZ:float64;            // sum of local Pos Z values in canvas units
     transformOwner: Rc<canvas.RectTransform>;
     kind: string;              // group, panel, image, button, text, particles, bars, ModelView or SpineView
     first:int64; next:int64; effect:int32;bar:int32;modelIndex:int32;imageIndex:int32;
@@ -71,8 +72,9 @@ pub class CanvasElement {
         self.cached_color=self.color;self.cached_text=self.text;
     }
 
-    fn Solve(parent:bmath.Rect,inherited:bmath.Rect,visibleParent:bool){
+    fn Solve(parent:bmath.Rect,inherited:bmath.Rect,visibleParent:bool,parentZ:float64){
         const rt=self.rt;const r=self.rect;const draw=self.draw_rect;const clip=self.clip_rect;
+        self.worldZ=parentZ+rt.z;
         const x=canvas.RtEdge(parent.x,parent.w,rt.anchor_min.x,rt.offset_min.x,rt.pixelAligned);
         const y=canvas.RtEdge(parent.y,parent.h,rt.anchor_min.y,rt.offset_min.y,rt.pixelAligned);
         const w=canvas.RtEdge(parent.x,parent.w,rt.anchor_max.x,rt.offset_max.x,rt.pixelAligned)-x;
@@ -170,11 +172,12 @@ pub class CanvasSystem {
         canvas_id: int64, parent_id: int64,
         rt: canvas.RectTransform, kind: string, color: int64, text_value: string, clip: bool,
     ) -> int64 {
+        if(!canvas.ValidZValue(rt.z)){return -1;}
         const id = self.elements.Len();
         self.siblings.Push(id);
         const el=new CanvasElement {
             first: -1,next: -1,effect: -1,bar: -1,modelIndex: -1,imageIndex: -1,source_version:0,
-            orderAt:0,after:0,panel: -1,
+            orderAt:0,after:0,panel: -1,worldZ:rt.z,
             cached_frame: -1,cached_start:0,cached_count:0,cached_color:0,cached_text:"",
             id: id, canvas_id: canvas_id, parent_id: parent_id, rt:canvas.RtFill(), transformOwner:Rc.New(rt),
             kind: kind, color: color, text: text_value, visible: true, clip: clip,
@@ -191,6 +194,15 @@ pub class CanvasSystem {
         self.elements.Push(el);
         self.layout_dirty = true;
         return id;
+    }
+
+    // The depth participates in transform composition only. An overlay
+    // retains sibling draw order, hit priority and cached 2D geometry.
+    pub fn SetZ(id:int64,z:float64)->bool{
+        if(id<0 || id>=self.elements.Len() || !canvas.ValidZValue(z)){return false;}
+        const e=self.elements.Get(id as int32);
+        if(e.rt.z!=z){e.rt.z=z;self.layout_dirty=true;}
+        return true;
     }
 
     pub fn BindModel(id:int64,view:model.ModelView)->bool{
@@ -250,6 +262,7 @@ pub class CanvasSystem {
         if(layer<0 || layer>=self.canvases.Len() || parent< -1 || parent>=self.elements.Len()){return -1;}
         if(parent>=0 && self.elements.Get(parent as int32).canvas_id!=layer){return -1;}
         const id=self.AddElement(layer,parent,rt,"particles",0,"",true);
+        if(id<0){return -1;}
         const n=self.effects.Len();
         self.elements.Get(id as int32).effect=n as int32;
         // The emitter owns simulation. Pin its live source once at registration.
@@ -374,10 +387,10 @@ pub class CanvasSystem {
                 if (el.parent_id >= 0 && el.parent_id < ne) {
                     const parent = self.elements.Get(el.parent_id as int32);
                     if(parent.panel>=0){
-                        el.Solve(self.panels.Get(parent.panel).content,parent.clip_rect,parent.eff_visible);
-                    }else{el.Solve(parent.rect,parent.clip_rect,parent.eff_visible);}
+                        el.Solve(self.panels.Get(parent.panel).content,parent.clip_rect,parent.eff_visible,parent.worldZ);
+                    }else{el.Solve(parent.rect,parent.clip_rect,parent.eff_visible,parent.worldZ);}
                 } else {
-                    el.Solve(root,root,layer.enabled);
+                    el.Solve(root,root,layer.enabled,0.0);
                 }
 
                 if(el.panel>=0){self.MeasurePanel(el);}
@@ -877,6 +890,15 @@ pub fn CanvasAddCanvas(sys: CanvasSystem, w: int64, h: int64, scale: float64, so
 // Shift the layer root in local pixels before world projection.
 pub fn CanvasSetOrigin(sys: CanvasSystem, canvas_id: int64, x: float64, y: float64) {
     sys.SetOrigin(canvas_id,x,y);
+}
+pub fn CanvasSetZ(sys:CanvasSystem,id:int64,z:float64)->bool{return sys.SetZ(id,z);}
+pub fn CanvasLocalZ(sys:CanvasSystem,id:int64)->float64{
+    if(id<0 || id>=sys.elements.Len()){return 0.0;}
+    return sys.elements.Get(id as int32).rt.z;
+}
+pub fn CanvasWorldZ(sys:CanvasSystem,id:int64)->float64{
+    if(id<0 || id>=sys.elements.Len()){return 0.0;}
+    sys.Layout();return sys.elements.Get(id as int32).worldZ;
 }
 
 // Adds an element to the explicit hierarchy. Returns its id (== slot index).

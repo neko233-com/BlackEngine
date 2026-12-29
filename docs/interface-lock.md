@@ -6,6 +6,17 @@ Frozen contract for parallel lanes. **Do not change a signature here without edi
 
 ### 内置 UI、分层设计稿与字体
 
+- `CanvasDock.Layout.Arrange` 与 `Drag` 管理四栏边界。Scene、Hierarchy、Project、Inspector 共享分隔位置。Project 通过 `CanvasProject.View.Open/Refresh/Select/Selected` 管理一层目录快照。Inspector 通过 `CanvasInspectorPanel.Panel.Event` 提交有效属性更改，`CanvasAutoReferences.AutoRefComp` 收集子树内唯一 UID，生成可复制的引用代码。
+- `CanvasDraft.ResizeCanvas(d,w,h)` 只修改 V2 表头，尺寸上限为每轴 2048、总面积 2073600。原 V1 限制不变。`CanvasGeometry.ZoomPercent` 报告实际倍率，拖放坐标使用 `LocalX/Y`，投影边界使用 `ScreenX/Y`。开启 preciseFit 后允许非整数缩放。
+
+- Project 通过 `Browser.PreviewCanvas()` 请求单击预览，通过激活事件打开画布。`Browser.UiAssets(root,folder)` 只列当前目录的子目录、PNG 和 UI 预制体。`PanelStorage.UiPrefabBody(name)` 生成铺满画布的单个根节点，`SaveNewPrefab(root,folder,name,text)` 使用独占创建，`CanEditCanvas` 检查是否可写。
+- `CanvasAnchors.Get(d)`、`Value(d,id)`、`Set(d,id,value,zh)` 处理 posX、posY、posZ 和拉伸边距。`Preset(d,key,mode,shift,alt,zh)` 与 `Click(d,key,shift,alt,originalW,originalH,zh)` 将矩形、锚点和轴心作为一次操作提交。Click 的两位 key 允许单轴用 - 表示保持原值，尺寸取自打开预设时的选择。`CanvasRecipe.Inspect` 的 V2 元素附带 `rectTransform`，`Patch` 支持同一对象，原有 x、y、w、h 仍为父级左上角局部像素。
+- `CanvasDesigner.Session.EventWithModifiers(v,zh,shift,alt)` 用于回放与原生按下事件相同的锚点操作。预览速度 `View.rate` 以 0.25 倍为单位，取 1、2、4、8，默认 4。
+- `CanvasGeometry.View.DragModified(x,y,grid,guides,shift,alt)` 在按下时的矩形上计算锁轴移动、等比缩放和围绕轴心缩放。原有 `Drag` 保留原参数。macOS 的 `Pointer.WindowLeft(v)` 只接受定向到该窗口的左键按下、拖动和释放事件。英文交互验收使用 `be ui verify-input`。
+- `CanvasInspectorPanel.Panel.rectCopy` 只在设计器会话内传递四个偏移及预设和深度。菜单事件 `rect:reset`、`rect:copy` 和 `rect:paste` 只针对单选 V2 对象。
+- `CanvasDesignerView.Footer(v,u,d,g,zh)` 在场景工具之后绘制悬停提示。场景和预制体共用 `Chrome.PanGlyph`、`FocusGlyph` 和 `SnapGlyph`，绘制函数不改变命中区域。
+- `CanvasHierarchy.Zone`、`CanDrop` 和 `Drop` 统一拖动预览与提交的目标判定。`CanvasGeometry.Focus(g,d)` 定位所选对象。`CanvasObjects.Create` 按父节点建立命名子对象，Button 和 Text 一次插入。`CanvasDesigner.Session.Event` 提交后才允许启用中的自动保存，预览拖动不写文件。
+
 - `FontLibrary.Decode(bytes)` 读取 be.fonts/1。清单声明项目字族、地区文件、回退顺序、共享样式及效果。文件由宿主提供的 `Typography.Source.Fetch(name,language,remaining)` 按需读取。`Book.Defer` 延迟装载，`Register` 保持常驻。可通过 `LimitBytes`、`DynamicFont.Budget` 和 `ClearGlyphs` 配置或清理缓存。
 - `UiDocument.OpenProject(body,manifest,language)` 在游戏资源目录下按需使用字体。`Shared(asset,renderer)` 复用 TextRenderer。`Effect`、`Stroke` 和 `Shadow` 调整文字效果，`Translation` 补充语言，`Metrics` 报告当前可见排版，`Solid` 按标签生成实体网格。保留旧四段样式，八段规格另带字距、行高、kern、liga。字族栈用竖线分隔。
 - `DistanceFont.Default()` 延迟分配 R8 图集，纹理按固定步长和实际行数增长。`VectorText3D.FromBook(book,key)` 共享同一字体选择和字形排版。使用 `BuildStyled` 构建实体字，`Frame` 可为旋转后的网格配置预览相机。`WorldCanvas.Surface.smooth` 只改变颜色采样。详见[字体工作流](dynamic-font.md)。
@@ -508,7 +519,7 @@ pub fn HitRect(px: int64, py: int64, x: float64, y: float64, w: float64, h: floa
 pub fn Dispatch(pointer: Pointer, ids: List<int64>, rects: List<Rect>) -> UiEvent
 
 // Canvas.wang
-pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; }
+pub class RectTransform { anchor_min: Vec2; anchor_max: Vec2; offset_min: Vec2; offset_max: Vec2; pivot: Vec2; pixelAligned: bool; z: float64; }
 pub class Canvas { w: int64; h: int64; scale: float64; }
 pub fn rt_fill() -> RectTransform                        // stretch anchors
 pub fn rt_anchored(min: Vec2, max: Vec2, off_min: Vec2, off_max: Vec2) -> RectTransform // snapshots each Vec2 independently
@@ -1217,6 +1228,8 @@ pub class DispatchContext { { platform: string; scenes: List<string>; variants: 
 ### 4.35 `ui/canvas_system`
 
 - `canvas.RtPreset(key,x,y,dw,dh)` 根据水平 L/C/R/S、垂直 T/C/B/S 以及可选两位轴心生成 RectTransform。S 沿父级拉伸，位置为锚点偏移，尺寸为增量。显式预设在求解后对齐像素。旧的 `RtAnchored` 和 `RtFill` 保留浮点坐标。
+- `canvas.DecodePreset(token)` 和 `EncodePreset(key,z)` 在 V2 第十列支持可选的局部深度后缀（如 `CT@-3.5`）。省略时深度为零。旧版读取器不支持带后缀的文件。`CanvasDraft.SetZ(d,z)` 接受 ±4096 以内最多六位小数，PSD 合并单独跟踪深度覆盖。`CanvasSystem.SetZ(id,z)` 更新局部深度，布局时累加到 `CanvasElement.worldZ`。叠加画布的绘制和命中顺序保持不变。
+- `CanvasSetZ(sys,id,z)` 返回写入是否成功。`CanvasLocalZ(sys,id)` 返回相对父级的深度，`CanvasWorldZ(sys,id)` 先求解布局再返回画布层级累加值。两种读取在 ID 无效时都返回零。
 - BECANVAS2 第九列是稳定 UID，可选第十列是预设。旧行按 LT 解析。新增 `RectTransform`、`RectMask2D`（接受 RectMask）、`Image`、`ModelView`、`ProgressBar` 和 `HealthBar`。第八列存放占位符、工程相对路径或百分比。解码器不读取引用。旧编辑器无法读取新类型或第十列，回退前保留原文件。预制体是单根 V2 画布，实例化后 UID 独立，见[设计器说明](../editor/docs/desktop-review.md#手工拼装-ui-预制体)。
 - `CanvasSystem.BindImage(id,picture)` 接受直通 RGBA8。原位编辑字节后调用 `CanvasInvalidateImage(sys,id)`。`BindModel(id,view)` 接受 `ModelView.New(w,h)`。该组件拥有独立场景、相机和深度，修改内容后用 `Invalidate()` 刷新。图层按遮罩裁剪，源采样坐标以未裁剪矩形为准。
 - `CanvasPrepare(sys)` 按绘制顺序准备可复用几何。可读 `sys.cached_elements`、`sys.batch.quad_writes`、`quad_reuses` 和累计 `run_rebuilds`。手动变更 RectTransform 后需设 `layout_dirty`。绝对时间发射器独占其粒子池，普通池默认动态更新。
