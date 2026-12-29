@@ -30,7 +30,7 @@ sh ./install.sh --package ./blackengine-0.4.14-preview.1-macos-arm64-Full.dmg
 
 ## 外部安装器计划接口（wang-pc-installer）
 
-`tools/installer.lock.json` 固定外部 `neko233-com/wang-pc-installer` 的精确提交；不 vendored、不跟随浮动分支、不执行安装或提权。`be installer manifest PAYLOAD --product blackengine.studio --version X.Y.Z --target macos-arm64 --entry BlackEngine.app/Contents/MacOS/BlackEngine --out FILE [--scope user|system]` 在明确给出的载荷目录中逐个哈希常规文件，生成 `wang-pc-installer-manifest/1` 规范清单（上限 512 文件）；`be installer verify FILE` 严格复解析校验。接收方/观察文本与回执可由 `tools/source/Installer.wang` 生成并交给外部 CLI 的只读 `manifest` 或显式 `--dry-run` 计划命令（可执行文件路径通过 `WANG_PC_INSTALLER` 指定）。上游当前仅提供清单与 dry-run 规划，不含实际安装执行器；外部 CLI 缺失或版本不匹配时显式报错，不静默跳过。
+`tools/installer.lock.json` 固定外部 `neko233-com/wang-pc-installer` 的精确提交；不 vendored、不跟随浮动分支、不执行安装或提权。`be installer manifest PAYLOAD --product blackengine.studio --version X.Y.Z --target macos-arm64 --entry BlackEngine.app/Contents/MacOS/BlackEngine --out FILE [--scope user|system]` 在明确给出的载荷目录中逐个哈希常规文件，生成 `wang-pc-installer-manifest/1` 规范清单（上限 512 文件）；`be installer verify FILE` 严格复解析校验。`be installer observations MANIFEST --out FILE [--kind missing|file]` 与 `be installer receipt REVISION MANIFEST --out FILE [--absent]` 生成外部计划器要求的规范观察与回执文本，交给外部 CLI 的只读 `manifest` 或显式 `--dry-run` 计划命令（可执行文件路径通过 `WANG_PC_INSTALLER` 指定）。上游当前仅提供清单与 dry-run 规划，不含实际安装执行器；外部 CLI 缺失或版本不匹配时显式报错，不静默跳过。
 
 ## 从稳定版安装
 
