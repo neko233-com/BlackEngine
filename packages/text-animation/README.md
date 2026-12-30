@@ -118,3 +118,23 @@ try {
     } finally { Pop-Location }
 } finally { Close-BeRunCache $run }
 ```
+
+## 0.2.0 stable source package qualification
+
+Immutable [text-animation-v0.2.0](https://github.com/neko233-com/BlackEngine/releases/tag/text-animation-v0.2.0)
+selects commit `3a76a3490461499ac5295365d92d9ff08fcbf2ca`. The exact
+installed all-Git external consumer qualified on official Wang 1.0.11
+Linux x64 stock0, using the two exact TextAnimation and GuiInput source
+generations, no lock update, strict ownership and a representative
+entry-point call. Both original test files were adapted only at the
+single import declaration: 8+9=17 cases passed each Source VM, WBC
+and native (zero failures, skips or unsupported). The earlier Mac ARM64
+package qualification was also 17/17 in all three modes.
+
+[Free hosted run 52772792214](https://github.com/neko233-com/BlackEngine/actions/runs/52772792214),
+qualification SHA256 `05cfeb094a149db3955c2d1ca9ad36093fdb82028b8e1fabdeb717c2a9d7907e`,
+external lock SHA256 `040aa496fbb0fafcf3b74efdf60aa20e122724b660a85da112dd39fecb109c45`.
+The test acquired the exact source commit through the branch selector
+before tagging; the stable tag now names those unchanged source bytes.
+No separate tag-install execution, engine binary, font shaping, bidi,
+visible rendering or hardware qualification is claimed.
