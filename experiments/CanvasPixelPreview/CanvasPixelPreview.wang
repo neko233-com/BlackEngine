@@ -1,0 +1,107 @@
+// Developer-only read-after-CanvasRender reference, not default compositor.
+// CMP1 preserves exact active quad order and embeds verified BPI1 records.
+// Ordinary solid quads explicitly use slot/source sentinel 0xffffffff;
+// never infer particle identity from color, atlas or blend mode.
+import "../../src/ui/CanvasSystem.wang" as CanvasAuthority;
+import "../../src/particles/PixelInstances.wang" as ParticleInstances;
+import "../../src/particles/Pool.wang" as ParticlePool;
+import Binary;
+@Version("1")
+pub class MixedPlan {
+    Ok:bool;Error:string;Frame:int64;Quads:int32;Particles:int32;Ordinary:int32;Runs:int32;Scans:int64;Data:bytes;
+}
+fn Bad(reason:string)->MixedPlan{return new MixedPlan{Ok:false,Error:reason,Frame:0,Quads:0,Particles:0,Ordinary:0,Runs:0,Scans:0,Data:Bytes.New(0)};}
+fn IntPixel(v:float64,lo:float64,hi:float64)->bool{
+    return ParticlePool.IsBounded(v,lo,hi)&&v==(v as int32) as float64;
+}
+class Writer {
+    private Out:bytes;private Instances:ParticleInstances.PixelInstanceBuilder;
+    private W:int32;private H:int32;private Count:int32;private Ordinary:int32;private Particles:int32;private Runs:int32;
+    private Scans:int64;private ScanCap:int64;private Group:int64;
+    // Each ordinary quad is a separate explicit command in the reference.
+    // No glyph/image/picture/spine or arbitrary fractional coverage admitted.
+    fn OrdinaryQuad(sys:CanvasAuthority.CanvasSystem,index:int32)->bool{
+        if(index<0||index>=sys.batch.quads.Len()||self.Count>=64){return false;}
+        const q=sys.batch.quads.Get(index);
+        if(q.picture>=0||q.glyph>=0||q.atlas_id!= -1||q.additive||q.alpha!=255||q.color<0||q.color>16777215||
+           !IntPixel(q.x,0.0,self.W as float64)||!IntPixel(q.y,0.0,self.H as float64)||
+           !IntPixel(q.w,1.0,self.W as float64)||!IntPixel(q.h,1.0,self.H as float64)){return false;}
+        const x=q.x as int32;const y=q.y as int32;const right=x+q.w as int32;const bottom=y+q.h as int32;
+        if(right>self.W||bottom>self.H){return false;}
+        const at=40+self.Count*32;Binary.write_le(self.Out,at,4,x);Binary.write_le(self.Out,at+4,4,y);
+        Binary.write_le(self.Out,at+8,4,right);Binary.write_le(self.Out,at+12,4,bottom);
+        self.Out[at+16]=(q.color/65536%256) as int32;self.Out[at+17]=(q.color/256%256) as int32;
+        self.Out[at+18]=(q.color%256) as int32;self.Out[at+19]=255;
+        Binary.write_le(self.Out,at+20,4,4294967295);Binary.write_le(self.Out,at+24,4,4294967295);
+        Binary.write_le(self.Out,at+28,4,0);self.Count+=1;self.Ordinary+=1;self.Runs+=1;return true;
+    }
+    fn ParticleRange(sys:CanvasAuthority.CanvasSystem,id:int32,frame:int64)->bool{
+        const e=sys.elements.Get(id);const fx=sys.effects.Get(e.effect);const pool=fx.source;const r=e.draw_rect;
+        if(fx.node!=e.id||e.cached_frame!=frame||e.cached_start!=self.Count||e.cached_count<0||
+           e.cached_count>sys.batch.quads.Len()-self.Count||pool.capacity<0||pool.capacity>self.ScanCap-self.Scans){return false;}
+        if(!IntPixel(e.rect.x,-1000000.0,1000000.0)||!IntPixel(e.rect.y,-1000000.0,1000000.0)||
+           !IntPixel(r.x,0.0,self.W as float64)||!IntPixel(r.y,0.0,self.H as float64)||
+           !IntPixel(r.w,1.0,self.W as float64)||!IntPixel(r.h,1.0,self.H as float64)){return false;}
+        const x=r.x as int32;const y=r.y as int32;const right=x+r.w as int32;const bottom=y+r.h as int32;
+        if(right>self.W||bottom>self.H){return false;}
+        self.Group+=1;
+        if(!self.Instances.Begin(self.W,self.H,self.Group)){return false;}
+        if(!self.Instances.Append(pool,id,e.rect.x as int32,e.rect.y as int32,x,y,right,bottom,fx.additive)||!self.Instances.Finish()){return false;}
+        const packet=self.Instances.Snapshot();const n=self.Instances.ActiveCount();
+        if(n!=e.cached_count||packet.Len()!=32+n*32||Binary.read_le(packet,0,4)!=0x31495042||
+           Binary.read_le(packet,4,4)!=self.W||Binary.read_le(packet,8,4)!=self.H||Binary.read_le(packet,12,4)!=n||
+           Binary.read_le(packet,16,4)!=self.Instances.ActiveRuns()||Binary.read_le(packet,20,4)!=32||
+           Binary.read_signed_le(packet,24,8)!=self.Group||n>64-self.Count){return false;}
+        var i:int32=0;while(i<n){
+            const at=32+i*32;const q=sys.batch.quads.Get(self.Count+i);
+            const x0=Binary.read_le(packet,at,4);const y0=Binary.read_le(packet,at+4,4);
+            const x1=Binary.read_le(packet,at+8,4);const y1=Binary.read_le(packet,at+12,4);
+            const color=(packet[at+16] as int64)*65536+(packet[at+17] as int64)*256+packet[at+18] as int64;
+            const blend=Binary.read_le(packet,at+28,4);var expectedBlend:int64=0;if(q.additive){expectedBlend=1;}
+            if(q.picture>=0||q.glyph>=0||q.atlas_id!= -1||q.x!=(x0 as float64)||q.y!=(y0 as float64)||
+               q.x+q.w!=(x1 as float64)||q.y+q.h!=(y1 as float64)||q.color!=color||q.alpha!=(packet[at+19] as int64)||
+               blend!=expectedBlend||Binary.read_le(packet,at+24,4)!=id){return false;}
+            i+=1;
+        }
+        // Copy the exact BPI1 record prefix only after the whole range matches.
+        Binary.copy(self.Out,40+self.Count*32,packet,32,n*32);
+        self.Count+=n;self.Particles+=n;self.Runs+=self.Instances.ActiveRuns();self.Scans+=pool.capacity;return true;
+    }
+    fn Run(sys:CanvasAuthority.CanvasSystem,frame:int64)->MixedPlan{
+        const n=sys.batch.quads.Len();const seen=Bytes.New(sys.elements.Len());
+        for i in 0..sys.order.Len(){
+            const idx=sys.order.Get(i);
+            if(idx<0||idx>=sys.elements.Len()||seen[idx as int32]!=0){return Bad("Order");}
+            const id=idx as int32;seen[id]=1;const e=sys.elements.Get(id);
+            if(e.id!=idx||e.canvas_id!=0){return Bad("Order");}
+            if(!ParticlePool.IsFiniteBounded(e.draw_rect.w)||!ParticlePool.IsFiniteBounded(e.draw_rect.h)){return Bad("ElementRect");}
+            if(!e.eff_visible||e.draw_rect.w<=0.0||e.draw_rect.h<=0.0){continue;}
+            if(e.kind=="group"){continue;}
+            if(e.bar>=0||e.modelIndex>=0||e.imageIndex>=0){return Bad("UnsupportedElement");}
+            if(e.effect>=0){
+                if(e.kind!="particles"||e.effect>=sys.effects.Len()||e.cached_start<self.Count||e.cached_start>n){return Bad("ParticleRange");}
+                while(self.Count<e.cached_start){if(!self.OrdinaryQuad(sys,self.Count)){return Bad("OrdinaryQuad");}}
+                if(!self.ParticleRange(sys,id,frame)){return Bad("ParticleRange");}
+            }else if(e.kind!="panel"&&e.kind!="button"){return Bad("UnsupportedElement");}
+        }
+        while(self.Count<n){if(!self.OrdinaryQuad(sys,self.Count)){return Bad("OrdinaryQuad");}}
+        if(self.Count!=n||self.Particles!=sys.last_particles||self.Ordinary+self.Particles!=n||sys.batch.rebuilds!=frame||sys.batch.dirty){return Bad("Frame");}
+        Binary.copy(self.Out,0,b"CMP1",0,4);Binary.write_le(self.Out,4,4,self.W);Binary.write_le(self.Out,8,4,self.H);
+        Binary.write_le(self.Out,12,4,self.Count);Binary.write_le(self.Out,16,4,self.Particles);Binary.write_le(self.Out,20,4,self.Ordinary);
+        Binary.write_le(self.Out,24,4,self.Runs);Binary.write_le(self.Out,28,4,32);Binary.write_signed_le(self.Out,32,8,frame);
+        const data=self.Out.Slice(0,40+self.Count*32);
+        return new MixedPlan{Ok:true,Error:"",Frame:frame,Quads:self.Count,Particles:self.Particles,Ordinary:self.Ordinary,Runs:self.Runs,Scans:self.Scans,Data:data};
+    }
+}
+// Read-only developer plan after the existing renderer's actual preparation.
+// CMP1 is not a public runtime wire. One tiny canvas and at most64 quads.
+pub fn Build(sys:CanvasAuthority.CanvasSystem,width:int32,height:int32,frame:int64,maxQuads:int32,maxScans:int64)->MixedPlan{
+    if(width<1||height<1||width>64||height>64||maxQuads<0||maxQuads>64||maxScans<0||maxScans>512||
+       sys.batch.quads.Len()>maxQuads||sys.order.Len()>128||sys.elements.Len()>128||sys.effects.Len()>64){return Bad("Limit");}
+    if(frame<=0||sys.batch.rebuilds!=frame||sys.batch.dirty||sys.batch.retaining||sys.layout_dirty||sys.paint_dirty||
+       sys.renderError!=""||sys.spine_views!=0||sys.batch.spine_views!=0||sys.marks.used!=0||sys.canvases.Len()!=1){return Bad("Frame");}
+    const layer=sys.canvases.Get(0);if(!layer.enabled||layer.w!=width||layer.h!=height||layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return Bad("Canvas");}
+    const q=new Writer{Out:Bytes.New(40+32*maxQuads),Instances:ParticleInstances.NewPixelInstanceBuilder(maxQuads,maxScans),
+        W:width,H:height,Count:0,Ordinary:0,Particles:0,Runs:0,Scans:0,ScanCap:maxScans,Group:0};
+    return q.Run(sys,frame);
+}
