@@ -20,10 +20,10 @@ Add it only to games that need a dialogue manager. `src/Lib.wang` has **zero git
 
 ```toml
 [dependencies]
-GameDialogueManager = { path = "../../packages/BlackEngine-DialogueManager" }
+GameDialogueManager = { git_package = { origin = "https://github.com/neko233-com/BlackEngine", tag = "dialogue-manager-core-v0.1.0", subdir = "packages/BlackEngine-DialogueManager" } }
 ```
 
-When consuming a tagged release, replace `path` with the published Git tag dependency. Do **not** add this dependency to `src/wang.toml`, templates, or player builds.
+The immutable source tag above selects the same already-qualified core Lib entry. Do **not** add this dependency to `src/wang.toml`, templates, or player builds.
 
 ## Script format (`blackengine.dialogue/1`)
 
@@ -118,6 +118,6 @@ A later targeted check on Wang Release `D8DD0DF14D20` passed snapshot restore an
 
 ## Current Wang1.0.11 core-only qualification
 
-Official stock Wang1.0.11 CWANG=0 on Mac ARM64, strict100 functions/1 module, zero diagnostics. Original `Lib.test.wang` 11 each Source/WBC/native, no failures/skips/unsupported. Official semantic preview/apply only `dm`→`DialogueManager` in the core test (173 exact spans, checked164 calls and172 qualifiers); original business source, test bodies, protected strings/comments and resources remain unchanged. Actual receipt `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`. Named installed Lib proof pending. `StoryBridge.wang` and four linked tests remain unchanged, not current qualification: they need the exact named Dialog/Story graph. Old local path/linked evidence above is historical; no GUI/renderer/device or broad bridge claim.
+Official stock Wang1.0.11 CWANG=0 on Mac ARM64, strict100 functions/1 module, zero diagnostics. Original `Lib.test.wang` 11 each Source/WBC/native, no failures/skips/unsupported. Official semantic preview/apply only `dm`→`DialogueManager` in the core test (173 exact spans, checked164 calls and172 qualifiers); original business source, test bodies, protected strings/comments and resources remain unchanged. Actual receipt `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`. Independent named branch-installed Lib actual [run52852111779](https://github.com/neko233-com/BlackEngine/actions/runs/52852111779), strict102/2 zero and representative Source marker, exact one v3 source generation lock05d7c2e9, receipt `f2047ee0e99bb820c93ce39049cb603ed6e83eb83667eb16fd1ccbe8ff82c5f8`. [Stable core-only source0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/dialogue-manager-core-v0.1.0) names identical qualified source51db1381; no separately executed tag-installed repeat. `StoryBridge.wang` and four linked tests remain unchanged, not current qualification: they need the exact named Dialog/Story graph. Old local path/linked evidence above is historical; no GUI/renderer/device or broad bridge claim.
 
 Current scoped core commands, from this package root: `wang check . --ownership --json`; `wang test tests/Lib.test.wang --strict -j1 --result-json` (repeat selected mode with `--wbc` or `--native`). Linked fixtures are excluded.
