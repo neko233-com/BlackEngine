@@ -8,17 +8,17 @@
 
 ```toml
 [dependencies]
-lipsync = { path = "../BlackEngine-LipSync" }
+GameLipSync = { path = "../BlackEngine-LipSync" }
 ```
 
 ```wang
-import lipsync;
+import GameLipSync;
 @Version("1")
 
 @Test
 fn FirstWindow() {
-    const d=lipsync.New();
-    const cfg=lipsync.Defaults();
+    const d=GameLipSync.New();
+    const cfg=GameLipSync.Defaults();
     cfg.windowMs=1;
     cfg.attackMs=0;
     Assert(d.Open(8000,1,cfg));
@@ -52,13 +52,13 @@ fn FirstWindow() {
 
 ## 离线对白与参数混合
 
-`const track=lipsync.ReadWav(wavBytes,cfg);` 复用 `wav.inspect_pcm16`。先检查 `track.ok`，失败时读 `track.error`。只接受非空 PCM16 WAV，拒绝压缩音频和损坏容器。上限为 64 MiB、256 个 RIFF 块、16,777,216 帧、65,536 窗。更长音频可在项目中解码并分块送给 `Driver`。
+`const track=GameLipSync.ReadWav(wavBytes,cfg);` 复用 `Wav.inspect_pcm16`。先检查 `track.ok`，失败时读 `track.error`。只接受非空 PCM16 WAV，拒绝压缩音频和损坏容器。上限为 64 MiB、256 个 RIFF 块、16,777,216 帧、65,536 窗。更长音频可在项目中解码并分块送给 `Driver`。
 
 将从台词开头累计**实际播放**的音频帧数传给 `track.AtFrame(frame)`。首窗结束前为 0，之后取已完成窗口的开合值。播放完毕后继续传入经过的帧数即可收尾。暂停时复用同一游标，拖动时直接重采样。解码器预读量或画面帧数会使口型错位。
 
 `Mix(base,opening,weight)` 在原动作与口型之间线性混合。三个输入均要求 0 到 1，无效返回 -1。每次用原动作重新求值。参见[独立 Live2D 示例](examples/live2d/src/Blend.wang)和[调用测试](examples/live2d/tests/Blend.test.wang)。它读取模型声明的 `lipSync` 参数，使用分开的原动作和输出状态，保留其他参数。应由调用方确认每个参数均表示同方向的归一化开合度。
 
-## 本地验证
+## 历史本地验证（含未重新验收的链接示例）
 
 在 BlackEngine 根目录使用 pwsh 7 执行。示例只通过相对路径依赖本包和同级 BlackEngine-Live2D。
 
@@ -77,4 +77,10 @@ foreach ($path in @("packages/BlackEngine-LipSync","packages/BlackEngine-LipSync
 }
 ```
 
-macOS 的 VM 与 native 各通过 8 个基础包测试和 2 个联测。测试使用生成的 PCM、标准库编码的 WAV 和原创动作数据。背景音乐、噪声和直流偏置也会影响开合，推荐单独的人声轨。没有音素识别、录音设备、播放后端或 Cubism Core 依赖。实体音频延迟、角色渲染、Windows、Linux 与移动端未验证。
+历史 macOS 的 VM 与 native 各通过 8 个基础包测试和 2 个联测。测试使用生成的 PCM、标准库编码的 WAV 和原创动作数据。背景音乐、噪声和直流偏置也会影响开合，推荐单独的人声轨。没有音素识别、录音设备、播放后端或 Cubism Core 依赖。实体音频延迟、角色渲染、Windows、Linux 与移动端未验证。
+
+## 当前 Wang1.0.11 纯核心验证
+
+官方 Wang1.0.11 CWANG=0，Mac ARM64，严格所有权检查90/3 无诊断，原有8项纯核心合成用例 Source/WBC/native 各8/8；原始 1,048,578 字节容量边界和全部断言、注释、字面量、资源不变。官方语义导入迁移仅 `wav`→`Wav` 和测试 `lip`→`LipSync`，3个计划30个准确区间。官方 WAV 源码 `crates/wang-core/stdlib/Wav.wang` Git blob `d52fd74471d2c06dd578b9a5c8a6c4614ef81e66`，原有 inspect_pcm16/encode_pcm16 API 维持不变。实际凭证 `bc7d40b59e89e619d9d99ce9cd70f5d7e0843122206ab4babe8dcf84e3c31499`。独立命名核心安装验证待完成。Live2D 链接用例2项未运行、未改动；无真实录音、设备、音乐、音素识别或可见角色渲染验收。
+
+当前仅核心命令（包根目录）：`wang check . --ownership --json`；`wang test tests/LipSync.test.wang --strict -j1 --result-json`，按需单独用 `--wbc` 或 `--native`。不运行链接示例。
