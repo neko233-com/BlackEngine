@@ -1,0 +1,61 @@
+import "../src/core/Image.wang" as ImageModel;
+import "../src/core/Texture.wang" as Texture;
+import "../src/render/Raster.wang" as Raster;
+import "../src/render/RealtimeGi.wang" as Grid;
+import "../src/render/RealtimeGiWire.wang" as Wire;
+@Version("1")
+
+fn MakeField(r:float64,g:float64,b:float64,lightX:float64,solid:bool)->Wire.RadianceField{
+    const v=Grid.New(0.0,0.0,0.0,5,5,5,1.0,1);
+    if(solid){v.Box(2.0,2.0,2.0,3.0,3.0,3.0,Grid.Material(0,0.0),false);}
+    Assert(v.Light(lightX,2.5,2.5,r,g,b,2.0));
+    const req=Wire.EncodeRequest(v,4,100000,8192);Assert(req.Ok);
+    const result=Wire.CpuReference(req.Data,8192);Assert(result.Ok);
+    const field=Wire.BindRadiance(req.Data,result.Data,0.0,0.0,0.0,1.0);Assert(field.Ready());
+    // Detached field survives caller mutation of the returned wire bytes.
+    const changed=result.Data;for i in 0..12{changed[816+i]=0;}changed[0]=0;
+    return field;
+}
+fn V(x:float64,y:float64,wx:float64,normalX:float64,inv:float64)->Raster.Vertex{
+    return new Raster.Vertex{x:x,y:y,z:0.5,inv_w:inv,nx:normalX,ny:0.0,nz:0.0,u:0.0,v:0.0,shade:0.875,wx:wx,wy:2.5,wz:2.5,lx:0.0,ly:0.0,lz:0.0};
+}
+fn Paint(img:ImageModel.Image,stats:Raster.RasterStats,field:Wire.RadianceField,tex:Texture.Texture,wx:float64,nx:float64,inv:float64)->bool{
+    return Raster.DrawProjectedRealtimeGi(img,V(1.0,1.0,wx,nx,inv),V(1.0,6.0,wx,nx,inv),V(6.0,1.0,wx,nx,inv),0x804020,stats,tex,false,field);
+}
+fn CheckPixels(img:ImageModel.Image,rgb:int64){
+    for y in 0..8{for x in 0..8{
+        var want:int64=0x07090b;
+        // Independent pixel-center triangle inclusion: x,y>=1, x+y<=6.
+        if(x>=1&&y>=1&&x+y<=6){want=rgb;}
+        AssertEq(ImageModel.GetPixel(img,x as int64,y as int64),want);
+    }}
+}
+@Test fn ExactRedBlueMovedAndDepth(){
+    const img=ImageModel.ImageNew(8,8);ImageModel.Clear(img,7,9,11);const stats=Raster.RasterStatsNew();const tex=Texture.TextureNone();
+    const red=MakeField(1.0,0.0,0.0,2.5,false);Assert(Paint(img,stats,red,tex,2.0,1.0,1.5));CheckPixels(img,0x800000);AssertEq(stats.pixels,15);
+    const moved=MakeField(0.0,0.0,2.0,3.5,false);
+    // Radius2 and distance1 gives 3/4 * energy2 = Q8 384; base B=32 ->48.
+    Assert(Paint(img,stats,moved,tex,2.0,1.0,0.5));CheckPixels(img,0x800000);AssertEq(stats.pixels,15);
+    Assert(Paint(img,stats,moved,tex,2.0,1.0,2.0));CheckPixels(img,0x000030);AssertEq(stats.pixels,30);
+}
+@Test fn OccupiedOutsideAndInvalidAreDarkOrRefused(){
+    const img=ImageModel.ImageNew(8,8);ImageModel.Clear(img,7,9,11);const stats=Raster.RasterStatsNew();const tex=Texture.TextureNone();
+    const solid=MakeField(1.0,1.0,1.0,3.5,true);Assert(Paint(img,stats,solid,tex,2.0,1.0,1.5));CheckPixels(img,0x000000);
+    const red=MakeField(1.0,0.0,0.0,2.5,false);Assert(Paint(img,stats,red,tex,5.0,1.0,2.0));CheckPixels(img,0x000000);
+    const bad=Wire.EmptyRadiance();Assert(!Paint(img,stats,bad,tex,2.0,1.0,3.0));CheckPixels(img,0x000000);AssertEq(stats.triangles,2);
+    AssertEq(red.ShadeRgb(0x804020,2.0,2.5,2.5,0.0,0.0,0.0),0);
+    AssertEq(red.ShadeRgb(0x804020,2.0,2.5,2.5,1.0,1.0,0.0),0x800000);
+}
+@Test fn TexturedFieldAndExactBinding(){
+    const v=Grid.New(100.0,200.0,300.0,5,5,5,2.0,1);Assert(v.Light(105.0,205.0,305.0,0.0,0.5,0.0,4.0));
+    const q=Wire.EncodeRequest(v,4,100000,8192);Assert(q.Ok);const r=Wire.CpuReference(q.Data,8192);Assert(r.Ok);
+    const field=Wire.BindRadiance(q.Data,r.Data,100.0,200.0,300.0,2.0);Assert(field.Ready());
+    AssertEq(field.ShadeRgb(0x00ff00,104.0,205.0,305.0,1.0,0.0,0.0),0x008000);
+    const altered=q.Data;altered[644]=1;Assert(Wire.ValidRequest(altered));Assert(!Wire.BindRadiance(altered,r.Data,100.0,200.0,300.0,2.0).Ready());
+    const f=MakeField(0.0,0.5,0.0,2.5,false);const data:List<int64> = List.New();
+    // BC1 endpoint 0x07E0 pure green, selector0 in all sixteen texels.
+    data.Push(224);data.Push(7);data.Push(0);data.Push(0);for i in 0..4{data.Push(0);}
+    const tex=Texture.TextureFromBc1(4,4,data);AssertEq(Texture.TextureSample(tex,0.0,0.0),0x00ff00);
+    const img=ImageModel.ImageNew(8,8);ImageModel.Clear(img,7,9,11);const stats=Raster.RasterStatsNew();
+    Assert(Paint(img,stats,f,tex,2.0,1.0,1.5));CheckPixels(img,0x008000);
+}
