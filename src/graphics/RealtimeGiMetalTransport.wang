@@ -1,0 +1,146 @@
+// Exact operation-specific integer Metal kernels for validated BGI1.
+// Not a generic shader API or a stock provider admission. The host binds
+// bounded immutable request + three independent scalar-word buffers,
+// dispatches direct then one bounce at a time with real GPU synchronization.
+@Version("1")
+pub fn Source()->string{
+    return r#"#include <metal_stdlib>
+using namespace metal;
+constant uint GI_MAX=1048575u;
+
+inline bool gi_inside(int3 p,int3 dims){
+    return p.x>=0&&p.y>=0&&p.z>=0&&p.x<dims.x&&p.y<dims.y&&p.z<dims.z;
+}
+inline uint gi_index(int3 p,int3 dims){
+    return uint(p.x+dims.x*(p.y+dims.y*p.z));
+}
+inline int3 gi_cell(uint i,int3 dims){
+    return int3(int(i%uint(dims.x)),int((i/uint(dims.x))%uint(dims.y)),int(i/(uint(dims.x)*uint(dims.y))));
+}
+inline uint gi_material(device const uint* req,int3 p,int3 dims){return req[32u+gi_index(p,dims)];}
+inline uint3 gi_load(device const uint* field,uint index){
+    const uint n=index*3u;return uint3(field[n],field[n+1u],field[n+2u]);
+}
+inline void gi_store(device uint* field,uint index,uint3 q){
+    const uint n=index*3u;field[n]=q.x;field[n+1u]=q.y;field[n+2u]=q.z;
+}
+inline uint3 gi_sum(uint3 a,uint3 b){return min(a+b,uint3(GI_MAX));}
+inline int gi_sign(int x){return x<0?-1:(x>0?1:0);}
+inline uint gi_abs(int x){return uint(x<0?-x:x);}
+
+// Grid-plane distances are positive exact integer fractions. At a tied
+// crossing inspect every nonempty subset before advancing; valid request
+// bounds keep the dense index and fraction products bounded.
+inline bool gi_visible(device const uint* req,int3 dims,int3 p,int3 delta,int3 target,bool point,uint steps){
+    uint3 a=uint3(gi_abs(delta.x),gi_abs(delta.y),gi_abs(delta.z));
+    int3 sign= int3(gi_sign(delta.x),gi_sign(delta.y),gi_sign(delta.z));
+    ulong nx=128,ny=128,nz=128;
+    for(uint i=0;i<steps;++i){
+        if(point&&all(p==target))return true;
+        ulong num=0,den=0;
+        if(a.x>0){num=nx;den=a.x;}
+        if(a.y>0&&(den==0||ny*den<num*ulong(a.y))){num=ny;den=a.y;}
+        if(a.z>0&&(den==0||nz*den<num*ulong(a.z))){num=nz;den=a.z;}
+        if(den==0)return false;
+        if(point&&num>den)return false;
+        bool hx=a.x>0&&nx*den==num*ulong(a.x);
+        bool hy=a.y>0&&ny*den==num*ulong(a.y);
+        bool hz=a.z>0&&nz*den==num*ulong(a.z);
+        for(uint mask=1;mask<8;++mask){
+            bool bx=(mask&1u)!=0,by=(mask&2u)!=0,bz=(mask&4u)!=0;
+            if((!bx||hx)&&(!by||hy)&&(!bz||hz)){
+                int3 q=p+int3(bx?sign.x:0,by?sign.y:0,bz?sign.z:0);
+                if(gi_inside(q,dims)&&gi_material(req,q,dims)!=0)return false;
+            }
+        }
+        if(point&&num==den)return true;
+        if(hx){p.x+=sign.x;nx+=256;}
+        if(hy){p.y+=sign.y;ny+=256;}
+        if(hz){p.z+=sign.z;nz+=256;}
+        if(!gi_inside(p,dims))return !point;
+    }
+    return point&&all(p==target);
+}
+inline uint gi_attenuate(uint color,ulong remaining,ulong radius2){
+    return uint((ulong(color)*remaining+radius2/2)/radius2);
+}
+kernel void gi_direct_q8(device const uint* req [[buffer(0)]],
+                         device uint* directField [[buffer(1)]],
+                         uint id [[thread_position_in_grid]]){
+    const uint cells=req[8];if(id>=cells)return;
+    int3 dims=int3(int(req[3]),int(req[4]),int(req[5]));int3 p=gi_cell(id,dims);
+    uint3 energy=uint3(0);
+    if(req[32u+id]==0){
+        const uint pointOffset=req[29]/4u;
+        const int3 center=p*256+128;
+        for(uint i=0;i<req[9];++i){
+            const uint at=pointOffset+7u*i;
+            const int3 endpoint=int3(int(req[at]),int(req[at+1u]),int(req[at+2u]));
+            const int3 d=endpoint-center;
+            const long dx=long(d.x),dy=long(d.y),dz=long(d.z);
+            const ulong dist2=ulong(dx*dx+dy*dy+dz*dz);
+            const ulong radius=ulong(req[at+3u]),radius2=radius*radius;
+            if(dist2<radius2&&gi_visible(req,dims,p,d,endpoint/256,true,req[6])){
+                const ulong rem=radius2-dist2;
+                const uint3 q=uint3(gi_attenuate(req[at+4u],rem,radius2),
+                    gi_attenuate(req[at+5u],rem,radius2),gi_attenuate(req[at+6u],rem,radius2));
+                energy=gi_sum(energy,q);
+            }
+        }
+        const uint sun=req[10];
+        if(sun!=0){
+            const int3 d=int3(as_type<int>(req[18]),as_type<int>(req[19]),as_type<int>(req[20]));
+            if(sun==2||gi_visible(req,dims,p,d,int3(0),false,req[6])){
+                energy=gi_sum(energy,uint3(req[15],req[16],req[17]));
+            }
+        }
+    }
+    gi_store(directField,id,energy);
+}
+inline uint gi_source(uint channel,uint emit,uint prior){
+    const uint source=(channel*emit*16u+127u)/255u;
+    const uint reflected=(min(channel,239u)*prior+127u)/255u;
+    return min(source+reflected,GI_MAX);
+}
+inline uint3 gi_surface(uint m,uint3 prior){
+    const uint emit=(m>>24)-1u;
+    return uint3(gi_source(m&255u,emit,prior.x),
+        gi_source((m>>8)&255u,emit,prior.y),gi_source((m>>16)&255u,emit,prior.z));
+}
+inline uint3 gi_axial(device const uint* req,device const uint* previous,int3 dims,
+                      int3 p,uint dir,bool hasPrevious){
+    int3 d=int3(0);
+    switch(dir){case 0:d.x=1;break;case 1:d.x=-1;break;case 2:d.y=1;break;
+        case 3:d.y=-1;break;case 4:d.z=1;break;default:d.z=-1;break;}
+    uint last=gi_index(p,dims);
+    for(uint i=0;i<req[6];++i){
+        p+=d;
+        if(!gi_inside(p,dims))return uint3(req[12],req[13],req[14]);
+        const uint material=gi_material(req,p,dims);
+        if(material!=0){
+            const uint3 prior=hasPrevious?gi_load(previous,last):uint3(0);
+            return gi_surface(material,prior);
+        }
+        last=gi_index(p,dims);
+    }
+    return uint3(0);
+}
+kernel void gi_bounce_q8(device const uint* req [[buffer(0)]],
+                         device const uint* directField [[buffer(1)]],
+                         device const uint* previous [[buffer(2)]],
+                         device uint* next [[buffer(3)]],
+                         constant uint& hasPrevious [[buffer(4)]],
+                         uint id [[thread_position_in_grid]]){
+    const uint cells=req[8];if(id>=cells)return;
+    uint3 q=uint3(0);
+    if(req[32u+id]==0){
+        const int3 dims=int3(int(req[3]),int(req[4]),int(req[5]));
+        const int3 p=gi_cell(id,dims);
+        uint3 sum=uint3(0);
+        for(uint dir=0;dir<6;++dir){sum+=gi_axial(req,previous,dims,p,dir,hasPrevious!=0);}
+        q=gi_sum(gi_load(directField,id),(sum+3u)/6u);
+    }
+    gi_store(next,id,q);
+}
+"#;
+}
