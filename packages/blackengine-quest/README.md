@@ -4,7 +4,7 @@
 
 Engine quest runtime for BlackEngine: quest definitions, prerequisites, objectives with progress clamping, automatic completion, claim state, reward metadata, events, JSON config.
 
-Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`WangJson`) for JSON parsing and resource validation.
 
 ## Features
 
@@ -25,7 +25,7 @@ BlackEngine-Quest/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # runtime API (entry)
-│   ├── Resources.wang    # manifest/config validators (wjson)
+│   ├── Resources.wang    # manifest/config validators (WangJson)
 │   └── resources/        # default resources shipped with the library
 │       ├── manifest.json
 │       └── default-quests.json
@@ -57,3 +57,7 @@ wang test --native tests/Quest.test.wang
 ## License
 
 See `LICENSE`.
+
+## Scoped canonical qualification
+
+Official Wang1.0.11 Mac ARM64 CWANG=0 strict ownership zero (140 functions/4 modules), exact original 4 cases each Source/WBC/native including resource fixtures; no skip/unsupported. Canonical `WangJson` alias with actual v3 immutable branch `773cb30ac82968053c8108b3193bffce6f522b84`, offline lock unchanged. Original resource JSON and test literals preserved. Aggregate four-package source receipt `3c5e0a00ffe160fcf6c6291fcb4de42d76f2d0675d1ac37d9d8914be4809f484`. Independent installed named package graph pending; no GUI/renderer/Full claim.

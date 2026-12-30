@@ -4,7 +4,7 @@
 
 BlackEngine 国际化运行时：语言表、带防环的 fallback 链、当前语言切换、Key 查询与覆盖、`{name}` 占位符格式化、缺失 Key 事件与 JSON 配置。
 
-属于 `BlackEngine-*` 游戏引擎专属库家族。JSON 解析与资源校验依赖 `wang-json`（`wjson`）。
+属于 `BlackEngine-*` 游戏引擎专属库家族。JSON 解析与资源校验依赖 `wang-json`（`WangJson`）。
 
 ## 特性
 
@@ -25,7 +25,7 @@ BlackEngine-i18n/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # 运行时 API（入口）
-│   ├── Resources.wang    # manifest/config 校验（wjson）
+│   ├── Resources.wang    # manifest/config 校验（WangJson）
 │   └── resources/        # 库自带的默认资源
 │       ├── manifest.json
 │       └── default-i18n.json
@@ -57,3 +57,7 @@ wang test --native tests/I18n.test.wang
 ## 许可证
 
 见 `LICENSE`。
+
+## 本次源码验证范围
+
+Wang1.0.11 Mac ARM64 CWANG=0 所有权严格检查零诊断（138 函数/4 模块），原有 4 个用例分别在 Source/WBC/native 三种模式全部通过，保留资源 JSON、字符串与断言。`WangJson` 采用实际 v3 锁定分支 `773cb30ac82968053c8108b3193bffce6f522b84`，离线锁不变。四库聚合源码凭据 `3c5e0a00ffe160fcf6c6291fcb4de42d76f2d0675d1ac37d9d8914be4809f484`。独立安装依赖图待验证，不代表 GUI/渲染器/Full。

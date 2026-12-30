@@ -4,7 +4,7 @@
 
 BlackEngine 对话框运行时：从打字机、等待、条件选项到结束的展示状态机。支持自动推进、跳过/结算、历史回放、变量条件、事件队列与生命周期监听器。
 
-属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`wjson`）。
+属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`WangJson`）。
 
 ## 特性
 
@@ -23,7 +23,7 @@ BlackEngine-Dialog/
 ├── wang.toml
 ├── src/
 │   ├── Lib.wang          # 运行时 API（入口）
-│   ├── Resources.wang    # 资源校验（wjson）
+│   ├── Resources.wang    # 资源校验（WangJson）
 │   └── resources/        # 库默认资源
 │       ├── manifest.json
 └── tests/
@@ -65,3 +65,7 @@ wang test --native tests/Fixture.test.wang
 ## 许可证
 
 见 `LICENSE`。
+
+## 本次源码验证范围
+
+Wang1.0.11 Mac ARM64 CWANG=0 所有权严格检查零诊断（58 函数/1 模块），原有 7 个用例分别在 Source/WBC/native 三种模式全部通过，保留资源 JSON、字符串与断言。`WangJson` 采用实际 v3 锁定分支 `773cb30ac82968053c8108b3193bffce6f522b84`，离线锁不变。四库聚合源码凭据 `3c5e0a00ffe160fcf6c6291fcb4de42d76f2d0675d1ac37d9d8914be4809f484`。独立安装依赖图待验证，不代表 GUI/渲染器/Full。
