@@ -74,3 +74,25 @@ Source JSON SHA-256 `38d113cbd2c7c0e3b3afa67fa20f5fd2737363187775f58927732aeaad9
 Renderer, CanvasSystem linked tests, 100k benchmark, real UI/GPU device
 instancing, draw call, performance and allocation measurement remain separate
 qualification. No screen or GPU claim.
+
+## CanvasEmitter direct compatibility (canonical 1.0.11 source)
+
+Existing absolute-time CPU emitter, not a second simulator: style is reused
+outside the existing creation loop; existing visual sample revision semantics,
+seeded positions, integer rounding, staggered phases, rewind, fade and
+zero-capacity refusal sentinel unchanged. Official semantic import rename
+plans applied exactly six occurrences in CanvasEmitter (pool→ParticlePool) and
+28 in private direct fixture (fx→CanvasEmitter), no source body edits beyond
+the earlier typed call migration. Private explicit local manifest used for
+compiler preview/apply; initial `E_REFACTOR_INPUT` without that manifest was
+retained, no source changes on that refusal.
+
+Actual official 1.0.11 Mac ARM64 strict31 functions/3 modules zero diagnostics;
+five original direct cases every Source VM/WBC/native mode (15/15, zero
+failed/skipped/unsupported). Public `tests/CanvasEmitter.test.wang` is exactly
+the derived direct source. Original sixth `CanvasSystemClipsLocalMotionAndReproducesTheSameFrameHash`
+preserved with its original linked imports in `tests/CanvasEmitterRender.test.wang`;
+case is not qualified in this direct cohort. No test case removed/duplicated.
+No CanvasSystem, hit-test, render, GPU or physical display claim.
+
+Corrected actual raw receipt SHA-256 `8ee924d76253762c22413dac87ef50ff49c62e9096c3f34c29ce93f1c92c9d67`.
