@@ -65,6 +65,9 @@ class BatchStorage {
 }
 
 pub class BatchBuilder {
+    private pixel_only:bool;private pixel_fault:bool;
+    pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
+    pub fn PixelEmptyVertices()->bool{return self.verts.Len()==0&&self.vertex_pool.Len()==0&&self.batches.Len()==0&&self.batch_pool.Len()==0&&self.pictures.Len()==0;}
     spine_views:int64;
     retaining:bool;cursor:int32;picture_cursor:int32;regroup:bool;
     quad_writes:int64;quad_reuses:int64;run_rebuilds:int64;
@@ -129,6 +132,7 @@ pub class BatchBuilder {
     // slots, keep stable slots and trim any old tail only after traversal.
     // Standalone BatchBegin keeps its immediate-mode clear semantics.
     pub fn BeginRetained(){
+        if(self.pixel_only){self.pixel_fault=false;}
         self.regroup=self.dirty || self.rebuilds==0;
         self.retaining=true;self.cursor=0;self.picture_cursor=0;
         self.spine_views=0;self.quad_writes=0;self.quad_reuses=0;
@@ -154,6 +158,10 @@ pub class BatchBuilder {
 
     fn Submit(x: float64, y: float64, w: float64, h: float64,
               color: int64, atlas_id: int64, alpha: int64, additive: bool, glyph: int64) {
+        if(self.pixel_only){
+            if(!self.retaining){return;}
+            if(self.pixel_fault||self.cursor<0||self.cursor>=64||atlas_id!= -1||glyph>=0){self.pixel_fault=true;return;}
+        }
         var index = self.quads.Len();
         if(self.retaining){
             index=self.cursor;self.cursor+=1;
@@ -176,13 +184,15 @@ pub class BatchBuilder {
         q.picture= -1;q.source_id= -1;q.revision+=1;
         q.x = x; q.y = y; q.w = w; q.h = h; q.color = color;
         q.atlas_id = atlas_id; q.glyph = glyph; q.alpha = alpha; q.additive = additive;
-        const x1 = x + w;
-        const y1 = y + h;
-        const first=index*4;
-        self.WriteVert(first,x, y, 0.0, 0.0, color, alpha);
-        self.WriteVert(first+1,x1, y, 1.0, 0.0, color, alpha);
-        self.WriteVert(first+2,x1, y1, 1.0, 1.0, color, alpha);
-        self.WriteVert(first+3,x, y1, 0.0, 1.0, color, alpha);
+        if(!self.pixel_only){
+            const x1 = x + w;
+            const y1 = y + h;
+            const first=index*4;
+            self.WriteVert(first,x, y, 0.0, 0.0, color, alpha);
+            self.WriteVert(first+1,x1, y, 1.0, 0.0, color, alpha);
+            self.WriteVert(first+2,x1, y1, 1.0, 1.0, color, alpha);
+            self.WriteVert(first+3,x, y1, 0.0, 1.0, color, alpha);
+        }
         if(index==self.quads.Len()){self.quads.Push(q);}
         self.dirty = true;
     }
@@ -192,6 +202,7 @@ pub class BatchBuilder {
     }
 
     pub fn ElementPicture(sourceId:int64,binding:PicturePin,x:int64,y:int64,w:int64,h:int64,l:int64,t:int64,r:int64,b:int64)->bool{
+        if(self.pixel_only){return false;}
         const source=binding.owner.Get();
         if(source.w<=0 || source.h<=0 || source.w>8192 || source.h>8192 ||
            source.rgba.Len()!=source.w*source.h*4 || w<=0 || h<=0 ||
@@ -294,19 +305,28 @@ pub class BatchBuilder {
         return self.batches.Len();
     }
 
+    // Separate quad-only finalization. Never publish a vertex-indexed DrawBatch.
+    pub fn FinishPixelQuads()->bool{
+        if(!self.pixel_only||self.pixel_fault||!self.retaining||!self.PixelEmptyVertices()||self.picture_cursor!=0||
+           self.cursor<0||self.cursor>self.quads.Len()||self.cursor>64||self.rebuilds==9223372036854775807){return false;}
+        while(self.quads.Len()>self.cursor){self.quads.Pop();}
+        self.retaining=false;self.dirty=false;self.raster_pending=false;self.rebuilds+=1;return true;
+    }
     fn Replayed() { self.raster_pending = false; }
 }
 
-pub fn BatchNew() -> BatchBuilder {
+pub fn BatchNew() -> BatchBuilder {return BatchNewMode(false);}
+// Constructor-only opt-in; ordinary callers retain original behavior.
+pub fn BatchNewMode(pixelOnly:bool) -> BatchBuilder {
     const pools=new BatchStorage {vertex_pool:List.New(),quad_pool:List.New(),batch_pool:List.New()};
-    return new BatchBuilder { retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
+    return new BatchBuilder { pixel_only:pixelOnly,pixel_fault:false,retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
         spine_views:0,pictures:List.New(),storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: CanvasBatchText.GlyphAtlasNew(), geom_calls: 0, text_calls: 0,
         vertex_pool: pools.vertex_pool, quad_pool: pools.quad_pool, batch_pool: pools.batch_pool,
         sprite_pool: List.New(), sprite_index: Map.New(), sprite_hits: 0, sprite_misses: 0 };
 }
 
-pub fn BatchBegin(b: BatchBuilder) { b.Begin(); }
+pub fn BatchBegin(b: BatchBuilder) { if(!b.PixelQuadsOnly()){b.Begin();} }
 
 pub fn BatchTintedQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: float64,
                          color: int64, atlas_id: int64, alpha: int64, additive: bool) {
@@ -505,12 +525,12 @@ class RasterPass {
     }
 }
 
-pub fn BatchPrepare(b: BatchBuilder) -> int64 { return b.Prepare(); }
+pub fn BatchPrepare(b: BatchBuilder) -> int64 { if(b.PixelQuadsOnly()){return -1;}return b.Prepare(); }
 
 // Draw over the caller's destination even when geometry has not changed.
 // Only the active quads participate, regardless of the high-water pool size.
 pub fn BatchReplay(b: BatchBuilder, img: CanvasBatchImage.Image) -> int64 {
-    if(b.spine_views>0){return -1;}
+    if(b.PixelQuadsOnly()||b.spine_views>0){return -1;}
     const calls = BatchPrepare(b);
     const pass = new RasterPass { img: img };
     const n = b.quads.Len();
@@ -526,6 +546,7 @@ pub fn BatchReplay(b: BatchBuilder, img: CanvasBatchImage.Image) -> int64 {
 // Legacy flush paints once per change. Preparing for GPU submission alone
 // does not consume that first CPU draw.
 pub fn BatchFlush(b: BatchBuilder, img: CanvasBatchImage.Image) -> int64 {
+    if(b.PixelQuadsOnly()){return -1;}
     if (!b.dirty && !b.raster_pending) { return b.batches.Len(); }
     return BatchReplay(b, img);
 }

@@ -28,6 +28,7 @@ import "ScrollView.wang" as CanvasSystemScroll;
 import "Text.wang" as CanvasSystemText;
 import "../particles/Pool.wang" as CanvasSystemParticlePool;
 import "../particles/Sim.wang" as CanvasSystemParticleSimulation;
+import "../particles/PixelInstances.wang" as CanvasSystemPixelInstances;
 
 @Version("1")
 
@@ -132,6 +133,8 @@ class BarStyle {
 
 class ModelBinding {node:int64;owner:Rc<CanvasSystemModelView.ModelView>;}
 pub class CanvasSystem {
+    private pixel_only:bool;
+    pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
     pointerIds:List<int64>; pointerRects:List<CanvasSystemMath.Rect>;
     pressed_id:int64; focus_id:int64;input_root:int64;
     panels:List<CanvasSystemFeedback.Panel>;panelOrder:List<int32>;capturedPanel:int32;
@@ -695,7 +698,7 @@ pub class CanvasSystem {
     fn FeedParticles(e:CanvasElement) {
         const fx=self.effects.Get(e.effect);const p=fx.source;const r=e.draw_rect;
         const start=self.batch.cursor;
-        if(p.sampleRevision>=0 && p.sampleRevision==fx.published && fx.publishedAdditive==fx.additive &&
+        if(!self.pixel_only && p.sampleRevision>=0 && p.sampleRevision==fx.published && fx.publishedAdditive==fx.additive &&
            self.batch.ReuseRange(e.cached_frame,e.cached_start,e.cached_count)){
             self.cached_elements+=1;self.last_particles+=e.cached_count;
             e.Remember(self.batch.rebuilds+1,start,e.cached_count);return;
@@ -750,6 +753,60 @@ pub class CanvasSystem {
     fn MarkFocus(){
         const el=self.elements.Get(self.focus_id as int32);
         self.marks.Focus(el.after,el.draw_rect,self.pressed_id==self.focus_id);
+    }
+    // Pure preflight of the tiny explicit cohort before retaining/writing any
+    // batch state. Layout cache may be refreshed after structural admission.
+    // Existing BPI authority validates each visible particle's integer bounds
+    // and complete pool shape; this initial mode deliberately scans twice.
+    fn AdmitPixelQuads(maxQuads:int32,maxScans:int64)->bool{
+        if(self.canvases.Len()!=1||self.elements.Len()>128||self.siblings.Len()!=self.elements.Len()||
+           self.effects.Len()>64||self.panels.Len()!=0||self.focus_id!= -1||self.pressed_id!= -1||
+           self.capturedPanel!= -1||self.models.Len()!=0||self.pictures.Len()!=0||self.bars.Len()!=0){return false;}
+        const layer=self.canvases.Get(0);
+        if(layer.id!=0||!layer.enabled||layer.w<1||layer.w>64||layer.h<1||layer.h>64||
+           layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return false;}
+        const seen=Bytes.New(self.elements.Len());
+        for i in 0..self.elements.Len(){
+            const e=self.elements.Get(i);const id=self.siblings.Get(i);
+            if(id<0||id>=self.elements.Len()||seen[id as int32]!=0){return false;}seen[id as int32]=1;
+            if(e.id!=i||e.canvas_id!=0||e.parent_id< -1||e.parent_id>=i||e.panel>=0||e.bar>=0||e.modelIndex>=0||e.imageIndex>=0||
+               (e.kind!="group"&&e.kind!="button"&&e.kind!="panel"&&e.kind!="particles")||
+               (e.kind=="particles")!=(e.effect>=0)||e.color<0||e.color>16777215){return false;}
+            const t=e.rt;
+            if(!PixelUnit(t.anchor_min.x)||!PixelUnit(t.anchor_min.y)||!PixelUnit(t.anchor_max.x)||!PixelUnit(t.anchor_max.y)||
+               !PixelOffset(t.offset_min.x)||!PixelOffset(t.offset_min.y)||!PixelOffset(t.offset_max.x)||!PixelOffset(t.offset_max.y)||!PixelOffset(t.z)){return false;}
+            if(e.effect>=0&&(e.effect>=self.effects.Len()||self.effects.Get(e.effect).node!=e.id)){return false;}
+        }
+        self.Layout();if(self.order.Len()!=self.elements.Len()){return false;}
+        const instances=CanvasSystemPixelInstances.NewPixelInstanceBuilder(maxQuads,maxScans);
+        const w=layer.w as int32;const h=layer.h as int32;
+        if(!instances.Begin(w,h,self.batch.rebuilds+1)){return false;}
+        var ordinary:int32=0;
+        for i in 0..self.order.Len(){
+            const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
+            if(!PixelFinite(r.x)||!PixelFinite(r.y)||!PixelFinite(r.w)||!PixelFinite(r.h)){return false;}
+            if(!e.eff_visible||r.w<=0.0||r.h<=0.0||e.kind=="group"){continue;}
+            if(!PixelInt(r.x,0.0,w as float64)||!PixelInt(r.y,0.0,h as float64)||
+               !PixelInt(r.w,1.0,w as float64)||!PixelInt(r.h,1.0,h as float64)){return false;}
+            const x=r.x as int32;const y=r.y as int32;const right=x+r.w as int32;const bottom=y+r.h as int32;
+            if(right>w||bottom>h){return false;}
+            if(e.effect<0){ordinary+=1;}else{
+                const fx=self.effects.Get(e.effect);
+                if(!PixelInt(e.rect.x,-1000000.0,1000000.0)||!PixelInt(e.rect.y,-1000000.0,1000000.0)||
+                   !instances.Append(fx.source,e.id as int32,e.rect.x as int32,e.rect.y as int32,x,y,right,bottom,fx.additive)){return false;}
+            }
+            if(ordinary+instances.StagedCount()>maxQuads){return false;}
+        }
+        return true;
+    }
+    pub fn PreparePixelQuads(frame:int64,maxQuads:int32,maxScans:int64)->bool{
+        if(!self.pixel_only||!self.batch.PixelQuadsOnly()||!self.batch.PixelEmptyVertices()||self.batch.retaining||
+           frame!=self.batch.rebuilds||frame<0||frame==9223372036854775807||maxQuads<0||maxQuads>64||maxScans<0||maxScans>512){return false;}
+        // A failed live attempt invalidates old reference admission but does not
+        // publish a new batch/frame or alter the existing quad payload.
+        self.paint_dirty=true;
+        if(!self.AdmitPixelQuads(maxQuads,maxScans)){return false;}
+        return self.Prepare()==0;
     }
     fn Prepare() -> int64 {
         self.BuildMarks();
@@ -818,7 +875,10 @@ pub class CanvasSystem {
         }
         for bar in self.bars{bar.dirty=false;}
         self.batch.spine_views=self.spine_views;
-        const calls = CanvasSystemBatch.BatchPrepare(self.batch);
+        var calls:int64=0;
+        if(self.pixel_only){
+            if(!self.batch.FinishPixelQuads()){self.paint_dirty=true;return -1;}
+        }else{calls=CanvasSystemBatch.BatchPrepare(self.batch);}
         self.last_calls = calls;
         self.last_drawn = drawn;
         return calls;
@@ -869,14 +929,21 @@ fn FeedText(b: CanvasSystemBatch.BatchBuilder, e: CanvasElement, r: CanvasSystem
 // "WorldSpace" (local texture layout). Any other string is treated as
 // overlay but preserved in stats for diagnostics.
 pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
+    return CanvasNewCore(w,h,scale,sorting_order,mode,false);
+}
+// Constructor-only developer pixel cohort. Geometry is explicitly admitted at prepare.
+pub fn CanvasNewPixelQuads(w:int64,h:int64)->CanvasSystem{
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true);
+}
+fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool)->CanvasSystem {
     const sys = new CanvasSystem {
-        models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        pixel_only:pixelOnly,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:CanvasSystemProgressBar.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
         pressed_id: -1,focus_id: -1,input_root: -1,
         panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:CanvasSystemFeedback.NewMarks(),
         siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,spine_views:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
-        batch: CanvasSystemBatch.BatchNew(), layout_dirty: true, last_calls: 0, last_drawn: 0,
+        batch: CanvasSystemBatch.BatchNewMode(pixelOnly), layout_dirty: true, last_calls: 0, last_drawn: 0,
     };
     sys.pointerIds.Push(-1);sys.pointerRects.Push(EmptyRect());
     CanvasAddCanvas(sys, w, h, scale, sorting_order, mode);
@@ -1024,6 +1091,15 @@ pub fn CanvasFocused(sys:CanvasSystem)->int64{sys.Layout();return sys.focus_id;}
 // render + stats
 // ---------------------------------------------------------------------------
 
+fn PixelFinite(v:float64)->bool{return CanvasSystemParticlePool.IsFiniteBounded(v);}
+fn PixelUnit(v:float64)->bool{return CanvasSystemParticlePool.IsBounded(v,0.0,1.0);}
+fn PixelOffset(v:float64)->bool{return CanvasSystemParticlePool.IsBounded(v,-1000000.0,1000000.0);}
+fn PixelInt(v:float64,lo:float64,hi:float64)->bool{
+    return CanvasSystemParticlePool.IsBounded(v,lo,hi)&&v==(v as int32) as float64;
+}
+pub fn CanvasPreparePixelQuads(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->bool{
+    return sys.PreparePixelQuads(expectedFrame,maxQuads,maxScans);
+}
 fn Channel(value:float64)->int64 {
     if(value>=255.0){return 255;}
     if(value>0.0){return value as int64;}
@@ -1034,10 +1110,12 @@ fn Channel(value:float64)->int64 {
 // changed without a layout change, so collect their current values each frame.
 // The resulting sys.batch is ready for submission without a CPU framebuffer.
 pub fn CanvasPrepare(sys: CanvasSystem) -> int64 {
+    if(sys.PixelQuadsOnly()||sys.batch.PixelQuadsOnly()){return -1;}
     return sys.Prepare();
 }
 
 pub fn CanvasRender(sys: CanvasSystem, img: CanvasSystemImage.Image) -> int64 {
+    if(sys.PixelQuadsOnly()||sys.batch.PixelQuadsOnly()){return -1;}
     CanvasPrepare(sys);
     if(sys.spine_views>0){sys.UnsupportedSpine();}
     if(sys.renderError!=""){return -1;}
