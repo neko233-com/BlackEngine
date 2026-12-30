@@ -1,0 +1,140 @@
+// Large-world spatial manifest only: no voxel storage, renderer, or
+// radiance history authority. Stable absolute signed tile coordinates.
+@Version("1")
+pub const MaxLevels:int32=4;
+pub const TileCells:int32=8;
+pub const MaxActiveTiles:int32=2048;
+pub const MaxCameraCell:int64=1152921504606846976;
+fn ValidCamera(n:int64)->bool{return n>= -MaxCameraCell&&n<=MaxCameraCell;}
+fn FloorDiv(n:int64,d:int64)->int64{
+    const q=n/d;if(n<0&&n%d!=0){return q-1;}return q;
+}
+fn Span(level:int32)->int64{var n:int64=TileCells as int64;for i in 0..level{n*=2;}return n;}
+fn Max(a:int64,b:int64)->int64{if(a>b){return a;}return b;}
+fn Min(a:int64,b:int64)->int64{if(a<b){return a;}return b;}
+
+pub class TileBox {
+    readonly Ok:bool;readonly Level:int32;readonly MinX:int64;readonly MinY:int64;readonly MinZ:int64;
+    readonly MaxX:int64;readonly MaxY:int64;readonly MaxZ:int64;readonly Count:int32;
+    pub fn Contains(x:int64,y:int64,z:int64)->bool{
+        if(!self.Ok||self.Level<0||self.Level>=MaxLevels||!ValidCamera(self.MinX)||!ValidCamera(self.MinY)||!ValidCamera(self.MinZ)||!ValidCamera(self.MaxX)||!ValidCamera(self.MaxY)||!ValidCamera(self.MaxZ)){return false;}
+        const a=self.MaxX-self.MinX;const b=self.MaxY-self.MinY;const c=self.MaxZ-self.MinZ;
+        return a>=1&&a<=8&&b>=1&&b<=8&&c>=1&&c<=8&&a*b*c==self.Count as int64&&x>=self.MinX&&x<self.MaxX&&y>=self.MinY&&y<self.MaxY&&z>=self.MinZ&&z<self.MaxZ;
+    }
+}
+fn EmptyBox()->TileBox{return new TileBox{Ok:false,Level:0,MinX:0,MinY:0,MinZ:0,MaxX:0,MaxY:0,MaxZ:0,Count:0};}
+fn Box(level:int32,x:int64,y:int64,z:int64,a:int64,b:int64,c:int64)->TileBox{
+    if(a<=x||b<=y||c<=z){return EmptyBox();}
+    // Only called with intersections/subsets of private 2..8 tile cubes.
+    const n=(a-x)*(b-y)*(c-z);
+    return new TileBox{Ok:true,Level:level,MinX:x,MinY:y,MinZ:z,MaxX:a,MaxY:b,MaxZ:c,Count:n as int32};
+}
+pub class LevelDelta {
+    readonly Ok:bool;readonly Level:int32;readonly Side:int32;readonly HadOld:bool;
+    readonly OldX:int64;readonly OldY:int64;readonly OldZ:int64;
+    readonly NewX:int64;readonly NewY:int64;readonly NewZ:int64;
+    readonly Retained:int32;readonly Entering:int32;readonly Exiting:int32;
+    fn Shape()->bool{
+        if(!self.Ok||self.Level<0||self.Level>=MaxLevels||self.Side<2||self.Side>8||
+            !ValidCamera(self.OldX)||!ValidCamera(self.OldY)||!ValidCamera(self.OldZ)||!ValidCamera(self.NewX)||!ValidCamera(self.NewY)||!ValidCamera(self.NewZ)){return false;}
+        const s=self.Side as int64;const per=(s*s*s) as int32;
+        if(!self.HadOld){return self.OldX==0&&self.OldY==0&&self.OldZ==0&&self.Retained==0&&self.Entering==per&&self.Exiting==0;}
+        const keep=CountOverlap(s,self.OldX,self.OldY,self.OldZ,self.NewX,self.NewY,self.NewZ);
+        return self.Retained==keep&&self.Entering==per-keep&&self.Exiting==per-keep;
+    }
+    pub fn Overlap()->TileBox{
+        if(!self.Shape()||!self.HadOld){return EmptyBox();}
+        const s=self.Side as int64;
+        return Box(self.Level,Max(self.OldX,self.NewX),Max(self.OldY,self.NewY),Max(self.OldZ,self.NewZ),
+            Min(self.OldX+s,self.NewX+s),Min(self.OldY+s,self.NewY+s),Min(self.OldZ+s,self.NewZ+s));
+    }
+    // Six fixed disjoint slabs. Empty positions return Ok=false/Count=0;
+    // caller can visit ranges directly, with no tile array allocation.
+    pub fn Slab(enter:bool,index:int32)->TileBox{
+        if(!self.Shape()||index<0||index>=6||(!enter&&!self.HadOld)){return EmptyBox();}
+        var x=self.NewX;var y=self.NewY;var z=self.NewZ;
+        if(!enter){x=self.OldX;y=self.OldY;z=self.OldZ;}
+        const a=x+self.Side as int64;const b=y+self.Side as int64;const c=z+self.Side as int64;
+        const overlap=self.Overlap();
+        if(!overlap.Ok){if(index==0){return Box(self.Level,x,y,z,a,b,c);}return EmptyBox();}
+        if(index==0){return Box(self.Level,x,y,z,overlap.MinX,b,c);}
+        if(index==1){return Box(self.Level,overlap.MaxX,y,z,a,b,c);}
+        if(index==2){return Box(self.Level,overlap.MinX,y,z,overlap.MaxX,overlap.MinY,c);}
+        if(index==3){return Box(self.Level,overlap.MinX,overlap.MaxY,z,overlap.MaxX,b,c);}
+        if(index==4){return Box(self.Level,overlap.MinX,overlap.MinY,z,overlap.MaxX,overlap.MaxY,overlap.MinZ);}
+        return Box(self.Level,overlap.MinX,overlap.MinY,overlap.MaxZ,overlap.MaxX,overlap.MaxY,c);
+    }
+}
+fn BadLevel()->LevelDelta{return new LevelDelta{Ok:false,Level:0,Side:0,HadOld:false,OldX:0,OldY:0,OldZ:0,NewX:0,NewY:0,NewZ:0,Retained:0,Entering:0,Exiting:0};}
+fn CountOverlap(s:int64,ox:int64,oy:int64,oz:int64,x:int64,y:int64,z:int64)->int32{
+    const a=Max(0,Min(ox+s,x+s)-Max(ox,x));const b=Max(0,Min(oy+s,y+s)-Max(oy,y));const c=Max(0,Min(oz+s,z+s)-Max(oz,z));
+    return (a*b*c) as int32;
+}
+pub class UpdatePlan {
+    readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly NextRevision:int64;
+    readonly Levels:int32;readonly Side:int32;readonly Changed:bool;
+    readonly Retained:int32;readonly Entering:int32;readonly Exiting:int32;
+    private readonly Data:List<int64>;
+    pub fn DeltaAt(level:int32)->LevelDelta{
+        if(!self.Ok||self.Levels<1||self.Levels>MaxLevels||self.Side<2||self.Side>8||level<0||level>=self.Levels||self.Data.Len()!=self.Levels*10){return BadLevel();}
+        const at=level*10;
+        if(at>self.Data.Len()-10){return BadLevel();}
+        return new LevelDelta{Ok:true,Level:level,Side:self.Side,HadOld:self.Data.Get(at)!=0,OldX:self.Data.Get(at+1),OldY:self.Data.Get(at+2),OldZ:self.Data.Get(at+3),
+            NewX:self.Data.Get(at+4),NewY:self.Data.Get(at+5),NewZ:self.Data.Get(at+6),Retained:self.Data.Get(at+7) as int32,Entering:self.Data.Get(at+8) as int32,Exiting:self.Data.Get(at+9) as int32};
+    }
+}
+fn Refused(error:string,revision:int64)->UpdatePlan{return new UpdatePlan{Ok:false,Error:error,Revision:revision,NextRevision:revision,Levels:0,Side:0,Changed:false,Retained:0,Entering:0,Exiting:0,Data:List.New()};}
+
+pub class Tracker {
+    private Valid:bool;private Levels:int32;private Side:int32;
+    private Revision:int64;private Anchors:List<int64>;private Initialized:bool;
+    pub fn Ready()->bool{return self.Valid;}
+    pub fn PublishedRevision()->int64{return self.Revision;}
+    // Read-only exact candidate. Storage O(level count) only. Caller can
+    // stage region payloads before Commit; plan is not payload authority.
+    pub fn Preview(cameraX:int64,cameraY:int64,cameraZ:int64,expectedRevision:int64,maxEntering:int32)->UpdatePlan{
+        if(!self.Valid||maxEntering<0||maxEntering>MaxActiveTiles){return Refused("InvalidBudget",self.Revision);}
+        if(expectedRevision!=self.Revision){return Refused("StaleRevision",self.Revision);}
+        if(!ValidCamera(cameraX)||!ValidCamera(cameraY)||!ValidCamera(cameraZ)){return Refused("CameraCapacity",self.Revision);}
+        const s=self.Side as int64;const per=(s*s*s) as int32;
+        // Compute all counts before allocating a plan or changing state.
+        var retained:int32=0;var entering:int32=0;var exiting:int32=0;
+        for level in 0..self.Levels{
+            const span=Span(level);const at=level*3;
+            const x=FloorDiv(cameraX,span)-s/2;const y=FloorDiv(cameraY,span)-s/2;const z=FloorDiv(cameraZ,span)-s/2;
+            var keep:int32=0;if(self.Initialized){keep=CountOverlap(s,self.Anchors.Get(at),self.Anchors.Get(at+1),self.Anchors.Get(at+2),x,y,z);exiting+=per-keep;}
+            retained+=keep;entering+=per-keep;
+        }
+        if(entering>maxEntering){return Refused("EnteringBudget",self.Revision);}
+        const changed=entering>0;
+        if(changed&&self.Revision==9223372036854775807){return Refused("RevisionCapacity",self.Revision);}
+        var next=self.Revision;if(changed){next+=1;}
+        const rows:List<int64> =List.New();
+        for level in 0..self.Levels{
+            const span=Span(level);const at=level*3;
+            const x=FloorDiv(cameraX,span)-s/2;const y=FloorDiv(cameraY,span)-s/2;const z=FloorDiv(cameraZ,span)-s/2;
+            const ox=self.Anchors.Get(at);const oy=self.Anchors.Get(at+1);const oz=self.Anchors.Get(at+2);
+            var keep:int32=0;var remove:int32=0;var old:int64=0;
+            if(self.Initialized){old=1;keep=CountOverlap(s,ox,oy,oz,x,y,z);remove=per-keep;}
+            rows.Push(old);rows.Push(ox);rows.Push(oy);rows.Push(oz);rows.Push(x);rows.Push(y);rows.Push(z);rows.Push(keep as int64);rows.Push((per-keep) as int64);rows.Push(remove as int64);
+        }
+        return new UpdatePlan{Ok:true,Error:"",Revision:self.Revision,NextRevision:next,Levels:self.Levels,Side:self.Side,Changed:changed,Retained:retained,Entering:entering,Exiting:exiting,Data:rows};
+    }
+    // Never trust caller-provided mutable plan/revision identity. Recompute
+    // from exact camera and expected private generation before atomic update.
+    pub fn Commit(cameraX:int64,cameraY:int64,cameraZ:int64,expectedRevision:int64,maxEntering:int32)->UpdatePlan{
+        const plan=self.Preview(cameraX,cameraY,cameraZ,expectedRevision,maxEntering);
+        if(!plan.Ok||!plan.Changed){return plan;}
+        for level in 0..self.Levels{
+            const d=plan.DeltaAt(level);const at=level*3;
+            self.Anchors.Set(at,d.NewX);self.Anchors.Set(at+1,d.NewY);self.Anchors.Set(at+2,d.NewZ);
+        }
+        self.Initialized=true;self.Revision=plan.NextRevision;return plan;
+    }
+}
+pub fn Create(levels:int32,side:int32,maxTiles:int32)->Tracker{
+    var valid=false;if(levels>=1&&levels<=MaxLevels&&side>=2&&side<=8&&maxTiles>=1&&maxTiles<=MaxActiveTiles){valid=levels*side*side*side<=maxTiles;}
+    const t=new Tracker{Valid:valid,Levels:levels,Side:side,Revision:0,Anchors:List.New(),Initialized:false};
+    if(valid){for i in 0..(levels*3){t.Anchors.Push(0);}}
+    return t;
+}
