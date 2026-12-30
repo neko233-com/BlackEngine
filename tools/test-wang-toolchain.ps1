@@ -30,7 +30,7 @@ function Put([string]$Relative,[string]$Text){
     [IO.File]::WriteAllText($path,$Text,$utf8)
 }
 $decl="schema = `"wang-toolchain/1`"`n`n[wang]`nversion = `"1.0.11`"`ntag = `"v1.0.11`"`n"
-$engineDecl="schema = `"blackengine-module/1`"`n`n[blackengine]`nrequire = `">=0.5.0 <0.6.0`"`n"
+$engineDecl="schema = `"blackengine-module/1`"`n`n[blackengine]`nrequire = `">=0.5.0`"`n"
 function Pins([string]$Editor,[string]$Platform){
     Put 'editor/wang-release.json' (@{schema='be.editor-wang-release/1';version=$Editor;tag="v$Editor"}|ConvertTo-Json -Compress)
     Put 'platforms/runtime.lock.json' (@{format='be.platform-runtime/1';version=$Platform}|ConvertTo-Json -Compress)
@@ -53,8 +53,8 @@ try {
     if($LASTEXITCODE -ne 0){throw 'Fixture git add failed'}
     if((& $guard -Root $root) -cne '1.0.11'){throw 'Expected exact version'}
     Write-Host 'PASS exact matching declaration and pins'
-    Put 'packages/Leaf/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0 <0.6.0','0.5.0+'))
-    Put 'editor/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0 <0.6.0','0.5.0'))
+    Put 'packages/Leaf/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0','0.5.0+'))
+    Put 'editor/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0','0.5.0'))
     if((& $guard -Root $root) -cne '1.0.11'){throw 'Expected selected compatible mixed requirements'}
     Write-Host 'PASS exact/minimum/mixed module requirements'
     Put 'packages/Leaf/blackengine-module.toml' $engineDecl;Put 'editor/blackengine-module.toml' $engineDecl
@@ -63,7 +63,7 @@ try {
     Pins '1.0.11' '1.0.11'
     Put 'wang.toml' ($rootManifest.Replace('0.5.0','0.4.14-preview.1'));ExpectRefusal 'old engine source version' 'BlackEngine packaging version mismatch:'
     Put 'wang.toml' $rootManifest
-    Put 'packages/Leaf/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0 <0.6.0','0.4.13'));ExpectRefusal 'stale engine requirement' 'Selected engine module version requirements conflict'
+    Put 'packages/Leaf/blackengine-module.toml' ($engineDecl.Replace('>=0.5.0','0.4.13'));ExpectRefusal 'stale engine requirement' 'Selected engine module version requirements conflict'
     Put 'packages/Leaf/blackengine-module.toml' ($engineDecl+"extra = true`n");ExpectRefusal 'unknown engine key' 'Invalid BlackEngine module declaration'
     Put 'packages/Leaf/blackengine-module.toml' $engineDecl
     Put 'blackengine-module.toml' ($engineDecl.Replace('0.5.0','00.5.0'));ExpectRefusal 'noncanonical engine root' 'Invalid stable version:'
