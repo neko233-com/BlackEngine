@@ -139,6 +139,15 @@ class PixelAdmission {Ok:bool;Data:bytes;Ranges:bytes;Frame:int64;Scans:int64;Pa
 fn BadPixelAdmission()->PixelAdmission{
     return new PixelAdmission{Ok:false,Data:Bytes.New(0),Ranges:Bytes.New(0),Frame:0,Scans:0,Particles:0,Ordinary:0};
 }
+// Explicit detached source-local pixel packet, not a stock provider or
+// general Canvas wire. Caller gets bytes only after a successful same-frame
+// quad commit. Nothing returned here grants an external renderer authority.
+pub class CanvasPixelPacket {
+    Ok:bool;Frame:int64;Quads:int32;Particles:int32;Ordinary:int32;Runs:int32;Scans:int64;Data:bytes;
+}
+fn BadPixelPacket()->CanvasPixelPacket{
+    return new CanvasPixelPacket{Ok:false,Frame:0,Quads:0,Particles:0,Ordinary:0,Runs:0,Scans:0,Data:Bytes.New(0)};
+}
 pub class CanvasSystem {
     private pixel_only:bool;
     private pixel_scans:int64;private pixel_records:int32;
@@ -881,14 +890,61 @@ pub class CanvasSystem {
         self.last_calls=0;self.last_drawn=drawn;
         self.pixel_scans=plan.Scans;self.pixel_records=self.last_particles as int32;return true;
     }
+    fn PixelReady(frame:int64,maxQuads:int32,maxScans:int64)->bool{
+        return self.pixel_only&&self.batch.PixelQuadsOnly()&&self.batch.PixelEmptyVertices()&&!self.batch.retaining&&
+           frame==self.batch.rebuilds&&frame>=0&&frame<9223372036854775807&&maxQuads>=0&&maxQuads<=64&&maxScans>=0&&maxScans<=512;
+    }
     pub fn PreparePixelQuads(frame:int64,maxQuads:int32,maxScans:int64)->bool{
-        if(!self.pixel_only||!self.batch.PixelQuadsOnly()||!self.batch.PixelEmptyVertices()||self.batch.retaining||
-           frame!=self.batch.rebuilds||frame<0||frame==9223372036854775807||maxQuads<0||maxQuads>64||maxScans<0||maxScans>512){return false;}
+        if(!self.PixelReady(frame,maxQuads,maxScans)){return false;}
         // Refused live admission invalidates old reference, not old batch or counters.
         self.paint_dirty=true;
         const admission=self.AdmitPixelQuads(maxQuads,maxScans);
         if(!admission.Ok){return false;}
         return self.ReplayAdmittedPixels(admission);
+    }
+    // Build the complete tiny CMP1 used-prefix from the same private validated
+    // BPI spans and ordinary rects before BeginRetained. No second pool scan,
+    // no readback/reconstruction from the Batch quad or external packet.
+    fn BuildAdmittedPacket(plan:PixelAdmission)->CanvasPixelPacket{
+        if(!plan.Ok||plan.Frame!=self.batch.rebuilds+1||plan.Particles<0||plan.Ordinary<0||plan.Particles+plan.Ordinary>64){return BadPixelPacket();}
+        const total=plan.Particles+plan.Ordinary;const out=Bytes.New(40+32*total);
+        const layer=self.canvases.Get(0);
+        var cursor:int32=0;var particleCursor:int32=0;var ordinary:int32=0;var runs:int32=0;
+        for i in 0..self.order.Len(){
+            const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
+            if(e.kind=="group"||!e.eff_visible||r.w<=0.0||r.h<=0.0){continue;}
+            const at=40+cursor*32;
+            if(e.effect<0){
+                if(cursor>=total){return BadPixelPacket();}
+                const x=r.x as int32;const y=r.y as int32;const right=x+r.w as int32;const bottom=y+r.h as int32;
+                Binary.write_le(out,at,4,x);Binary.write_le(out,at+4,4,y);Binary.write_le(out,at+8,4,right);Binary.write_le(out,at+12,4,bottom);
+                out[at+16]=(e.color/65536%256) as int32;out[at+17]=(e.color/256%256) as int32;out[at+18]=(e.color%256) as int32;out[at+19]=255;
+                Binary.write_le(out,at+20,4,4294967295);Binary.write_le(out,at+24,4,4294967295);Binary.write_le(out,at+28,4,0);
+                cursor+=1;ordinary+=1;runs+=1;
+            }else{
+                const span=(e.id as int32)*8;const first=Binary.read_le(plan.Ranges,span,4) as int32-1;const count=Binary.read_le(plan.Ranges,span+4,4) as int32;
+                if(first!=particleCursor||count<0||count>plan.Particles-particleCursor||count>total-cursor){return BadPixelPacket();}
+                if(count>0){
+                    if(!Binary.copy(out,at,plan.Data,32+32*first,32*count)){return BadPixelPacket();}
+                    runs+=1;
+                }
+                particleCursor+=count;cursor+=count;
+            }
+        }
+        if(cursor!=total||particleCursor!=plan.Particles||ordinary!=plan.Ordinary){return BadPixelPacket();}
+        Binary.copy(out,0,b"CMP1",0,4);Binary.write_le(out,4,4,layer.w);Binary.write_le(out,8,4,layer.h);
+        Binary.write_le(out,12,4,total);Binary.write_le(out,16,4,plan.Particles);Binary.write_le(out,20,4,ordinary);
+        Binary.write_le(out,24,4,runs);Binary.write_le(out,28,4,32);Binary.write_signed_le(out,32,8,plan.Frame);
+        return new CanvasPixelPacket{Ok:true,Frame:plan.Frame,Quads:total,Particles:plan.Particles,Ordinary:ordinary,Runs:runs,Scans:plan.Scans,Data:out};
+    }
+    pub fn PreparePixelPacket(frame:int64,maxQuads:int32,maxScans:int64)->CanvasPixelPacket{
+        if(!self.PixelReady(frame,maxQuads,maxScans)){return BadPixelPacket();}
+        self.paint_dirty=true;
+        const admission=self.AdmitPixelQuads(maxQuads,maxScans);
+        if(!admission.Ok){return BadPixelPacket();}
+        const packet=self.BuildAdmittedPacket(admission);
+        if(!packet.Ok||!self.ReplayAdmittedPixels(admission)){return BadPixelPacket();}
+        return packet;
     }
     fn Prepare() -> int64 {
         self.BuildMarks();
@@ -1181,6 +1237,9 @@ fn PixelInt(v:float64,lo:float64,hi:float64)->bool{
 }
 pub fn CanvasPreparePixelQuads(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->bool{
     return sys.PreparePixelQuads(expectedFrame,maxQuads,maxScans);
+}
+pub fn CanvasPreparePixelPacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasPixelPacket{
+    return sys.PreparePixelPacket(expectedFrame,maxQuads,maxScans);
 }
 fn Channel(value:float64)->int64 {
     if(value>=255.0){return 255;}
