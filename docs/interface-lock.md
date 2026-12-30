@@ -1928,7 +1928,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 - [InstanceGL](../src/graphics/InstanceGL.wang) 的 `Open() -> Device` 绑定当前桌面兼容 GL 上下文的函数。`Preamble(flavor)` 为 GLSL 1.20 提供 BE_INSTANCE。`Draw(mode,start,count,instances)` 以顶点计数，实例数大于 1 时要求驱动支持对应扩展，缺失即报错。着色器负责分配实例数据和首实例偏移。
 - [SkyboxGL](../src/graphics/SkyboxGL.wang) 的 `New(size:int32) -> Cube` 分配六面 RGBA16F 立方体。依次 `Begin(face)` 和 `End()`，面序为 +X、−X、+Y、−Y、+Z、−Z，左下为 uv 原点。`Direction` 和 `Source()` 使用相同约定。六面写完才可 `Bind(unit,location)`，采样后 `Unbind()`，上下文关闭前 `Dispose()`。软件 Skybox 路径独立。
 - [NativeCameraStack](../src/render/NativeCameraStack.wang) 的 `NativeStackNew()` 创建原生栈。按优先级和注册序消费 `Add(layer,priority,target,clear)`、`Plan(mask)`、`Next(layer)`、`Done()`。层位 1、2、4、8 各注册一次。首层 scene 清 skybox，inherit 继承目标，screen 使用显示缓冲，叠加层不能清屏。宿主负责矩阵、纹理与后处理边界。原软件相机接口保持不变。
-- [Water](../src/physics/Water.wang) 的 `Grid(size:int32,cell:int64)` 创建定点高度场，边长 5–512，网格与位置单位微米，原点在中心。独立场使用 `Impulse`、`Step`、`Height`、`Hash`。`New(size,cell) -> Pool` 提供波场和弹道水滴，按注册顺序 `AddTarget`，再 `Splash(x,z,count,strength)`，`Step(pool,dt_ticks)` 每 tick 为 1/60 秒。首次上传调用 `field.Invalidate()`，`Pack()` 返回 true 时上传 left/top/width/height 的紧密 RGBA8 区域，R、G 分别是当前和前一 tick 高度，字节减 128 后乘 250 微米。见实测。
+- [Water](../packages/BlackEngine-Water/src/Water.wang) 的 `Grid(size:int32,cell:int64)` 创建定点高度场，边长 5–512，网格与位置单位微米，原点在中心。独立场使用 `Impulse`、`Step`、`Height`、`Hash`。`New(size,cell) -> Pool` 提供波场和弹道水滴，按注册顺序 `AddTarget`，再 `Splash(x,z,count,strength)`，`Step(pool,dt_ticks)` 每 tick 为 1/60 秒。首次上传调用 `field.Invalidate()`，`Pack()` 返回 true 时上传 left/top/width/height 的紧密 RGBA8 区域，R、G 分别是当前和前一 tick 高度，字节减 128 后乘 250 微米。见实测。
 
 ## 2026-12-22 原生 FBX 角色
 

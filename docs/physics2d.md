@@ -5,7 +5,7 @@
 无顶层 `var`、无 `gc.collect`、无墙钟、无随机源、无浮点取模。
 
 文件：`src/physics/Physics2d.wang`、`tests/Physics2d.test.wang`。
-`PhysicsCore.wang` 与 `SpatialIndex.wang` 在本模块创建时不存在，因此最小
+`PhysicsCore.wang` 与 `SpatialIndex.wang`（当前唯一源码位于 `packages/BlackEngine-SpatialIndex/src/SpatialIndex.wang`）在本模块创建时不存在，因此最小
 AABB 均匀网格 broadphase、数学基元、接触结构均自带；未改动任何只读文件。
 
 ## Q 格式与 tick

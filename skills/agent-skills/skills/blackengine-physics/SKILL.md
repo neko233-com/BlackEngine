@@ -20,10 +20,10 @@ metadata:
 | 共享核心 | `src/physics/PhysicsCore.wang` | `docs/physics-core.md` | 固定 tick、显式接触流形、定点材料、可配置 Solver、帧率解耦、NetSync（Q=1,000,000） |
 | 2D 物理 | `src/physics/Physics2d.wang`、`BlackEngine-Physics2D` | `docs/physics2d.md`、`tests/Physics2d.test.wang` | Q16.16，圆 + OBB、顺序冲量、休眠、射线、弹道；无顶层 `var`、无 `gc.collect` |
 | 3D 物理 | `src/physics/Physics3d.wang`、`BlackEngine-Physics3D` | `docs/physics3d.md` | Q20（1048576）刚体、碰撞、关节、休眠、事件队列、`FrameHash` |
-| 空间查询 | `src/physics/SpatialIndex.wang` | `docs/spatial-index.md` | 宽相候选、AABB、网格；按推荐策略选结构 |
+| 空间查询 | `packages/BlackEngine-SpatialIndex/src/SpatialIndex.wang` | `docs/spatial-index.md` | 宽相候选、AABB、网格；按推荐策略选结构 |
 | 调试 | `src/physics/PhysicsDebug.wang` | `docs/physics-debug.md` | 接触/流形诊断，不改变权威状态 |
 | 基础数学 | `packages/wang-fixed`、`packages/wang-spatial` | `docs/official-libraries.md` | Q16.16、Vec2、三角函数；AABB/圆/射线 |
-| 水/其它 | `src/physics/Water.wang` | 源码与测试 | 按需使用，不引入第二套模拟时钟 |
+| 水/其它 | `packages/BlackEngine-Water/src/Water.wang` | 源码与测试 | 按需使用，不引入第二套模拟时钟 |
 
 ## 2. 规则
 

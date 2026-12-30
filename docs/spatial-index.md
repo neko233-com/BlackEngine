@@ -1,11 +1,11 @@
 # spatial-index — 物理 broadphase 空间索引
 
-纯 Wang（`src/physics/SpatialIndex.wang`），无 webview、无外部依赖。
-公开 API 全部 PascalCase；通过 `import "../src/physics/SpatialIndex.wang" as spatial;` 使用。
+纯 Wang（`packages/BlackEngine-SpatialIndex/src/SpatialIndex.wang`），无 webview、无外部依赖。
+公开 API 全部 PascalCase；通过 `import "../packages/BlackEngine-SpatialIndex/src/SpatialIndex.wang" as SpatialModel;` 使用。
 
 ## 定点与确定性硬约束
 
-- 坐标全部是 `int64` **Q16.16 定点**（`1.0 == 65536`，`spatial.SpQOne()`）。
+- 坐标全部是 `int64` **Q16.16 定点**（`1.0 == 65536`，`SpatialModel.SpQOne()`）。
   **没有 float64 输入**：`Aabb2Q / Aabb3Q` 的六个参数都是定点原值。float64 不参与任何
   碰撞判定或索引决策。
 - 无顶层 `var`、无墙钟、无随机源、无全局单例。世界/索引/结果全部显式传参。
