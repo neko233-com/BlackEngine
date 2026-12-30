@@ -29,7 +29,8 @@ foreach($folder in $modules.Keys){
     }
 }
 $packages=@{
-    'asset-library'=@('Gzip.wang','SimdPolicy.wang','Fbx.wang','FbxMesh.wang','FbxRig.wang','Tga.wang')
+    'asset-library'=@('Gzip.wang','Fbx.wang','FbxMesh.wang','FbxRig.wang','Tga.wang')
+    'asset-library/simd-policy'=@('SimdPolicy.wang')
     'vfx'=@('Vfx.wang')
     'wang-mmd'=@('Mmd.wang','LegacyName.wang','Cp932.wang','Vmd.wang')
     'wang-gltf'=@('lib.wang','SkinnedAsset.wang','SkinPose.wang')

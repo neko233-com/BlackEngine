@@ -121,7 +121,7 @@ $requiredMmdMotion=@(
 $requiredMeshPng=@(
     'Sources/BlackEngine/src/core/PngDecode.wang'
     'Sources/BlackEngine/packages/asset-library/src/Gzip.wang'
-    'Sources/BlackEngine/packages/asset-library/src/SimdPolicy.wang'
+    'Sources/BlackEngine/packages/asset-library/simd-policy/src/SimdPolicy.wang'
 )
 $toolbarRoot='Sources/BlackEngine-Editor/examples/Editor'
 $toolbarFiles=@("$toolbarRoot/wang.toml","$toolbarRoot/EditorApi.wang","$toolbarRoot/Extensions.wang","$toolbarRoot/Commands/Report.wang")

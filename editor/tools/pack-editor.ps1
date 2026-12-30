@@ -138,7 +138,7 @@ $inspectors=[ordered]@{
     PngDeflate='src/core/Deflate.wang'
     PngDecode='src/core/PngDecode.wang'
     PngGzip='packages/asset-library/src/Gzip.wang'
-    SimdPolicy='packages/asset-library/src/SimdPolicy.wang'
+    SimdPolicy='packages/asset-library/simd-policy/src/SimdPolicy.wang'
 }
 foreach ($file in $inspectors.GetEnumerator()) {
     $group=switch ($file.Key) {

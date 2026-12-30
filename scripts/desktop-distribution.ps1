@@ -197,7 +197,7 @@ function Get-BeDesktopPlan {
         $inputs+=@('src/core/PngDecode.wang',
             'src/core/PngPalette.wang','src/core/WebP.wang','src/core/Gif.wang','src/core/RasterDecode.wang',
             'src/graphics/DesktopGL.wang','packages/asset-library/src/Tga.wang','packages/asset-library/src/Gzip.wang',
-            'packages/asset-library/src/SimdPolicy.wang',
+            'packages/asset-library/simd-policy/src/SimdPolicy.wang',
             'web/media.mjs','tools/stage-media.ps1')
     }
     $apps.agent='src/AgentCli.wang'
