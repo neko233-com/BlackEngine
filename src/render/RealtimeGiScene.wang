@@ -1,8 +1,9 @@
 // Bridge the engine's Scene directly to the world-space cache. Fit once,
 // rebuild on geometry/material edits, refresh the sky and sun independently.
-import "RealtimeGi.wang" as grid;
-import "../core/Scene.wang" as scene;
-import "../core/Bmath.wang" as bm;
+import "RealtimeGi.wang" as RealtimeGrid;
+import "../core/Scene.wang" as EngineScene;
+import "../core/Bmath.wang" as SceneMath;
+import "RealtimeGiTransport.wang" as ProbeTransport;
 @Version("1")
 
 pub class Bounds {
@@ -11,22 +12,25 @@ pub class Bounds {
     cell:float64;
 }
 
-fn Point(m:bm.Mat4,mesh:scene.Mesh,id:int64)->bm.Vec4 {
-    Assert(id>=0 && id<mesh.positions.Len()/3);
+fn PointValue(m:SceneMath.Mat4,mesh:EngineScene.Mesh,id:int64)->SceneMath.Vec4 {
     const i=(id as int32)*3;
-    const p=bm.Mat4Point(m,bm.V3(mesh.positions.Get(i),mesh.positions.Get(i+1),mesh.positions.Get(i+2)));
+    return SceneMath.Mat4Point(m,SceneMath.V3(mesh.positions.Get(i),mesh.positions.Get(i+1),mesh.positions.Get(i+2)));
+}
+fn Point(m:SceneMath.Mat4,mesh:EngineScene.Mesh,id:int64)->SceneMath.Vec4 {
+    Assert(id>=0 && id<mesh.positions.Len()/3);
+    const p=PointValue(m,mesh,id);
     Assert(Math.Abs(p.x)<=10000000.0 && Math.Abs(p.y)<=10000000.0 && Math.Abs(p.z)<=10000000.0);
     return p;
 }
 
-pub fn Fit(sc:scene.Scene)->Bounds {
+pub fn Fit(sc:EngineScene.Scene)->Bounds {
     var x=10000001.0;var y=x;var z=x;
     var a= -x;var b=a;var c=a;
     for i in 0..sc.entities.Len() {
         const e=sc.entities.Get(i);
         if (!e.visible || e.material.alpha<255) { continue; }
         const t=e.transform;
-        const m=bm.Mat4Trs(t.position,t.rotation,t.scale);
+        const m=SceneMath.Mat4Trs(t.position,t.rotation,t.scale);
         const mesh=e.mesh;
         Assert(mesh.indices.Len()%3==0 && mesh.positions.Len()%3==0);
         for j in 0..mesh.indices.Len() {
@@ -43,27 +47,27 @@ pub fn Fit(sc:scene.Scene)->Bounds {
         nz:(Math.Ceil((c-z)/step) as int32)+5,cell:step};
 }
 
-pub fn Environment(v:grid.Volume,sc:scene.Scene) {
+pub fn Environment(v:RealtimeGrid.Volume,sc:EngineScene.Scene) {
     const l=sc.light;
-    const dir=bm.V3Norm(l.dir);
+    const dir=SceneMath.V3Norm(l.dir);
     const power=l.intensity/255.0;
     Assert(power>=0.0 && power<=128.0 && sc.ambient>=0.0 && sc.ambient<=32768.0);
-    if (bm.V3Len(dir)>0.0) {
+    if (SceneMath.V3Len(dir)>0.0) {
         v.Sun(-dir.x,-dir.y,-dir.z,power*((l.color/65536%256) as float64),
               power*((l.color/256%256) as float64),power*((l.color%256) as float64),l.casts_shadow);
     } else { v.Sun(0.0,1.0,0.0,0.0,0.0,0.0,false); }
     v.Sky(sc.ambient,sc.ambient,sc.ambient);
 }
 
-pub fn Entity(v:grid.Volume,e:scene.Entity,moving:bool) {
+pub fn Entity(v:RealtimeGrid.Volume,e:EngineScene.Entity,moving:bool) {
     if (!e.visible || e.material.alpha<255) { return; }
     const t=e.transform;
-    const m=bm.Mat4Trs(t.position,t.rotation,t.scale);
+    const m=SceneMath.Mat4Trs(t.position,t.rotation,t.scale);
     const mesh=e.mesh;
     const ids=mesh.indices;
     Assert(ids.Len()%3==0 && mesh.positions.Len()%3==0);
-    var material=grid.Material(e.material.albedo,0.0);
-    if (e.material.emissive>0) { material=grid.Material(e.material.emissive,1.0); }
+    var material=RealtimeGrid.Material(e.material.albedo,0.0);
+    if (e.material.emissive>0) { material=RealtimeGrid.Material(e.material.emissive,1.0); }
     var i:int32=0;
     while (i<ids.Len()) {
         const p=Point(m,mesh,ids.Get(i));
@@ -74,8 +78,99 @@ pub fn Entity(v:grid.Volume,e:scene.Entity,moving:bool) {
     }
 }
 
-pub fn Rebuild(v:grid.Volume,sc:scene.Scene) {
+pub fn Rebuild(v:RealtimeGrid.Volume,sc:EngineScene.Scene) {
     v.Clear();
     Environment(v,sc);
     for i in 0..sc.entities.Len() { Entity(v,sc.entities.Get(i),false); }
+}
+
+// Bounded staged bridge for the pure reference. Caller owns a distinct
+// stage Volume and may reuse it after each synchronous PrepareChecked.
+// No scene/mesh/volume alias is retained by the scalar receipt.
+pub const MaxStageEntities:int32=1024;
+pub const MaxStageTriangles:int32=8192;
+pub const MaxStageSamples:int64=16777216;
+pub const MaxStageVertices:int32=65536;
+pub class StageReceipt {
+    readonly Ok:bool; readonly Error:string; readonly Revision:int64;
+    readonly Triangles:int32; readonly SampleBound:int64;
+}
+fn StageResult(ok:bool,error:string,revision:int64,triangles:int32,samples:int64)->StageReceipt{
+    return new StageReceipt{Ok:ok,Error:error,Revision:revision,Triangles:triangles,SampleBound:samples};
+}
+fn WorldScalar(n:float64)->bool{return n>= -10000000.0&&n<=10000000.0;}
+fn WorldVector(v:SceneMath.Vec3)->bool{return WorldScalar(v.x)&&WorldScalar(v.y)&&WorldScalar(v.z);}
+fn Color(n:int64)->bool{return n>=0&&n<=16777215;}
+fn StageShape(v:RealtimeGrid.Volume,maxTriangles:int32)->bool{
+    if(!RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)||!WorldScalar(v.x)||!WorldScalar(v.y)||!WorldScalar(v.z)){return false;}
+    if((v.nx as int64)*(v.ny as int64)*(v.nz as int64)>(ProbeTransport.MaxReferenceCells as int64)){return false;}
+    const tiles=Math.Ceil(Math.Sqrt((v.ny as float64)*(v.nz as float64)/(v.nx as float64))) as int32;
+    const width=v.nx*tiles;const height=v.nz*((v.ny+tiles-1)/tiles);
+    return v.tiles==tiles&&v.width==width&&v.height==height&&v.cells.Len()==width*height&&v.original.Len()==width*height&&
+        v.touched.Len()==0&&v.lights.Len()==RealtimeGrid.MaxLights&&v.count>=0&&v.count<=RealtimeGrid.MaxLights&&
+        v.staticRevision>=0&&v.staticRevision<=9223372036854775806-(maxTriangles as int64);
+}
+fn ValidEnvironment(sc:EngineScene.Scene)->bool{
+    const l=sc.light;
+    if(!Color(l.color)||!(l.intensity>=0.0&&l.intensity<=32640.0)||!(sc.ambient>=0.0&&sc.ambient<=4095.0)||!WorldVector(l.dir)){return false;}
+    const power=l.intensity/255.0;
+    if(power*((l.color/65536%256) as float64)>4095.0||power*((l.color/256%256) as float64)>4095.0||power*((l.color%256) as float64)>4095.0){return false;}
+    if(l.color>0&&l.intensity>0.0&&SceneMath.V3Len(l.dir)<0.000000000001){return false;}
+    return true;
+}
+fn InStage(v:RealtimeGrid.Volume,p:SceneMath.Vec4)->bool{
+    if(!WorldScalar(p.x)||!WorldScalar(p.y)||!WorldScalar(p.z)){return false;}
+    const x=(p.x-v.x)/v.cell;const y=(p.y-v.y)/v.cell;const z=(p.z-v.z)/v.cell;
+    return x>=0.0&&x<(v.nx as float64)&&y>=0.0&&y<(v.ny as float64)&&z>=0.0&&z<(v.nz as float64);
+}
+fn TriangleSamples(v:RealtimeGrid.Volume,p:SceneMath.Vec4,q:SceneMath.Vec4,r:SceneMath.Vec4)->int64{
+    // Same grid coordinate/extent expression as Volume.Triangle; count
+    // even degenerate triangles conservatively. Inside-stage preflight
+    // implies extent <256 and finite subdivision count <=512.
+    const x0=(p.x-v.x)/v.cell;const y0=(p.y-v.y)/v.cell;const z0=(p.z-v.z)/v.cell;
+    const x1=(q.x-v.x)/v.cell;const y1=(q.y-v.y)/v.cell;const z1=(q.z-v.z)/v.cell;
+    const x2=(r.x-v.x)/v.cell;const y2=(r.y-v.y)/v.cell;const z2=(r.z-v.z)/v.cell;
+    const dx=Math.Max(x0,Math.Max(x1,x2))-Math.Min(x0,Math.Min(x1,x2));
+    const dy=Math.Max(y0,Math.Max(y1,y2))-Math.Min(y0,Math.Min(y1,y2));
+    const dz=Math.Max(z0,Math.Max(z1,z2))-Math.Min(z0,Math.Min(z1,z2));
+    const n=Math.Ceil(2.0*Math.Max(dx,Math.Max(dy,dz))) as int64;
+    return (n+1)*(n+2)/2;
+}
+// All failures occur before Clear, Environment or Entity can mutate the
+// supplied stage. The scene/stage must be owned and not concurrently edited.
+// A separate currently published stage may be retained by the caller.
+pub fn PrepareChecked(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+    const prior=v.staticRevision;
+    if(maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return StageResult(false,"InvalidBudget",prior,0,0);}
+    if(!StageShape(v,maxTriangles)){return StageResult(false,"InvalidStage",prior,0,0);}
+    if(sc.entities.Len()>MaxStageEntities){return StageResult(false,"EntityCapacity",prior,0,0);}
+    if(!ValidEnvironment(sc)){return StageResult(false,"InvalidEnvironment",prior,0,0);}
+    var count:int32=0;var work:int64=0;
+    for i in 0..sc.entities.Len(){
+        const e=sc.entities.Get(i);
+        if(e.visible){
+            if(e.material.alpha<0||e.material.alpha>255){return StageResult(false,"InvalidMaterial",prior,0,0);}
+            if(e.material.alpha==255){
+                if(!Color(e.material.albedo)||!Color(e.material.emissive)){return StageResult(false,"InvalidMaterial",prior,0,0);}
+                const t=e.transform;
+                if(!WorldVector(t.position)||!WorldVector(t.rotation)||!WorldVector(t.scale)){return StageResult(false,"InvalidTransform",prior,0,0);}
+                const mesh=e.mesh;const ids=mesh.indices;const verts=mesh.positions.Len();
+                if(verts%3!=0||verts/3>MaxStageVertices||ids.Len()%3!=0){return StageResult(false,"InvalidMesh",prior,0,0);}
+                if(ids.Len()/3>maxTriangles-count){return StageResult(false,"TriangleBudget",prior,0,0);}
+                const m=SceneMath.Mat4Trs(t.position,t.rotation,t.scale);
+                var j:int32=0;
+                while(j<ids.Len()){
+                    const a=ids.Get(j);const b=ids.Get(j+1);const c=ids.Get(j+2);
+                    if(a<0||a>=verts/3||b<0||b>=verts/3||c<0||c>=verts/3){return StageResult(false,"InvalidIndex",prior,0,0);}
+                    const p=PointValue(m,mesh,a);const q=PointValue(m,mesh,b);const r=PointValue(m,mesh,c);
+                    if(!InStage(v,p)||!InStage(v,q)||!InStage(v,r)){return StageResult(false,"OutsideStage",prior,0,0);}
+                    const add=TriangleSamples(v,p,q,r);
+                    if(add>maxSamples-work){return StageResult(false,"SampleBudget",prior,0,0);}
+                    work+=add;count+=1;j+=3;
+                }
+            }
+        }
+    }
+    Rebuild(v,sc);
+    return StageResult(true,"",v.staticRevision,count,work);
 }

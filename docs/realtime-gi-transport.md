@@ -149,7 +149,50 @@ Source `fc807ad4cc84af5fc690a2c3c040feebd07a7568efddb9f4da310a8d75a4316a`;
 WBC `90aa6730a4ac7d505d29cdba54d9b60fb55ca9ef1454b41827783eef99940a7e`;
 native `b023aaf8b55c48868b2b1dfd062e7aceb33dfc224de553e6aa04cb23ce801ea2`.
 
-Next: actual typed scene/material bridge with complete prevalidation and
-staged volume, dirty-region/version manifests for larger scenes, and typed
-GPU parity on an actually qualified provider. No GPU, physical scene,
-outside-volume source support, temporal image blur or updated FPS claim.
+## Checked typed Scene/material stage
+
+The existing `RealtimeGiScene` now also exposes `PrepareChecked(stage,scene,
+maxTriangles,maxSamples)` for the pure reference. It uses the actual
+engine Scene/Entity/Mesh/Material/TRS and existing Volume.Triangle,
+not a second scene or raw mesh-pointer representation. The caller owns an
+independent preallocated stage Volume; an active generation can be kept
+separate. This synchronous entry retains no borrowed scene or stage in its
+scalar receipt. A successful stage can be passed directly to Transport.Advance
+or Solve. No concurrent mutation of input/stage is allowed.
+
+Complete preflight before Clear/Environment/Entity: exact canonical stage
+atlas and original/current list sizes, empty dynamic-touched state, bounded
+revision headroom, max32,768 cells, 1024 scene entities, 8192 triangles,
+65,536 stored vertices per mesh and 16,777,216 conservative triangle sample
+operations. The explicit caller triangle and sample budgets must also pass.
+Visible alpha must be valid; nonopaque or hidden geometry is explicitly
+excluded. Opaque material colors, light/ambient range, transform/input
+indices and all referenced transformed vertices are checked. Any geometry
+outside the selected half-open stage refuses instead of silently clipping.
+The existing voxel triangle subdivision is bounded by (n+1)(n+2)/2
+where n=ceil(2×grid extent), including degenerate input conservatively.
+Validated geometry and scene environment are then staged via the existing
+bridge functions, with no separate raw host or GPU fallback.
+
+Actual official Wang 1.0.11 Apple ARM64 stock0: strict0 (504 functions,
+17 modules), Source/WBC/native 5/5 each. The two original scene tests were
+preserved with canonical aliases; three new tests exercise actual
+Engine Scene cube/material/lighting, 12 triangles with exact conservative
+180 samples, repeated equivalent rebuilt source continuing progressive
+probe passes despite staticRevision changes, moved/hidden geometry clearing
+old irradiance, invalid later index and stage/alpha/environment/outside/work
+transactional refusals, and independent active/scratch volumes preserving
+active geometry and irradiance on failure. A subsequent valid scratch
+update publishes a complete new generation; old active geometry remains.
+Existing historical OpenGL direct renderer is not requalified.
+
+Raw log SHA256: strict `b5d887ee8fb5753abc34c5dbddb09e4dddaad0b5da13c7f8e738cc85f6bf903d`;
+Source `a39287540bd14dd2cd1b84a7666dff6d9e3a7a94a34086e2d77c5a6a470b00fd`;
+WBC `d1a4f588a1f7ca3a9ceb8c7bfce4af4f4cb6939869869f2345930dbdcea72f54`;
+native `f9eb3143dd30ad22dc8f8fbc9d4048541a88d257e4a73dd5868e53f916d3d5fd`.
+
+Next: dirty-region/version manifests for larger scenes, bounded GPU field
+wire and typed compute/fence/readback provider, actual GPU parity.
+No stock typed GPU compute exists in Wang 1.0.11; prior raw host shader
+paths are not substitutes. No physical renderer, temporal image blur,
+outside-volume light or updated FPS claim.
