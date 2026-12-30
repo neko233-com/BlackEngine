@@ -1,6 +1,6 @@
 // Tile-local original Scene geometry producer. No duplicate voxelizer.
-// Existing PrepareChecked admits only triangles wholly within [0,8)^3;
-// crossing tiles require explicit upstream clipping and are refused here.
+// Original inside-only methods remain strict. Separate certified crossing
+// entry admits only Q8 dyadic lattice triangles, never implicit clipping.
 import "RealtimeGi.wang" as Grid;
 import "RealtimeGiScene.wang" as SceneBridge;
 import "RealtimeGiTileCache.wang" as Tiles;
@@ -13,10 +13,14 @@ pub class BuildReceipt{
 fn Refused(error:string,revision:int64)->BuildReceipt{return new BuildReceipt{Ok:false,Error:error,CacheRevision:revision,Triangles:0,Samples:0};}
 pub class Builder{
     private Stage:Grid.Volume;private Payload:bytes;
-    fn Bake(scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->SceneBridge.StageReceipt{
+    fn Prepare(scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->SceneBridge.StageReceipt{
+        if(cross){return SceneBridge.PrepareTileChecked(self.Stage,scene,maxTriangles,maxSamples);}
+        return SceneBridge.PrepareChecked(self.Stage,scene,maxTriangles,maxSamples);
+    }
+    fn Bake(scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->SceneBridge.StageReceipt{
         // Scratch remains private. All invalid mesh/material/budget and
         // local bounds are checked by the existing Scene transaction.
-        const result=SceneBridge.PrepareChecked(self.Stage,scene,maxTriangles,maxSamples);
+        const result=self.Prepare(scene,maxTriangles,maxSamples,cross);
         if(!result.Ok){return result;}
         for z in 0..8{for y in 0..8{for x in 0..8{
             const at=4*(x+8*(y+8*z));var material=self.Stage.At(x,y,z);
@@ -25,20 +29,32 @@ pub class Builder{
         return result;
     }
     pub fn StageEntering(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        return self.StageMode(cache,token,x,y,z,scene,maxTriangles,maxSamples,false);
+    }
+    pub fn StageEnteringCrossing(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        return self.StageMode(cache,token,x,y,z,scene,maxTriangles,maxSamples,true);
+    }
+    fn StageMode(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->BuildReceipt{
         if(!cache.CanStageTile(token,x,y,z)){return Refused("StaleOrNonEnteringTile",cache.PublishedRevision());}
         // Light authority is an independent cache snapshot. Refuse rather
         // than silently losing the Scene's ambient or active directional light.
         if(scene.ambient!=0.0||scene.light.intensity!=0.0){return Refused("SeparateLightSnapshotRequired",cache.PublishedRevision());}
-        const result=self.Bake(scene,maxTriangles,maxSamples);
+        const result=self.Bake(scene,maxTriangles,maxSamples,cross);
         if(!result.Ok){return Refused(result.Error,cache.PublishedRevision());}
         // Synchronous caller-owned cache; recheck at the actual transfer.
         if(!cache.StageTile(token,x,y,z,self.Payload)){return Refused("TileStageRejected",cache.PublishedRevision());}
         return new BuildReceipt{Ok:true,Error:"",CacheRevision:cache.PublishedRevision(),Triangles:result.Triangles,Samples:result.SampleBound};
     }
     pub fn ReplaceDirty(cache:Tiles.Cache,expectedRevision:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        return self.ReplaceMode(cache,expectedRevision,x,y,z,scene,maxTriangles,maxSamples,false);
+    }
+    pub fn ReplaceDirtyCrossing(cache:Tiles.Cache,expectedRevision:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        return self.ReplaceMode(cache,expectedRevision,x,y,z,scene,maxTriangles,maxSamples,true);
+    }
+    fn ReplaceMode(cache:Tiles.Cache,expectedRevision:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->BuildReceipt{
         if(!cache.CanReplaceTile(expectedRevision,x,y,z)){return Refused("StaleOrInactiveTile",cache.PublishedRevision());}
         if(scene.ambient!=0.0||scene.light.intensity!=0.0){return Refused("SeparateLightSnapshotRequired",cache.PublishedRevision());}
-        const result=self.Bake(scene,maxTriangles,maxSamples);
+        const result=self.Bake(scene,maxTriangles,maxSamples,cross);
         if(!result.Ok){return Refused(result.Error,cache.PublishedRevision());}
         if(!cache.ReplaceTile(expectedRevision,x,y,z,self.Payload)){return Refused("TileReplaceRejected",cache.PublishedRevision());}
         return new BuildReceipt{Ok:true,Error:"",CacheRevision:cache.PublishedRevision(),Triangles:result.Triangles,Samples:result.SampleBound};

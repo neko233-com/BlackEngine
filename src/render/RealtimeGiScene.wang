@@ -126,7 +126,8 @@ fn InStage(v:RealtimeGrid.Volume,p:SceneMath.Vec4)->bool{
 fn TriangleSamples(v:RealtimeGrid.Volume,p:SceneMath.Vec4,q:SceneMath.Vec4,r:SceneMath.Vec4)->int64{
     // Same grid coordinate/extent expression as Volume.Triangle; count
     // even degenerate triangles conservatively. Inside-stage preflight
-    // implies extent <256 and finite subdivision count <=512.
+    // implies extent <256 and subdivision count <=512; certified tile
+    // preflight separately bounds extent ≤2048 and count ≤4096.
     const x0=(p.x-v.x)/v.cell;const y0=(p.y-v.y)/v.cell;const z0=(p.z-v.z)/v.cell;
     const x1=(q.x-v.x)/v.cell;const y1=(q.y-v.y)/v.cell;const z1=(q.z-v.z)/v.cell;
     const x2=(r.x-v.x)/v.cell;const y2=(r.y-v.y)/v.cell;const z2=(r.z-v.z)/v.cell;
@@ -139,7 +140,33 @@ fn TriangleSamples(v:RealtimeGrid.Volume,p:SceneMath.Vec4,q:SceneMath.Vec4,r:Sce
 // All failures occur before Clear, Environment or Entity can mutate the
 // supplied stage. The scene/stage must be owned and not concurrently edited.
 // A separate currently published stage may be retained by the caller.
+// Certified tile-local crossing cohort. Q8 vertices within ±8192 and
+// subdivision n a power of two (≤4096) imply all barycentric products
+// have denominator at most 2^20; scaled sums remain far below 2^53.
+// Integral tile translation therefore preserves floor sampling, including
+// exact boundary points, without changing the existing Triangle lattice.
+fn TileCoord(n:float64)->bool{return n>= -8192.0&&n<=8192.0&&Math.Floor(n*256.0)==n*256.0;}
+fn TilePoint(p:SceneMath.Vec4)->bool{return TileCoord(p.x)&&TileCoord(p.y)&&TileCoord(p.z);}
+fn CertifiedTileTriangle(p:SceneMath.Vec4,q:SceneMath.Vec4,r:SceneMath.Vec4)->bool{
+    if(!TilePoint(p)||!TilePoint(q)||!TilePoint(r)){return false;}
+    const dx=Math.Max(p.x,Math.Max(q.x,r.x))-Math.Min(p.x,Math.Min(q.x,r.x));
+    const dy=Math.Max(p.y,Math.Max(q.y,r.y))-Math.Min(p.y,Math.Min(q.y,r.y));
+    const dz=Math.Max(p.z,Math.Max(q.z,r.z))-Math.Min(p.z,Math.Min(q.z,r.z));
+    const extent=Math.Max(dx,Math.Max(dy,dz));if(extent<0.0||extent>2048.0){return false;}
+    const n=Math.Ceil(2.0*extent) as int64;
+    if(n==0){return true;}
+    var power:int64=1;while(power<n){power*=2;}
+    return power==n;
+}
 pub fn PrepareChecked(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+    return PrepareMode(v,sc,maxTriangles,maxSamples,false);
+}
+pub fn PrepareTileChecked(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+    // Never widen general Scene stages or arbitrary dimension/world origins.
+    if(v.x!=0.0||v.y!=0.0||v.z!=0.0||v.cell!=1.0||v.nx!=8||v.ny!=8||v.nz!=8){return StageResult(false,"InvalidTileStage",v.staticRevision,0,0);}
+    return PrepareMode(v,sc,maxTriangles,maxSamples,true);
+}
+fn PrepareMode(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:int32,maxSamples:int64,certifiedTile:bool)->StageReceipt{
     const prior=v.staticRevision;
     if(maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return StageResult(false,"InvalidBudget",prior,0,0);}
     if(!StageShape(v,maxTriangles)){return StageResult(false,"InvalidStage",prior,0,0);}
@@ -163,7 +190,9 @@ pub fn PrepareChecked(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:in
                     const a=ids.Get(j);const b=ids.Get(j+1);const c=ids.Get(j+2);
                     if(a<0||a>=verts/3||b<0||b>=verts/3||c<0||c>=verts/3){return StageResult(false,"InvalidIndex",prior,0,0);}
                     const p=PointValue(m,mesh,a);const q=PointValue(m,mesh,b);const r=PointValue(m,mesh,c);
-                    if(!InStage(v,p)||!InStage(v,q)||!InStage(v,r)){return StageResult(false,"OutsideStage",prior,0,0);}
+                    if(certifiedTile){
+                        if(!CertifiedTileTriangle(p,q,r)){return StageResult(false,"UncertifiedTileLattice",prior,0,0);}
+                    }else if(!InStage(v,p)||!InStage(v,q)||!InStage(v,r)){return StageResult(false,"OutsideStage",prior,0,0);}
                     const add=TriangleSamples(v,p,q,r);
                     if(add>maxSamples-work){return StageResult(false,"SampleBudget",prior,0,0);}
                     work+=add;count+=1;j+=3;
