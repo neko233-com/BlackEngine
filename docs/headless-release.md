@@ -1,5 +1,7 @@
 # BlackEngine 0.5.0 — scoped Headless qualification
 
+**Published:** [BlackEngine v0.5.0 scoped release](https://github.com/neko233-com/BlackEngine/releases/tag/v0.5.0), exact frozen source `bbf0a044d79efae27a9ee8a3a1170c95be8c83d3` / tree `483e54468593ace5162c961ed196d99e7ddd2b07`. Both native Headless targets completed actual native qualification; Web Dungeon2D NodeProof completed its separately scoped real Node/Wasm replay. Nine exact assets are available (three packages, target-specific SHA256SUMS and target receipts). The previous v0.4.13 Full distribution remains global Latest. Nothing here represents a Full installer, Windows/mobile binary or physical GUI/GPU/browser validation.
+
 This is the software-rendering executable from the root package entry
 `src/main.wang`, not the old Full desktop installer, Editor, SDK, or an engine
 Hub. The only admitted native targets are macOS ARM64 and Linux x64, each on

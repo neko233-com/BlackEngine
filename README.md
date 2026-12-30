@@ -8,9 +8,21 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 在 **工具 → 版本控制** 查看工作区与暂存区差异，提交已暂存文件或处理冲突。Git 是首个原生版本控制提供方。详见[工程入口](docs/projects.md)和[版本控制](docs/unified-editor.md#项目版本控制)。
 
-当前源码预览版提供 Windows x64 MSI 和 Apple Silicon DMG 的构建入口，以及 [PowerShell 和 sh 安装脚本](docs/install.md)。预览包从本地安装，以下下载链接仍指向已公开发行的版本。
+历史源码预览曾提供 Windows x64 MSI 和 Apple Silicon DMG 的构建入口，以及 [PowerShell 和 sh 安装脚本](docs/install.md)。这些 Full 安装器并不属于当前 0.5.0 Headless/NodeProof 验收范围；下面分别列出实际已发布的范围。
 
 ## Release
+
+[BlackEngine 0.5.0](https://github.com/neko233-com/BlackEngine/releases/tag/v0.5.0) 已发布限定范围的官方 Wang 1.0.11（CWANG=0）构建，源码提交 `bbf0a044d79efae27a9ee8a3a1170c95be8c83d3`。不提供 Full 编辑器/安装器、Windows、移动端或物理浏览器/GPU/设备验收。
+
+| 已验收范围 | ZIP 下载 | 大小 | 校验 |
+| --- | --- | ---: | --- |
+| macOS ARM64 软件渲染 CLI | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-0.5.0-macos-arm64-Headless.zip) | 0.235 MB | [SHA256SUMS](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/SHA256SUMS-macos-arm64-Headless.txt) · [receipt](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-release-target-macos-arm64-Headless.json) |
+| Linux x64 软件渲染 CLI | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-0.5.0-linux-x64-Headless.zip) | 0.396 MB | [SHA256SUMS](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/SHA256SUMS-linux-x64-Headless.txt) · [receipt](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-release-target-linux-x64-Headless.json) |
+| Web Dungeon2D Node/Wasm 实际玩法验证 | [ZIP](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-0.5.0-web-dungeon2d-NodeProof.zip) | 1.503 MB | [SHA256SUMS](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/SHA256SUMS-web-dungeon2d-NodeProof.txt) · [receipt](https://github.com/neko233-com/BlackEngine/releases/download/v0.5.0/blackengine-release-web-dungeon2d-NodeProof.json) |
+
+Headless 为纯软件渲染/CLI；NodeProof 为确定性玩法回放验证，并非可直接上架的浏览器或小游戏发行包。每个范围独立校验，详见 [0.5.0 发布范围](docs/headless-release.md)。旧版 0.4.13 Full 仍为全局 Latest，原 Windows/macOS Full 下载和校验值不变。
+
+### 历史 Full 桌面版 0.4.13
 
 [BlackEngine 0.4.13 Full](https://github.com/neko233-com/BlackEngine/releases/tag/v0.4.13) 提供 Windows x64 和 Apple Silicon 桌面版。下表按下载文件大小计，1 MB 为 1,000,000 字节。
 
@@ -28,7 +40,7 @@ BlackEngine 是以 Wang 编写的 2D/3D 游戏引擎、原生编辑器和工具�
 
 ## 安装 Full 和平台组件
 
-桌面只发行 Full。Editor 内置 wang-gui 和一套字体。独立下载工具链的安装包在首次启动时准备 Wang，内置版直接使用随包工具链。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
+以下说明只适用于既有 Full 桌面编辑器发行包，不适用于 0.5.0 Headless 或 NodeProof。Editor 内置 wang-gui 和一套字体。独立下载工具链的安装包在首次启动时准备 Wang，内置版直接使用随包工具链。「文件 → 下载中心」可并行安装、重装或卸载 BE 管理的组件。项目维护、桌面、Web、Android、iOS 和特效导出直接使用原生 Wang，无需 PowerShell。参见[下载中心](docs/desktop-distribution.md#下载中心)及[离线镜像](docs/bootstrap.md)。
 
 0.4.13 按主机平台下载并校验 [Wang 1.0.9](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.9)。编译器、示例和目标平台组件会另外占用磁盘空间。Android、iOS 的运行库可在需要导出时单独安装。系统 SDK 和签名要求见[平台说明](docs/desktop-distribution.md#下载中心)。
 
@@ -69,7 +81,7 @@ wang run tools/be.wang -- test module_policy
 wang run tools/be.wang -- build
 ```
 
-源码开发请使用支持 `const`、`var` 和 PascalCase 注解的 [Wang 1.0.10](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.10) 或更新版本，当前 GUI 锁定 [v0.7.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.7.0)。显式设置 `WANG_EXE` 时，路径无效会报错。运行 `build/source-editor/BlackEngine-Editor`（Windows 加 `.exe`）启动项目中心。全局工具链变更后，重新执行 `editor build`，以更新编译器和宿主库的摘要。
+源码开发使用与本仓库 `wang-toolchain.toml` 声明一致、经官方目标摘要核验的 [Wang 1.0.11](https://github.com/neko233-com/wang-mig/releases/tag/v1.0.11)。Full 编辑器仍待重新验收，现有 GUI 锁定 [v0.7.0](https://github.com/neko233-com/wang-gui/releases/tag/v0.7.0) 不代表当前通过。显式设置 `WANG_EXE` 时，路径无效会报错。运行 `build/source-editor/BlackEngine-Editor`（Windows 加 `.exe`）启动项目中心。全局工具链变更后，重新执行 `editor build`，以更新编译器和宿主库的摘要。
 
 打包默认使用[已发布的编译器锁](editor/wang-release.json)。`--bundled-wang` 将摘要匹配的编译器和宿主库一起装入包内。仅预览版可改用[锁定的源码快照](tools/source/wang-main.lock)，包内会标明来源和提交。
 
