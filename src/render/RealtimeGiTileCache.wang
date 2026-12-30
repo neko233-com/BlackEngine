@@ -16,6 +16,22 @@ fn Within(x:int64,y:int64,z:int64,a:int64,b:int64,c:int64,s:int64)->bool{return 
 
 pub class StageReceipt{readonly Ok:bool;readonly Error:string;readonly Token:int64;readonly Entering:int32;readonly Revision:int64;}
 fn StageBad(e:string,r:int64)->StageReceipt{return new StageReceipt{Ok:false,Error:e,Token:0,Entering:0,Revision:r};}
+// Detached historical occupancy snapshot. Never an assertion that the
+// original owners still have these revisions; no retained owner alias.
+pub class LiftedVisibilitySnapshot{
+    readonly Ok:bool;readonly Error:string;readonly FineRevision:int64;readonly CoarseRevision:int64;readonly FineLevel:int32;readonly CoarseLevel:int32;
+    readonly FineOffsetX:int32;readonly FineOffsetY:int32;readonly FineOffsetZ:int32;readonly FineCells:int32;readonly LiftedCells:int32;
+    readonly OriginFineTileX:int64;readonly OriginFineTileY:int64;readonly OriginFineTileZ:int64;
+    private Volume:Grid.Volume;
+    pub fn PointVisibility(x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,steps:int32)->Transport.VisibilityReceipt{
+        if(!self.Ok){return new Transport.VisibilityReceipt{Ok:false,Error:"LiftedSnapshotInvalid",Visible:false,RayWorkBound:0};}
+        // Endpoint outside this finite composed authority is unknown and
+        // refuses through the sole checked point visibility kernel. No sky
+        // escape API is admitted for a clipped cross-level snapshot.
+        return Transport.PointVisibility(self.Volume,x,y,z,px,py,pz,steps);
+    }
+}
+fn LiftedBad(e:string)->LiftedVisibilitySnapshot{return new LiftedVisibilitySnapshot{Ok:false,Error:e,FineRevision:0,CoarseRevision:0,FineLevel:0,CoarseLevel:0,FineOffsetX:0,FineOffsetY:0,FineOffsetZ:0,FineCells:0,LiftedCells:0,OriginFineTileX:0,OriginFineTileY:0,OriginFineTileZ:0,Volume:Grid.New(0.0,0.0,0.0,3,3,3,1.0,1)};}
 pub class VisibilityPrepareReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly Reused:bool;readonly CellsBuilt:int32;}
 fn VisibilityPrepareBad(e:string,r:int64)->VisibilityPrepareReceipt{return new VisibilityPrepareReceipt{Ok:false,Error:e,Revision:r,Reused:false,CellsBuilt:0};}
 fn VisibilityStale()->Transport.VisibilityReceipt{return new Transport.VisibilityReceipt{Ok:false,Error:"StaleVisibilitySource",Visible:false,RayWorkBound:0};}
@@ -185,10 +201,34 @@ pub class Cache{
         }
         self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;self.DirRevision=0;self.VisRevision=0;return true;
     }
+    fn MaterialLocal(x:int32,y:int32,z:int32)->int64{return self.At(self.X+((x/8) as int64),self.Y+((y/8) as int64),self.Z+((z/8) as int64),x%8+8*(y%8+8*(z%8)));}
+    // Detached bounded 2:1 occupancy composition. Fine overrides exactly
+    // its aligned covered region; each remaining coarse voxel represents
+    // eight fine cells (piecewise-constant occupancy, not geometry parity).
+    // Owner coordinates are explicit caller-coherent adjacent lattice levels.
+    pub fn BuildLiftedVisibility(coarse:Cache,expectedFineRevision:int64,expectedCoarseRevision:int64,fineLevel:int32,coarseLevel:int32,maxCells:int32)->LiftedVisibilitySnapshot{
+        if(self.Token!=0||coarse.Token!=0||!self.Initialized||!coarse.Initialized||self.Revision!=expectedFineRevision||coarse.Revision!=expectedCoarseRevision){return LiftedBad("StaleLiftedScene");}
+        if(fineLevel<0||fineLevel>=30||coarseLevel!=fineLevel+1||!DirectionAnchor(self.X)||!DirectionAnchor(self.Y)||!DirectionAnchor(self.Z)||!DirectionAnchor(coarse.X)||!DirectionAnchor(coarse.Y)||!DirectionAnchor(coarse.Z)){return LiftedBad("LiftedIdentity");}
+        const n=coarse.Side*16;const cells=n*n*n;const fnx=self.Side*8;
+        if(n>32||cells>Transport.MaxReferenceCells||maxCells<cells||maxCells>Transport.MaxReferenceCells){return LiftedBad("LiftedBudget");}
+        // Check containment in absolute fine tile coordinates before any
+        // subtraction to local cells. Both anchors already bounded ±2^54.
+        const ox=2*coarse.X;const oy=2*coarse.Y;const oz=2*coarse.Z;const span=(2*coarse.Side) as int64;const side=self.Side as int64;
+        if(self.X<ox||self.Y<oy||self.Z<oz||self.X+side>ox+span||self.Y+side>oy+span||self.Z+side>oz+span){return LiftedBad("FineOutsideCoarse");}
+        const fx=((self.X-ox)*8) as int32;const fy=((self.Y-oy)*8) as int32;const fz=((self.Z-oz)*8) as int32;
+        const volume=Grid.New(0.0,0.0,0.0,n,n,n,1.0,1);
+        for z in 0..n{for y in 0..n{for x in 0..n{
+            var material:int64=0;
+            if(x>=fx&&x<fx+fnx&&y>=fy&&y<fy+fnx&&z>=fz&&z<fz+fnx){material=self.MaterialLocal(x-fx,y-fy,z-fz);}
+            else{material=coarse.MaterialLocal(x/2,y/2,z/2);}
+            Assert(Material(material));volume.cells.Set(volume.Index(x,y,z),material);
+        }}}
+        return new LiftedVisibilitySnapshot{Ok:true,Error:"",FineRevision:self.Revision,CoarseRevision:coarse.Revision,FineLevel:fineLevel,CoarseLevel:coarseLevel,FineOffsetX:fx,FineOffsetY:fy,FineOffsetZ:fz,FineCells:fnx*fnx*fnx,LiftedCells:cells,OriginFineTileX:ox,OriginFineTileY:oy,OriginFineTileZ:oz,Volume:volume};
+    }
     fn BuildGeometry(bounces:int32)->Grid.Volume{
         const n=self.Side*8;const volume=Grid.New(0.0,0.0,0.0,n,n,n,1.0,bounces);
         for z in 0..n{for y in 0..n{for x in 0..n{
-            const material=self.At(self.X+((x/8) as int64),self.Y+((y/8) as int64),self.Z+((z/8) as int64),x%8+8*(y%8+8*(z%8)));
+            const material=self.MaterialLocal(x,y,z);
             Assert(Material(material));volume.cells.Set(volume.Index(x,y,z),material);
         }}}
         return volume;
