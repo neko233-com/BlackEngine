@@ -1,0 +1,173 @@
+// Pure owned game render-resource tap and bounded descriptor-only fence ring.
+// The real renderer must independently retain its source until copy enqueue
+// completes and own staging buffers/fences. Never captures the OS desktop.
+import "RenderGraph.wang" as RenderGraph;
+@Version("1")
+const MaxSigned:int64=9223372036854775807;
+pub const SceneFeed:int32=1;
+pub const HudFeed:int32=2;
+pub const OverlayFeed:int32=3;
+pub const NotDue:int32=1;
+pub const Backpressure:int32=2;
+pub const Reserved:int32=3;
+pub const Leased:int32=4;
+
+pub class Tap{
+    readonly Ok:bool;readonly Error:string;readonly Owner:int64;readonly SourceGeneration:int64;
+    readonly FeedKind:int32;readonly PassIndex:int32;readonly Slot:int32;readonly Format:int32;
+    readonly PassName:string;readonly ResourceName:string;
+    readonly Width:int32;readonly Height:int32;readonly Stride:int32;readonly Alignment:int32;readonly Bytes:int64;
+}
+fn BadTap(error:string)->Tap{return new Tap{Ok:false,Error:error,Owner:0,SourceGeneration:0,FeedKind:0,PassIndex:-1,Slot:-1,Format:0,PassName:"",ResourceName:"",Width:0,Height:0,Stride:0,Alignment:0,Bytes:0};}
+// Mark a candidate graph side effect, not a fake output. Failed registration
+// leaves candidate graph invalid; existing active Pipeline is untouched.
+pub fn AddCaptureCopy(g:RenderGraph.Graph,passName:string,resourceName:string)->bool{
+    if(!g.Pass(passName,true)){return false;}
+    const args:List<float64> = List.New();
+    if(!g.Configure(passName,"CaptureCopy",args)){return false;}
+    return g.Read(passName,resourceName);
+}
+pub fn Resolve(plan:RenderGraph.Plan,owner:int64,sourceGeneration:int64,feedKind:int32,passName:string,resourceName:string,rowAlignment:int32,maxFrameBytes:int64)->Tap{
+    if(!plan.ok||plan.order.Len()>128||owner<=0||sourceGeneration<=0||feedKind<1||feedKind>3||
+        !(rowAlignment==1||rowAlignment==64||rowAlignment==256||rowAlignment==512)||maxFrameBytes<4||maxFrameBytes>134217728){return BadTap("InvalidTap");}
+    var selected:int32= -1;
+    for i in 0..plan.order.Len(){if(plan.order.Get(i)==passName){if(selected>=0){return BadTap("AmbiguousPass");}selected=i;}}
+    if(selected<0||plan.Operation(selected)!="CaptureCopy"||plan.Inputs(selected)!=1||plan.Outputs(selected)!=0||plan.ReadName(selected,0)!=resourceName){return BadTap("MissingCapturePass");}
+    const slot=plan.ReadSlot(selected,0);if(slot<0||slot!=plan.Physical(resourceName)){return BadTap("NotOwnedTarget");}
+    const format=plan.Format(slot);var code:int32=0;if(format=="rgba8"){code=1;}else if(format=="srgb8a8"){code=2;}else{return BadTap("UnsupportedFormat");}
+    const w=plan.Width(slot);const h=plan.Height(slot);if(w<1||w>16384||h<1||h>16384){return BadTap("InvalidExtent");}
+    const a=rowAlignment as int64;const stride=(((w as int64)*4+a-1)/a)*a;const size=stride*(h as int64);
+    if(size>maxFrameBytes){return BadTap("FrameBudget");}
+    return new Tap{Ok:true,Error:"",Owner:owner,SourceGeneration:sourceGeneration,FeedKind:feedKind,PassIndex:selected,Slot:slot,Format:code,PassName:passName,ResourceName:resourceName,Width:w,Height:h,Stride:stride as int32,Alignment:rowAlignment,Bytes:size};
+}
+fn Same(a:Tap,b:Tap)->bool{return a.Ok&&b.Ok&&a.Error==""&&b.Error==""&&a.Owner==b.Owner&&a.SourceGeneration==b.SourceGeneration&&a.FeedKind==b.FeedKind&&a.PassIndex==b.PassIndex&&a.Slot==b.Slot&&a.Format==b.Format&&a.PassName==b.PassName&&a.ResourceName==b.ResourceName&&a.Width==b.Width&&a.Height==b.Height&&a.Stride==b.Stride&&a.Alignment==b.Alignment&&a.Bytes==b.Bytes;}
+pub class Frame{
+    readonly Ok:bool;readonly Error:string;readonly Status:int32;readonly Owner:int64;
+    readonly SessionGeneration:int64;readonly SourceGeneration:int64;readonly FeedKind:int32;
+    readonly Slot:int32;readonly Ticket:int64;readonly Fence:int64;readonly Sequence:int64;
+    readonly CaptureUs:int64;readonly PtsUs:int64;readonly DurationUs:int64;
+    readonly Width:int32;readonly Height:int32;readonly Stride:int32;readonly ByteCount:int64;
+}
+fn BadFrame(status:int32,error:string)->Frame{return new Frame{Ok:false,Error:error,Status:status,Owner:0,SessionGeneration:0,SourceGeneration:0,FeedKind:0,Slot:-1,Ticket:0,Fence:0,Sequence:0,CaptureUs:0,PtsUs:0,DurationUs:0,Width:0,Height:0,Stride:0,ByteCount:0};}
+fn Boundary(index:int64,unit:int64,numerator:int64)->int64{
+    if(index<0){return -1;}
+    const q=index/numerator;const r=index%numerator;
+    if(q>MaxSigned/unit){return -1;}
+    const a=q*unit;const b=(r*unit)/numerator;
+    if(a>MaxSigned-b){return -1;}return a+b;
+}
+// row fields: phase 0 free/1 reserved/2 pending/3 ready/4 failed/5 leased,
+// ticket, sequence, capture us, PTS us, duration us, positive actual fence.
+pub class Session{
+    private StateId:int32;private Generation:int64;private Owner:int64;private SourceGeneration:int64;private Feed:int32;
+    private PassIndex:int32;private TargetSlot:int32;private Format:int32;private PassName:string;private ResourceName:string;
+    private W:int32;private H:int32;private Stride:int32;private Alignment:int32;private FrameBytes:int64;private Capacity:int32;
+    private StartUs:int64;private Unit:int64;private Numerator:int64;private LastCapture:int64;private LastIndex:int64;
+    private Serial:int64;private LastFence:int64;private CadenceSkipped:int64;private Dropped:int64;private Failed:int64;
+    private SubmittedCount:int64;private CompletedCount:int64;private ReleasedCount:int64;
+    private Rows:List<int64>;private Free:List<int32>;private Order:List<int32>;
+    private FreeHead:int32;private FreeTail:int32;private FreeCount:int32;private OrderHead:int32;private OrderTail:int32;private OrderCount:int32;
+    pub fn State()->int32{return self.StateId;}
+    pub fn AvailableSlots()->int32{return self.FreeCount;}
+    pub fn DroppedFrames()->int64{return self.Dropped;}
+    pub fn SkippedByCadence()->int64{return self.CadenceSkipped;}
+    pub fn FailedFrames()->int64{return self.Failed;}
+    pub fn SubmittedFrames()->int64{return self.SubmittedCount;}
+    pub fn CompletedFrames()->int64{return self.CompletedCount;}
+    pub fn ReleasedFrames()->int64{return self.ReleasedCount;}
+    fn Target(t:Tap)->bool{
+        return t.Ok&&t.Error==""&&t.Owner==self.Owner&&t.SourceGeneration==self.SourceGeneration&&t.FeedKind==self.Feed&&t.PassIndex==self.PassIndex&&t.Slot==self.TargetSlot&&t.Format==self.Format&&t.PassName==self.PassName&&t.ResourceName==self.ResourceName&&t.Width==self.W&&t.Height==self.H&&t.Stride==self.Stride&&t.Alignment==self.Alignment&&t.Bytes==self.FrameBytes;
+    }
+    fn Row(slot:int32,field:int32)->int64{return self.Rows.Get(slot*7+field);}
+    fn Put(slot:int32,field:int32,value:int64){self.Rows.Set(slot*7+field,value);}
+    fn Receipt(slot:int32,status:int32)->Frame{
+        return new Frame{Ok:true,Error:"",Status:status,Owner:self.Owner,SessionGeneration:self.Generation,SourceGeneration:self.SourceGeneration,FeedKind:self.Feed,
+            Slot:slot,Ticket:self.Row(slot,1),Fence:self.Row(slot,6),Sequence:self.Row(slot,2),CaptureUs:self.Row(slot,3),PtsUs:self.Row(slot,4),DurationUs:self.Row(slot,5),
+            Width:self.W,Height:self.H,Stride:self.Stride,ByteCount:self.FrameBytes};
+    }
+    fn Match(r:Frame,phase:int64,status:int32)->bool{
+        if(!r.Ok||r.Error!=""||r.Status!=status||r.Owner!=self.Owner||r.SessionGeneration!=self.Generation||r.SourceGeneration!=self.SourceGeneration||r.FeedKind!=self.Feed||r.Slot<0||r.Slot>=self.Capacity||r.Width!=self.W||r.Height!=self.H||r.Stride!=self.Stride||r.ByteCount!=self.FrameBytes){return false;}
+        const i=r.Slot;return r.Ticket>0&&self.Row(i,0)==phase&&self.Row(i,1)==r.Ticket&&self.Row(i,2)==r.Sequence&&self.Row(i,3)==r.CaptureUs&&self.Row(i,4)==r.PtsUs&&self.Row(i,5)==r.DurationUs;
+    }
+    fn ReleaseSlot(slot:int32){
+        for i in 0..7{self.Put(slot,i,0);}
+        self.Free.Set(self.FreeTail,slot);self.FreeTail=(self.FreeTail+1)%self.Capacity;self.FreeCount+=1;
+    }
+    fn PopOrder()->int32{
+        const slot=self.Order.Get(self.OrderHead);self.OrderHead=(self.OrderHead+1)%self.Capacity;self.OrderCount-=1;return slot;
+    }
+    fn RetireFailures(){
+        // Only terminal failed/aborted head rows, amortized O(1).
+        while(self.OrderCount>0){
+            const slot=self.Order.Get(self.OrderHead);if(self.Row(slot,0)!=4){break;}
+            const retired=self.PopOrder();self.ReleaseSlot(retired);
+        }
+    }
+    pub fn Reserve(target:Tap,sessionGeneration:int64,captureUs:int64)->Frame{
+        if(self.StateId!=1||sessionGeneration!=self.Generation||!self.Target(target)||captureUs<self.StartUs||captureUs<self.LastCapture){return BadFrame(0,"StaleOrInvalidTarget");}
+        const delta=captureUs-self.StartUs;const q=delta/self.Unit;const r=delta%self.Unit;
+        // Numerator≤240*denominator, unit=1e6*denominator; full signed
+        // relative epoch remains safe under exact quotient decomposition.
+        const index=q*self.Numerator+(r*self.Numerator)/self.Unit;
+        if(index<=self.LastIndex){self.LastCapture=captureUs;return BadFrame(NotDue,"NotDue");}
+        const pts=Boundary(index,self.Unit,self.Numerator);const end=Boundary(index+1,self.Unit,self.Numerator);
+        if(pts<0||end<=pts||self.Serial==MaxSigned){return BadFrame(0,"ClockCapacity");}
+        const gap=index-self.LastIndex-1;self.CadenceSkipped+=gap;self.LastIndex=index;self.LastCapture=captureUs;
+        self.RetireFailures();
+        if(self.FreeCount==0){self.Dropped+=1;return BadFrame(Backpressure,"DropNewest");}
+        const slot=self.Free.Get(self.FreeHead);self.FreeHead=(self.FreeHead+1)%self.Capacity;self.FreeCount-=1;self.Serial+=1;
+        self.Put(slot,0,1);self.Put(slot,1,self.Serial);self.Put(slot,2,index+1);self.Put(slot,3,captureUs);self.Put(slot,4,pts);self.Put(slot,5,end-pts);self.Put(slot,6,0);
+        self.Order.Set(self.OrderTail,slot);self.OrderTail=(self.OrderTail+1)%self.Capacity;self.OrderCount+=1;
+        return self.Receipt(slot,Reserved);
+    }
+    // No actual transfer occurs here. A real provider must enqueue copy and
+    // retain the exact target until its command fence, then report receipt.
+    pub fn Submitted(r:Frame,fence:int64)->bool{
+        if(self.StateId!=1||!self.Match(r,1,Reserved)||r.Fence!=0||fence<=self.LastFence){return false;}
+        self.LastFence=fence;self.Put(r.Slot,6,fence);self.Put(r.Slot,0,2);self.SubmittedCount+=1;return true;
+    }
+    pub fn AbortReserved(r:Frame)->bool{
+        if(!self.Match(r,1,Reserved)||r.Fence!=0){return false;}
+        self.Put(r.Slot,0,4);self.Failed+=1;self.RetireFailures();return true;
+    }
+    // This receipt models true provider terminal status, not a fence query
+    // by Wang. Pending work cannot be cancelled/freed by a guessed boolean.
+    pub fn Terminal(r:Frame,fence:int64,success:bool,bytes:int64)->bool{
+        if(!self.Match(r,2,Reserved)||r.Fence!=0||fence<=0||fence!=self.Row(r.Slot,6)||success&&bytes!=self.FrameBytes||!success&&bytes!=0){return false;}
+        if(success){self.Put(r.Slot,0,3);self.CompletedCount+=1;}else{self.Put(r.Slot,0,4);self.Failed+=1;}
+        self.RetireFailures();return true;
+    }
+    pub fn Acquire(owner:int64,sessionGeneration:int64)->Frame{
+        if(owner!=self.Owner||sessionGeneration!=self.Generation||(self.StateId!=1&&self.StateId!=2)){return BadFrame(0,"StaleSession");}
+        self.RetireFailures();if(self.OrderCount==0){return BadFrame(NotDue,"NoReadyFrame");}
+        const slot=self.Order.Get(self.OrderHead);if(self.Row(slot,0)!=3){return BadFrame(NotDue,"EarlierFencePending");}
+        const retired=self.PopOrder();self.Put(retired,0,5);return self.Receipt(retired,Leased);
+    }
+    pub fn Release(r:Frame)->bool{
+        if(!self.Match(r,5,Leased)||r.Fence<=0||r.Fence!=self.Row(r.Slot,6)){return false;}
+        self.ReleaseSlot(r.Slot);self.ReleasedCount+=1;return true;
+    }
+    pub fn Stop(owner:int64,sessionGeneration:int64)->bool{
+        if(self.StateId!=1||owner!=self.Owner||sessionGeneration!=self.Generation){return false;}
+        self.StateId=2;self.RetireFailures();return true;
+    }
+    pub fn Close(owner:int64,sessionGeneration:int64)->bool{
+        if(self.StateId!=2||owner!=self.Owner||sessionGeneration!=self.Generation){return false;}
+        self.RetireFailures();if(self.FreeCount!=self.Capacity||self.OrderCount!=0){return false;}
+        self.StateId=3;return true;
+    }
+}
+pub fn Open(plan:RenderGraph.Plan,tap:Tap,sessionGeneration:int64,startUs:int64,fpsNumerator:int32,fpsDenominator:int32,slots:int32,maxStagingBytes:int64)->Session{
+    var state:int32=0;var count:int32=0;var unit:int64=0;var num:int64=0;
+    const verified=Resolve(plan,tap.Owner,tap.SourceGeneration,tap.FeedKind,tap.PassName,tap.ResourceName,tap.Alignment,tap.Bytes);
+    if(Same(tap,verified)&&tap.Owner>0&&tap.SourceGeneration>0&&tap.FeedKind>=1&&tap.FeedKind<=3&&tap.PassIndex>=0&&tap.Slot>=0&&tap.Format>=1&&tap.Format<=2&&
+        tap.Width>=1&&tap.Width<=16384&&tap.Height>=1&&tap.Height<=16384&&tap.Stride>=tap.Width*4&&tap.Stride<=66048&&tap.Bytes==(tap.Stride as int64)*(tap.Height as int64)&&tap.Bytes<=134217728&&
+        sessionGeneration>0&&startUs>=0&&fpsNumerator>=1&&fpsDenominator>=1&&fpsDenominator<=1001&&fpsNumerator<=fpsDenominator*240&&slots>=2&&slots<=8&&maxStagingBytes>=1&&maxStagingBytes<=268435456){
+        if(tap.Bytes<=maxStagingBytes/(slots as int64)){state=1;count=slots;unit=1000000*(fpsDenominator as int64);num=fpsNumerator as int64;}
+    }
+    const rows:List<int64> = List.New();const free:List<int32> = List.New();const order:List<int32> = List.New();
+    for i in 0..count{free.Push(i);order.Push(0);for j in 0..7{rows.Push(0);}}
+    return new Session{StateId:state,Generation:sessionGeneration,Owner:tap.Owner,SourceGeneration:tap.SourceGeneration,Feed:tap.FeedKind,PassIndex:tap.PassIndex,TargetSlot:tap.Slot,Format:tap.Format,PassName:tap.PassName,ResourceName:tap.ResourceName,
+        W:tap.Width,H:tap.Height,Stride:tap.Stride,Alignment:tap.Alignment,FrameBytes:tap.Bytes,Capacity:count,StartUs:startUs,Unit:unit,Numerator:num,LastCapture:startUs,LastIndex:-1,Serial:0,LastFence:0,CadenceSkipped:0,Dropped:0,Failed:0,
+        SubmittedCount:0,CompletedCount:0,ReleasedCount:0,Rows:rows,Free:free,Order:order,FreeHead:0,FreeTail:0,FreeCount:count,OrderHead:0,OrderTail:0,OrderCount:0};
+}

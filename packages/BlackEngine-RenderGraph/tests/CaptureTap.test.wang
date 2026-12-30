@@ -1,0 +1,83 @@
+import "../src/RenderGraph.wang" as Graph;
+import "../src/CaptureTap.wang" as Capture;
+@Version("1")
+fn ActualGraph()->Graph.Plan{
+    const g=Graph.New();Assert(g.Import("camera","rgba8",16,8));
+    Assert(g.Target("scene","rgba8",16,8));Assert(g.Target("hud","srgb8a8",16,8));Assert(g.Target("debug","rgba8",16,8));
+    Assert(g.Pass("opaque",false));Assert(g.Read("opaque","camera"));Assert(g.Write("opaque","scene"));
+    Assert(g.Pass("ui",false));Assert(g.Read("ui","scene"));Assert(g.Write("ui","hud"));
+    Assert(g.Pass("debugProduce",false));Assert(g.Write("debugProduce","debug"));
+    Assert(g.Export("hud"));
+    Assert(Capture.AddCaptureCopy(g,"recordScene","scene"));Assert(Capture.AddCaptureCopy(g,"recordHud","hud"));Assert(Capture.AddCaptureCopy(g,"recordDebug","debug"));
+    return Graph.Compile(g,4096);
+}
+// Actual compiled Plan.Execute witness: each physical slot tracks the
+// current immutable resource version. A capture read after alias reuse
+// would observe a different name and fail; no fake provider fence minted.
+class CaptureRenderMock implements Graph.Renderer {
+    Tags:List<string>;Seen:string;Acquired:int32;Released:int32;
+    fn Acquire(slot:int32,format:string,w:int32,h:int32)->bool{
+        AssertEq(slot,self.Acquired);AssertEq(w,16);AssertEq(h,8);self.Tags.Push("");self.Acquired+=1;return true;
+    }
+    fn Pass(plan:Graph.Plan,index:int32)->bool{
+        for i in 0..plan.Inputs(index){const slot=plan.ReadSlot(index,i);if(slot>=0){AssertEq(self.Tags.Get(slot),plan.ReadName(index,i));}}
+        if(plan.Operation(index)=="CaptureCopy"){
+            AssertEq(plan.Inputs(index),1);AssertEq(plan.Outputs(index),0);self.Seen+=plan.ReadName(index,0)+":";
+        }else{for i in 0..plan.Outputs(index){self.Tags.Set(plan.WriteSlot(index,i),plan.WriteName(index,i));}}
+        return true;
+    }
+    fn Release(slot:int32){Assert(slot>=0&&slot<self.Acquired);self.Released+=1;}
+}
+@Test
+fn ActualNamedTapSideEffectAndExactOwner(){
+    const p=ActualGraph();Assert(p.ok);
+    const host=new CaptureRenderMock{Tags:List.New(),Seen:"",Acquired:0,Released:0};Assert(p.Execute(host));
+    AssertEq(host.Acquired,p.slotCount);AssertEq(host.Released,p.slotCount);Assert(host.Seen.Contains("scene:")&&host.Seen.Contains("hud:")&&host.Seen.Contains("debug:"));
+    const scene=Capture.Resolve(p,17,3,Capture.SceneFeed,"recordScene","scene",256,2048);Assert(scene.Ok);
+    const hud=Capture.Resolve(p,17,3,Capture.HudFeed,"recordHud","hud",256,2048);Assert(hud.Ok);
+    const debug=Capture.Resolve(p,17,3,Capture.OverlayFeed,"recordDebug","debug",256,2048);Assert(debug.Ok);
+    AssertEq(scene.Slot,p.Physical("scene"));AssertEq(hud.Slot,p.Physical("hud"));Assert(p.Physical("debug")>=0);
+    AssertEq(scene.Width,16);AssertEq(scene.Height,8);AssertEq(scene.Stride,256);AssertEq(scene.Bytes,2048);
+    AssertEq(scene.Format,1);AssertEq(hud.Format,2);
+    Assert(!Capture.Resolve(p,17,3,Capture.SceneFeed,"recordScene","hud",256,2048).Ok);
+    Assert(!Capture.Resolve(p,17,3,Capture.SceneFeed,"opaque","scene",256,2048).Ok);
+    Assert(!Capture.Resolve(p,17,3,Capture.SceneFeed,"recordScene","scene",256,2047).Ok);
+    const forged=new Capture.Tap{Ok:true,Error:"",Owner:scene.Owner,SourceGeneration:scene.SourceGeneration,FeedKind:scene.FeedKind,PassIndex:scene.PassIndex,Slot:scene.Slot+1,Format:scene.Format,PassName:scene.PassName,ResourceName:scene.ResourceName,Width:scene.Width,Height:scene.Height,Stride:scene.Stride,Alignment:scene.Alignment,Bytes:scene.Bytes};
+    AssertEq(Capture.Open(p,forged,5,0,30,1,2,4096).State(),0);
+    AssertEq(Capture.Open(p,scene,5,0,30,1,2,4095).State(),0);
+    const g=Graph.New();Assert(g.Import("otherOwner","rgba8",16,8));Assert(Capture.AddCaptureCopy(g,"copy","otherOwner"));
+    const outside=Graph.Compile(g,4096);Assert(outside.ok);Assert(!Capture.Resolve(outside,17,3,1,"copy","otherOwner",1,512).Ok);
+}
+@Test
+fn RationalCadenceOrderedFenceAndDropNewest(){
+    const p=ActualGraph();const tap=Capture.Resolve(p,17,3,1,"recordScene","scene",256,2048);Assert(tap.Ok);
+    const s=Capture.Open(p,tap,5,1000,30000,1001,2,4096);AssertEq(s.State(),1);AssertEq(s.AvailableSlots(),2);
+    const foreign=Capture.Resolve(p,18,3,1,"recordScene","scene",256,2048);Assert(!s.Reserve(foreign,5,1000).Ok);Assert(!s.Reserve(tap,6,1000).Ok);
+    const r1=s.Reserve(tap,5,1000);Assert(r1.Ok&&r1.Status==Capture.Reserved&&r1.Sequence==1&&r1.CaptureUs==1000&&r1.PtsUs==0&&r1.DurationUs==33366);
+    AssertEq(s.Reserve(tap,5,34366).Status,Capture.NotDue);
+    const r2=s.Reserve(tap,5,34367);Assert(r2.Ok&&r2.Sequence==2&&r2.PtsUs==33366&&r2.DurationUs==33367&&r2.Slot!=r1.Slot);
+    Assert(s.Submitted(r1,10));Assert(!s.Submitted(r2,10));Assert(s.Submitted(r2,11));Assert(!s.AbortReserved(r1));
+    Assert(!s.Terminal(r2,10,true,2048));Assert(!s.Terminal(r2,11,true,2047));Assert(s.Terminal(r2,11,true,2048));
+    AssertEq(s.Acquire(17,5).Error,"EarlierFencePending");
+    const dropped=s.Reserve(tap,5,67734);Assert(!dropped.Ok&&dropped.Status==Capture.Backpressure);AssertEq(s.DroppedFrames(),1);AssertEq(s.AvailableSlots(),0);
+    Assert(s.Terminal(r1,10,true,2048));Assert(!s.Terminal(r1,10,true,2048));Assert(!s.Acquire(18,5).Ok);
+    const l1=s.Acquire(17,5);const l2=s.Acquire(17,5);
+    Assert(l1.Ok&&l2.Ok&&l1.Sequence==1&&l2.Sequence==2&&l1.Fence==10&&l2.Fence==11);
+    Assert(s.Release(l1));Assert(!s.Release(l1));AssertEq(s.AvailableSlots(),1);
+    const next=s.Reserve(tap,5,101100);Assert(next.Ok&&next.Sequence==4&&next.PtsUs==100100&&next.CaptureUs==101100);
+    Assert(s.Submitted(next,12));Assert(s.Stop(17,5));Assert(!s.Close(17,5));Assert(!s.Reserve(tap,5,200000).Ok);
+    Assert(s.Terminal(next,12,true,2048));const l4=s.Acquire(17,5);Assert(l4.Ok&&l4.Sequence==4);Assert(!s.Close(17,5));
+    Assert(s.Release(l2));Assert(s.Release(l4));Assert(s.Close(17,5));AssertEq(s.State(),3);AssertEq(s.SubmittedFrames(),3);AssertEq(s.CompletedFrames(),3);AssertEq(s.ReleasedFrames(),3);
+}
+@Test
+fn TerminalFailureAbortAndLargeClock(){
+    const p=ActualGraph();const tap=Capture.Resolve(p,7,9,1,"recordScene","scene",1,512);
+    const s=Capture.Open(p,tap,2,0,60,1,2,1024);AssertEq(s.State(),1);
+    Assert(!s.Reserve(tap,2,9223372036854775807).Ok);AssertEq(s.AvailableSlots(),2);
+    const a=s.Reserve(tap,2,0);const b=s.Reserve(tap,2,16667);Assert(a.Ok&&b.Ok);
+    Assert(s.Submitted(a,1));Assert(s.AbortReserved(b));AssertEq(s.FailedFrames(),1);AssertEq(s.AvailableSlots(),0);
+    Assert(!s.Terminal(a,1,false,1));Assert(s.Terminal(a,1,false,0));AssertEq(s.AvailableSlots(),2);AssertEq(s.FailedFrames(),2);
+    const jumped=s.Reserve(tap,2,100000);Assert(jumped.Ok&&jumped.Sequence==7&&jumped.PtsUs==100000&&s.SkippedByCadence()==4);
+    Assert(!s.Reserve(tap,2,99999).Ok);Assert(s.Stop(7,2));Assert(!s.Submitted(jumped,2));
+    Assert(!s.Close(7,2));Assert(s.AbortReserved(jumped));Assert(s.Close(7,2));AssertEq(s.FailedFrames(),3);
+}
