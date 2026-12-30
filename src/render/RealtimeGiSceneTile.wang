@@ -48,6 +48,12 @@ pub class Builder{
     pub fn StageEnteringCrossing(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
         return self.StageMode(cache,token,x,y,z,scene,maxTriangles,maxSamples,true);
     }
+    pub fn StageDirtyIndexed(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,index:SceneBridge.SceneIndex,indexRevision:int64,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        if(!cache.CanStageDirty(token,x,y,z)){return Refused("StaleOrNonDirtyTile",cache.PublishedRevision());}
+        const result=index.BakeTile(self.Stage,indexRevision,x,y,z,maxTriangles,maxSamples);if(!result.Ok){return Refused(result.Error,cache.PublishedRevision());}self.CopyPayload();
+        if(!cache.StageDirtyTile(token,x,y,z,self.Payload)){return Refused("TileStageRejected",cache.PublishedRevision());}
+        return new BuildReceipt{Ok:true,Error:"",CacheRevision:cache.PublishedRevision(),Triangles:result.Triangles,Samples:result.SampleBound};
+    }
     fn StageMode(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->BuildReceipt{
         if(!cache.CanStageTile(token,x,y,z)){return Refused("StaleOrNonEnteringTile",cache.PublishedRevision());}
         // Light authority is an independent cache snapshot. Refuse rather
@@ -75,3 +81,68 @@ pub class Builder{
     }
 }
 pub fn Create()->Builder{return new Builder{Stage:Grid.New(0.0,0.0,0.0,8,8,8,1.0,1),Payload:Bytes.New(Tiles.TileBytes)};}
+
+// Fixed currently covered lattice owner. It never exposes the mutable cache,
+// builder or previous SceneIndex; callers cannot substitute a forged prior
+// snapshot. A future camera-moving coordinator can use the same cache planner.
+pub class IndexedReceipt{readonly Ok:bool;readonly Error:string;readonly CacheRevision:int64;readonly SourceRevision:int64;readonly DirtyTiles:int32;readonly Triangles:int32;readonly SampleBound:int64;}
+fn IndexedResult(ok:bool,e:string,c:int64,s:int64,d:int32,t:int32,w:int64)->IndexedReceipt{return new IndexedReceipt{Ok:ok,Error:e,CacheRevision:c,SourceRevision:s,DirtyTiles:d,Triangles:t,SampleBound:w};}
+class DirtyPlan{readonly Ok:bool;readonly Error:string;readonly Tiles:List<int32>;readonly Triangles:int32;readonly Samples:int64;}
+fn PlanBad(e:string)->DirtyPlan{return new DirtyPlan{Ok:false,Error:e,Tiles:List.New(),Triangles:0,Samples:0};}
+pub class IndexedOwner{
+    private Cache:Tiles.Cache;private Builder:Builder;private Previous:SceneBridge.SceneIndex;private Side:int32;private SourceRevision:int64;private X:int64;private Y:int64;private Z:int64;
+    pub fn Ready()->bool{return self.Cache.Ready();}
+    pub fn PublishedRevision()->int64{return self.Cache.PublishedRevision();}
+    pub fn PublishedSourceRevision()->int64{return self.SourceRevision;}
+    pub fn At(x:int64,y:int64,z:int64,cell:int32)->int64{return self.Cache.At(x,y,z,cell);}
+    fn Fail(e:string)->IndexedReceipt{return IndexedResult(false,e,self.Cache.PublishedRevision(),self.SourceRevision,0,0,0);}
+    fn Plan(next:SceneBridge.SceneIndex,revision:int64,x:int64,y:int64,z:int64,maxDirty:int32,maxTriangles:int32,maxSamples:int64,initial:bool)->DirtyPlan{
+        const side=self.Side;const count=side*side*side;const dirty:List<int32> = List.New();var work:int64=0;var triangles:int32=0;
+        if(maxDirty<0||maxDirty>count||maxTriangles<1||maxTriangles>SceneBridge.MaxStageTriangles||maxSamples<1||maxSamples>SceneBridge.MaxStageSamples){return PlanBad("InvalidBudget");}
+        for i in 0..count{const xx=x+(i%side as int64);const yy=y+((i/side)%side as int64);const zz=z+(i/(side*side) as int64);
+            const t=next.TileCount(revision,xx,yy,zz);if(t<0){return PlanBad("IndexCoverage");}
+            if(!initial){if(self.Previous.TileCount(self.SourceRevision,xx,yy,zz)<0){return PlanBad("IndexCoverage");}if(next.SameTile(self.Previous,revision,self.SourceRevision,xx,yy,zz)){continue;}}
+            if(dirty.Len()>=maxDirty){return PlanBad("DirtyBudget");}const w=next.TileSamples(revision,xx,yy,zz);
+            if(w<0||w>maxSamples-work||t>maxTriangles-triangles){return PlanBad("DirtyWorkBudget");}
+            dirty.Push(i);triangles+=t;work+=w;
+        }
+        return new DirtyPlan{Ok:true,Error:"",Tiles:dirty,Triangles:triangles,Samples:work};
+    }
+    pub fn Initialize(sc:SceneData.Scene,sourceRevision:int64,x:int64,y:int64,z:int64,maxTriangles:int32,maxReferences:int32,maxSamples:int64)->IndexedReceipt{
+        if(!self.Ready()||self.SourceRevision!=0||self.Cache.PublishedRevision()!=0||sourceRevision<=0){return self.Fail("IndexOwnerState");}
+        const side=self.Side;const next=SceneBridge.BuildIndex(sc,sourceRevision,x,y,z,side,side,side,maxTriangles,maxReferences);if(!next.Ready()){return self.Fail(next.Error());}
+        const plan=self.Plan(next,sourceRevision,x,y,z,side*side*side,maxTriangles,maxSamples,true);if(!plan.Ok){return self.Fail(plan.Error);}
+        // Index anchor bound guarantees exact signed64 center arithmetic.
+        const stage=self.Cache.Begin((x+(side/2 as int64))*8,(y+(side/2 as int64))*8,(z+(side/2 as int64))*8,0,side*side*side);
+        if(!stage.Ok){return self.Fail(stage.Error);}if(stage.Token<=0||stage.Entering!=plan.Tiles.Len()){if(stage.Token>0){Assert(self.Cache.Abort(stage.Token));}return self.Fail("IndexStageMismatch");}
+        for j in 0..plan.Tiles.Len(){const i=plan.Tiles.Get(j);const xx=x+(i%side as int64);const yy=y+((i/side)%side as int64);const zz=z+(i/(side*side) as int64);
+            const r=self.Builder.StageEnteringIndexed(self.Cache,stage.Token,xx,yy,zz,next,sourceRevision,maxTriangles,maxSamples);if(!r.Ok){Assert(self.Cache.Abort(stage.Token));return self.Fail(r.Error);}
+        }
+        if(!self.Cache.Commit(stage.Token)){Assert(self.Cache.Abort(stage.Token));return self.Fail("IndexCommit");}
+        self.Previous=next;self.SourceRevision=sourceRevision;self.X=x;self.Y=y;self.Z=z;
+        return IndexedResult(true,"",self.Cache.PublishedRevision(),self.SourceRevision,plan.Tiles.Len(),plan.Triangles,plan.Samples);
+    }
+    pub fn Refresh(sc:SceneData.Scene,expectedCacheRevision:int64,sourceRevision:int64,maxTriangles:int32,maxReferences:int32,maxSamples:int64,maxDirty:int32)->IndexedReceipt{
+        if(!self.Ready()||self.SourceRevision<=0||sourceRevision<=self.SourceRevision||expectedCacheRevision!=self.Cache.PublishedRevision()){return self.Fail("StaleIndexedOwner");}
+        const side=self.Side;const next=SceneBridge.BuildIndex(sc,sourceRevision,self.X,self.Y,self.Z,side,side,side,maxTriangles,maxReferences);if(!next.Ready()){return self.Fail(next.Error());}
+        const plan=self.Plan(next,sourceRevision,self.X,self.Y,self.Z,maxDirty,maxTriangles,maxSamples,false);if(!plan.Ok){return self.Fail(plan.Error);}
+        if(plan.Tiles.Len()>0){const stage=self.Cache.BeginDirty(expectedCacheRevision,plan.Tiles.Len());if(!stage.Ok){return self.Fail(stage.Error);}
+            for j in 0..plan.Tiles.Len(){const i=plan.Tiles.Get(j);const xx=self.X+(i%side as int64);const yy=self.Y+((i/side)%side as int64);const zz=self.Z+(i/(side*side) as int64);
+                const r=self.Builder.StageDirtyIndexed(self.Cache,stage.Token,xx,yy,zz,next,sourceRevision,maxTriangles,maxSamples);if(!r.Ok){Assert(self.Cache.Abort(stage.Token));return self.Fail(r.Error);}
+            }
+            if(!self.Cache.CommitDirty(stage.Token)){Assert(self.Cache.Abort(stage.Token));return self.Fail("IndexCommit");}
+        }
+        // On identical raster payload the private material revision may stay
+        // unchanged; the exact new source snapshot/revision still becomes
+        // the next dirty comparison authority. No source alias is retained.
+        self.Previous=next;self.SourceRevision=sourceRevision;
+        return IndexedResult(true,"",self.Cache.PublishedRevision(),self.SourceRevision,plan.Tiles.Len(),plan.Triangles,plan.Samples);
+    }
+    pub fn ReplaceLights(expectedRevision:int64,lights:List<Tiles.LightSpec>,sr:int64,sg:int64,sb:int64)->bool{return self.Cache.ReplaceLights(expectedRevision,lights,sr,sg,sb);}
+    pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->Tiles.PacketReceipt{return self.Cache.PublishPacket(expectedRevision,steps,bounces,maxWork,maxBytes);}
+    pub fn CopyPacket(expectedRevision:int64,maxBytes:int32)->bytes{return self.Cache.CopyPacket(expectedRevision,maxBytes);}
+}
+pub fn CreateIndexedOwner(side:int32)->IndexedOwner{
+    var validSide:int32=0;if(side>=2&&side<=4){validSide=side;}
+    return new IndexedOwner{Cache:Tiles.Create(validSide,validSide*validSide*validSide),Builder:Create(),Previous:SceneBridge.EmptyIndex(),Side:validSide,SourceRevision:0,X:0,Y:0,Z:0};
+}

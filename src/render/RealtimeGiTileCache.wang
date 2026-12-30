@@ -42,7 +42,7 @@ pub class Cache{
     private Valid:bool;private Side:int32;private Budget:int32;private Planner:Clip.Tracker;
     private Active:bytes;private Scratch:bytes;private Mark:List<int32>;
     private X:int64;private Y:int64;private Z:int64;private Initialized:bool;private Revision:int64;
-    private Token:int64;private Serial:int64;private Entering:int32;private Staged:int32;
+    private Token:int64;private Serial:int64;private Entering:int32;private Staged:int32;private StageKind:int32;
     private Cx:int64;private Cy:int64;private Cz:int64;private Nx:int64;private Ny:int64;private Nz:int64;
     private LightRevision:int64;private Lights:List<int64>;private LightCount:int32;
     private Sr:int64;private Sg:int64;private Sb:int64;
@@ -68,7 +68,7 @@ pub class Cache{
         if(!p.Changed){return new StageReceipt{Ok:true,Error:"",Token:0,Entering:0,Revision:self.Revision};}
         if(self.Revision==9223372036854775807||self.Serial==9223372036854775807){return StageBad("RevisionCapacity",self.Revision);}
         const delta=p.DeltaAt(0);
-        self.Serial+=1;self.Token=self.Serial;self.Entering=delta.Entering;self.Staged=0;
+        self.Serial+=1;self.Token=self.Serial;self.Entering=delta.Entering;self.Staged=0;self.StageKind=1;
         self.Cx=cameraX;self.Cy=cameraY;self.Cz=cameraZ;self.Nx=delta.NewX;self.Ny=delta.NewY;self.Nz=delta.NewZ;
         for i in 0..self.Mark.Len(){self.Mark.Set(i,-1);}
         return new StageReceipt{Ok:true,Error:"",Token:self.Token,Entering:self.Entering,Revision:self.Revision};
@@ -76,7 +76,7 @@ pub class Cache{
     // Operation-specific read-only admission lets the existing scene baker
     // refuse stale or duplicate work before voxelization.
     pub fn CanStageTile(token:int64,x:int64,y:int64,z:int64)->bool{
-        if(token<=0||token!=self.Token||!self.Future(x,y,z)||self.Current(x,y,z)||self.Staged>=self.Entering){return false;}
+        if(token<=0||token!=self.Token||self.StageKind!=1||!self.Future(x,y,z)||self.Current(x,y,z)||self.Staged>=self.Entering){return false;}
         return self.Mark.Get(self.Slot(x,y,z))== -1;
     }
     pub fn CanReplaceTile(expectedRevision:int64,x:int64,y:int64,z:int64)->bool{
@@ -84,16 +84,18 @@ pub class Cache{
     }
     pub fn StageTile(token:int64,x:int64,y:int64,z:int64,payload:bytes)->bool{
         if(!self.CanStageTile(token,x,y,z)||payload.Len()!=TileBytes){return false;}
-        const slot=self.Slot(x,y,z);
+        return self.StagePayload(self.Slot(x,y,z),payload);
+    }
+    fn StagePayload(slot:int32,payload:bytes)->bool{
         for i in 0..512{if(!Material(U32(payload,i*4))){return false;}}
         const dest=self.Staged*TileBytes;
         for i in 0..TileBytes{self.Scratch[dest+i]=payload[i];}
-        self.Mark.Set(slot,self.Staged);self.Staged+=1;
-        return true;
+        self.Mark.Set(slot,self.Staged);self.Staged+=1;return true;
     }
-    pub fn Abort(token:int64)->bool{if(token<=0||token!=self.Token){return false;}self.Token=0;self.Staged=0;return true;}
+    fn EndStage(){self.Token=0;self.Staged=0;self.StageKind=0;}
+    pub fn Abort(token:int64)->bool{if(token<=0||token!=self.Token){return false;}self.EndStage();return true;}
     pub fn Commit(token:int64)->bool{
-        if(token<=0||token!=self.Token||self.Staged!=self.Entering){return false;}
+        if(token<=0||token!=self.Token||self.StageKind!=1||self.Staged!=self.Entering){return false;}
         // Exact planner recalculates and commits only the owner-staged camera.
         const p=self.Planner.Commit(self.Cx,self.Cy,self.Cz,self.Planner.PublishedRevision(),self.Budget);
         if(!p.Ok||!p.Changed||p.Entering!=self.Entering){return false;}
@@ -101,7 +103,34 @@ pub class Cache{
             const from=self.Mark.Get(slot);
             if(from>=0){for i in 0..TileBytes{self.Active[slot*TileBytes+i]=self.Scratch[from*TileBytes+i];}}
         }
-        self.X=self.Nx;self.Y=self.Ny;self.Z=self.Nz;self.Initialized=true;self.Revision+=1;self.Token=0;self.Staged=0;self.Invalidate();return true;
+        self.X=self.Nx;self.Y=self.Ny;self.Z=self.Nz;self.Initialized=true;self.Revision+=1;self.EndStage();self.Invalidate();return true;
+    }
+    // One exact dirty batch, distinct from a camera transaction. No active
+    // tile or light/packet/directional authority changes before CommitDirty.
+    pub fn BeginDirty(expectedRevision:int64,count:int32)->StageReceipt{
+        if(!self.Valid||!self.Initialized||self.Token!=0){return StageBad("BusyOrInvalid",self.Revision);}
+        if(expectedRevision!=self.Revision){return StageBad("StaleRevision",self.Revision);}
+        if(count<1||count>self.Budget||count>self.TileCount()){return StageBad("InvalidBudget",self.Revision);}
+        if(self.Serial==9223372036854775807){return StageBad("RevisionCapacity",self.Revision);}
+        self.Serial+=1;self.Token=self.Serial;self.StageKind=2;self.Entering=count;self.Staged=0;
+        for i in 0..self.Mark.Len(){self.Mark.Set(i,-1);}
+        return new StageReceipt{Ok:true,Error:"",Token:self.Token,Entering:count,Revision:self.Revision};
+    }
+    pub fn CanStageDirty(token:int64,x:int64,y:int64,z:int64)->bool{
+        if(token<=0||token!=self.Token||self.StageKind!=2||!self.Current(x,y,z)||self.Staged>=self.Entering){return false;}
+        return self.Mark.Get(self.Slot(x,y,z))== -1;
+    }
+    pub fn StageDirtyTile(token:int64,x:int64,y:int64,z:int64,payload:bytes)->bool{
+        if(!self.CanStageDirty(token,x,y,z)||payload.Len()!=TileBytes){return false;}return self.StagePayload(self.Slot(x,y,z),payload);
+    }
+    pub fn CommitDirty(token:int64)->bool{
+        if(token<=0||token!=self.Token||self.StageKind!=2||self.Staged!=self.Entering){return false;}
+        var changed=false;
+        for slot in 0..self.Mark.Len(){const from=self.Mark.Get(slot);if(from>=0){for i in 0..TileBytes{if(self.Active[slot*TileBytes+i]!=self.Scratch[from*TileBytes+i]){changed=true;}}}}
+        if(!changed){self.EndStage();return true;}
+        if(self.Revision==9223372036854775807){return false;}
+        for slot in 0..self.Mark.Len(){const from=self.Mark.Get(slot);if(from>=0){for i in 0..TileBytes{self.Active[slot*TileBytes+i]=self.Scratch[from*TileBytes+i];}}}
+        self.Revision+=1;self.EndStage();self.Invalidate();return true;
     }
     pub fn At(x:int64,y:int64,z:int64,local:int32)->int64{
         if(!self.Current(x,y,z)||local<0||local>=512){return -1;}
@@ -251,7 +280,7 @@ pub fn Create(side:int32,maxEntering:int32)->Cache{
     const marks:List<int32> = List.New();for i in 0..slots{marks.Push(-1);}
     const lights:List<int64> = List.New();for i in 0..160{lights.Push(0);}
     return new Cache{Valid:valid,Side:side,Budget:scratch,Planner:Clip.Create(1,side,slots),Active:Bytes.New(slots*TileBytes),Scratch:Bytes.New(scratch*TileBytes),Mark:marks,
-        X:0,Y:0,Z:0,Initialized:false,Revision:0,Token:0,Serial:0,Entering:0,Staged:0,Cx:0,Cy:0,Cz:0,Nx:0,Ny:0,Nz:0,LightRevision:0,Lights:lights,LightCount:0,Sr:0,Sg:0,Sb:0,
+        X:0,Y:0,Z:0,Initialized:false,Revision:0,Token:0,Serial:0,Entering:0,Staged:0,StageKind:0,Cx:0,Cy:0,Cz:0,Nx:0,Ny:0,Nz:0,LightRevision:0,Lights:lights,LightCount:0,Sr:0,Sg:0,Sb:0,
         DirRevision:0,DirLevel:0,DirGeneration:0,DirGeometry:0,DirLighting:0,DirSteps:0,DirBounces:0,DirTransport:Transport.Create(0,0,0,0),DirVolume:Grid.New(0.0,0.0,0.0,3,3,3,1.0,1),
         PacketRevision:0,PacketSteps:0,PacketBounces:0,PacketWork:0,Cached:Bytes.New(0)};
 }
