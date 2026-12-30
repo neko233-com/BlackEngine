@@ -2,7 +2,30 @@
 
 一个纯 Wang、无外部依赖的单层地下城包。每关有起点、钥匙、门和出口。既可以给种子生成房间与走廊，也可以导入手工编辑的规则图层。两种地图都要通过同一套通关校验才可生成玩家。
 
-## 直接试玩 Midnight Survey
+## Wang 1.0.11 / BlackEngine 0.5.0 迁移阶段
+
+当前已用官方 Wang 1.0.11（Mac ARM64，CWANG=0）实际验证核心纯逻辑。
+包入口和下列两个文件严格所有权检查均为 0 个诊断：
+
+- `tests/Dungeon2D.test.wang`：4 个原有用例。
+- `tests/Generate.test.wang`：2 个原有用例。
+
+两组共 6 个用例在 Source VM、WBC、Native 各全部通过，无跳过、无不支持。
+复现时从包根目录逐个文件运行，不能把旧联测的状态算进本次验收：
+
+```sh
+CWANG=0 wang check . --ownership --json
+CWANG=0 wang test tests/Dungeon2D.test.wang --strict -j 1
+CWANG=0 wang test tests/Generate.test.wang --strict -j 1
+```
+
+同样的两个文件可分别加 `--wbc` 或 `--native` 验证。两个导入别名由官方
+语义重构工具精确迁移为 `Dungeon2D`，生成、寻路、校验及断言逻辑不变。
+Tiled 跨包联测、Atlas 静帧、可见 GUI demo 仍待完整依赖图迁移和实测。
+下列 GUI/demo/旧版测试记录均为历史功能说明，不能视为当前工具链或物理
+设备验收。
+
+## 直接试玩 Midnight Survey（历史入口，当前版本未验证）
 
 [原生 demo](demo/main.wang) 把三个种子 233、808、1441 串成一趟探险，与编辑器共用同一个 wang-gui 稳定版标签和提交。保留引擎仓的原有相对目录。从仓库根目录用 pwsh 7 和已准备的 GUI 缓存运行。默认启动参数 `--smoke` 只走逻辑回放，以下例子显式选择 `--play`。
 
@@ -39,20 +62,20 @@ try {
 
 ```toml
 [dependencies]
-dungeon = { path = "../BlackEngine-Dungeon2D" }
+Dungeon2D = { path = "../BlackEngine-Dungeon2D" }
 ```
 
 ```wang
-import dungeon;
+import Dungeon2D;
 @Version("1")
 
 @Test
 fn WalkToKey(){
-    const settings=dungeon.Defaults();
+    const settings=Dungeon2D.Defaults();
     settings.seed=808;
-    const floor=dungeon.Generate(settings);
+    const floor=Dungeon2D.Generate(settings);
     if (!floor.ok) {Panic(floor.error);}
-    const player=dungeon.Spawn(floor);
+    const player=Dungeon2D.Spawn(floor);
     const path=floor.Path(player.cell,floor.key,player.hasKey);
     var i:int32=1;
     while (i<path.Len()) {
@@ -86,7 +109,7 @@ fn WalkToKey(){
 | --- | --- | --- | --- | --- | --- | --- |
 | 用途 | 墙或空白 | 通道 | 起点 | 钥匙 | 门 | 出口 |
 
-`FromTiles(width:int64,height:int64,gids:List<int32>)` 接受每边 3 到 128 格的行优先矩形，要求外圈封闭。调用时复制数据，成功后不保留源图层引用。手绘层的 `rooms` 为空。实际 [wang-tiled 联测](tests/Tiled.test.wang)用 `dungeon.FromTiles(layer.Width,layer.Height,layer.Data)` 接入。项目需先检查地图方向、有限范围和目标图层，具体可读格式见 [wang-tiled](../wang-tiled/README.md)。
+`FromTiles(width:int64,height:int64,gids:List<int32>)` 接受每边 3 到 128 格的行优先矩形，要求外圈封闭。调用时复制数据，成功后不保留源图层引用。手绘层的 `rooms` 为空。实际 [wang-tiled 联测](tests/Tiled.test.wang)用 `Dungeon2D.FromTiles(layer.Width,layer.Height,layer.Data)` 接入。项目需先检查地图方向、有限范围和目标图层，具体可读格式见 [wang-tiled](../wang-tiled/README.md)。
 
 ### 路径和诊断
 
