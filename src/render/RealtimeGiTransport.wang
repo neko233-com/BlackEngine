@@ -73,10 +73,96 @@ fn PointValue(p:RealtimeGrid.Point,i:int32)->float64{
     if(i==3){return p.r;}if(i==4){return p.g;}if(i==5){return p.b;}
     return p.radius;
 }
+// An immutable incoming-direction boundary snapshot. Face order is +X,-X,
+// +Y,-Y,+Z,-Z; tangential u,v is Y,Z / X,Z / X,Y respectively.
+// Negative sentinels distinguish true exterior sky, explicit dark internal,
+// and incomplete. Nonnegative values are exact packed Q8 directional energy.
+pub const BoundaryExterior:int64= -1;
+pub const BoundaryDark:int64= -2;
+const BoundaryUnset:int64= -3;
+pub const MaxBoundaryFaces:int32=65536;
+const BoundaryCoordinateMax:int64=144115188075855872;
+pub fn CoarseHalf(cell:int64)->int64{
+    // Caller coordinates are checked by the boundary constructor. This
+    // quotient is exact floor division even at signed64 extrema.
+    if(cell<0&&cell%2!=0){return cell/2-1;}return cell/2;
+}
+fn BoundaryValueValid(q:int64)->bool{return q>=BoundaryDark&&q<1152921504606846976;}
+fn BoundedCoordinate(x:int64)->bool{return x>= -BoundaryCoordinateMax&&x<=BoundaryCoordinateMax;}
+pub class BoundarySnapshot {
+    private Valid:bool;private Sealed:bool;private Nx:int32;private Ny:int32;private Nz:int32;
+    private Level:int32;private X:int64;private Y:int64;private Z:int64;
+    private Generation:int64;private Geometry:int64;private Lighting:int64;
+    private Values:List<int64>;private Witness:List<int64>;private Env:List<float64>;
+    pub fn Ready()->bool{return self.Valid;}
+    pub fn IsSealed()->bool{return self.Sealed;}
+    fn Width(face:int32)->int32{if(face<2){return self.Ny;}return self.Nx;}
+    fn Height(face:int32)->int32{if(face<4){return self.Nz;}return self.Ny;}
+    fn Offset(face:int32)->int32{
+        if(face<2){return face*self.Ny*self.Nz;}
+        if(face<4){return 2*self.Ny*self.Nz+(face-2)*self.Nx*self.Nz;}
+        return 2*self.Ny*self.Nz+2*self.Nx*self.Nz+(face-4)*self.Nx*self.Ny;
+    }
+    fn Address(face:int32,u:int32,v:int32)->int32{
+        if(!self.Valid||face<0||face>=6||u<0||u>=self.Width(face)||v<0||v>=self.Height(face)){return -1;}
+        return self.Offset(face)+u+self.Width(face)*v;
+    }
+    pub fn Set(face:int32,u:int32,v:int32,q:int64)->bool{
+        const a=self.Address(face,u,v);
+        if(self.Sealed||a<0||!BoundaryValueValid(q)||self.Values.Get(a)!=BoundaryUnset){return false;}
+        self.Values.Set(a,q);return true;
+    }
+    pub fn FillFace(face:int32,q:int64)->bool{
+        if(!self.Valid||self.Sealed||face<0||face>=6||!BoundaryValueValid(q)){return false;}
+        const begin=self.Offset(face);const count=self.Width(face)*self.Height(face);
+        for i in 0..count{if(self.Values.Get(begin+i)!=BoundaryUnset){return false;}}
+        for i in 0..count{self.Values.Set(begin+i,q);}return true;
+    }
+    fn VolumeShape(v:RealtimeGrid.Volume)->bool{
+        if(!self.Valid||v.nx!=self.Nx||v.ny!=self.Ny||v.nz!=self.Nz||v.count!=0||HasSun(v)||!RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)){return false;}
+        if(!WorldValid(v.x)||!WorldValid(v.y)||!WorldValid(v.z)||!SkyValid(v.skyR)||!SkyValid(v.skyG)||!SkyValid(v.skyB)){return false;}
+        const tiles=Math.Ceil(Math.Sqrt((v.ny as float64)*(v.nz as float64)/(v.nx as float64))) as int32;
+        const width=v.nx*tiles;const height=v.nz*((v.ny+tiles-1)/tiles);
+        return v.tiles==tiles&&v.width==width&&v.height==height&&v.cells.Len()==width*height;
+    }
+    pub fn Seal(v:RealtimeGrid.Volume)->bool{
+        if(self.Sealed||!self.VolumeShape(v)){return false;}
+        for i in 0..self.Values.Len(){if(!BoundaryValueValid(self.Values.Get(i))){return false;}}
+        for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
+            const m=v.At(x,y,z);if(m<0||m>4294967295||(m!=0&&m<16777216)){return false;}
+        }}}
+        for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{self.Witness.Push(v.At(x,y,z));}}}
+        for i in 0..7{self.Env.Push(EnvValue(v,i));}
+        self.Sealed=true;return true;
+    }
+    pub fn Matches(v:RealtimeGrid.Volume,level:int32,x:int64,y:int64,z:int64,generation:int64,geometry:int64,lighting:int64)->bool{
+        if(!self.Sealed||!self.VolumeShape(v)||self.Level!=level||self.X!=x||self.Y!=y||self.Z!=z||self.Generation!=generation||self.Geometry!=geometry||self.Lighting!=lighting){return false;}
+        for i in 0..7{if(self.Env.Get(i)!=EnvValue(v,i)){return false;}}
+        for zz in 0..self.Nz{for yy in 0..self.Ny{for xx in 0..self.Nx{
+            if(self.Witness.Get(xx+self.Nx*(yy+self.Ny*zz))!=v.At(xx,yy,zz)){return false;}
+        }}}
+        return true;
+    }
+    pub fn Incoming(face:int32,x:int32,y:int32,z:int32,sky:int64)->int64{
+        if(!self.Sealed||sky<0||sky>=1152921504606846976){return 0;}
+        var u=x;var v=z;if(face<2){u=y;}else if(face>=4){v=y;}
+        const a=self.Address(face,u,v);if(a<0){return 0;}
+        const q=self.Values.Get(a);if(q==BoundaryExterior){return sky;}if(q<0){return 0;}return q;
+    }
+}
+pub fn CreateBoundary(nx:int32,ny:int32,nz:int32,level:int32,x:int64,y:int64,z:int64,generation:int64,geometry:int64,lighting:int64,maxFaces:int32)->BoundarySnapshot{
+    const dims=nx>=3&&nx<=256&&ny>=3&&ny<=256&&nz>=3&&nz<=256;
+    var faces:int32=0;var cells:int64=0;
+    if(dims){faces=2*(nx*ny+nx*nz+ny*nz);cells=(nx as int64)*(ny as int64)*(nz as int64);}
+    const ok=dims&&cells<=MaxReferenceCells&&level>=0&&level<=30&&BoundedCoordinate(x)&&BoundedCoordinate(y)&&BoundedCoordinate(z)&&generation>0&&geometry>0&&lighting>0&&maxFaces>=1&&maxFaces<=MaxBoundaryFaces&&faces<=maxFaces;
+    const b=new BoundarySnapshot{Valid:ok,Sealed:false,Nx:nx,Ny:ny,Nz:nz,Level:level,X:x,Y:y,Z:z,Generation:generation,Geometry:geometry,Lighting:lighting,Values:List.New(),Witness:List.New(),Env:List.New()};
+    if(ok){for i in 0..faces{b.Values.Push(BoundaryUnset);}}return b;
+}
+
 pub class Transport {
     private Valid:bool; private Nx:int32; private Ny:int32; private Nz:int32; private Cells:int32;
     private A:List<int64>; private B:List<int64>; private C:List<int64>; private Direct:List<int64>;
-    private Active:int32; private Revision:int64;
+    private Active:int32; private Revision:int64; private Exterior:BoundarySnapshot;
     private WitnessValid:bool; private WitnessPass:int32; private WitnessTarget:int32;
     private WitnessSteps:int32; private WitnessCount:int32;
     private WitnessCells:List<int64>; private WitnessEnv:List<float64>; private WitnessPoints:List<float64>;
@@ -204,7 +290,7 @@ pub class Transport {
     // Six exact cardinal directions. A ray samples the air immediately
     // before a hit (not the far side of a surface). A step budget ending
     // in the volume is conservatively dark, never a false sky escape.
-    fn Ray(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dir:int32,steps:int32,previous:int32,sky:int64)->int64{
+    fn Ray(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dir:int32,steps:int32,previous:int32,sky:int64,boundary:BoundarySnapshot)->int64{
         var dx:int32=0;var dy:int32=0;var dz:int32=0;
         if(dir==0){dx=1;}else if(dir==1){dx= -1;}
         else if(dir==2){dy=1;}else if(dir==3){dy= -1;}
@@ -213,7 +299,7 @@ pub class Transport {
         var last=self.Index(x,y,z);
         for step in 0..steps{
             xx+=dx;yy+=dy;zz+=dz;
-            if(!self.Inside(xx,yy,zz)){return sky;}
+            if(!self.Inside(xx,yy,zz)){if(!boundary.Ready()){return sky;}return boundary.Incoming(dir,xx,yy,zz,sky);}
             const m=v.At(xx,yy,zz);
             if(m!=0){
                 var prior:int64=0;
@@ -224,13 +310,13 @@ pub class Transport {
         }
         return 0;
     }
-    fn Bounce(v:RealtimeGrid.Volume,steps:int32,previous:int32,next:int32,sky:int64){
+    fn Bounce(v:RealtimeGrid.Volume,steps:int32,previous:int32,next:int32,sky:int64,boundary:BoundarySnapshot){
         for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
             var q:int64=0;
             if(v.At(x,y,z)==0){
                 var r:int64=0;var g:int64=0;var b:int64=0;
                 for dir in 0..6{
-                    const value=self.Ray(v,x,y,z,dir,steps,previous,sky);
+                    const value=self.Ray(v,x,y,z,dir,steps,previous,sky,boundary);
                     r+=Red(value);g+=Green(value);b+=Blue(value);
                 }
                 q=Sum(self.Direct.Get(self.Index(x,y,z)),Pack((r+3)/6,(g+3)/6,(b+3)/6));
@@ -272,7 +358,7 @@ pub class Transport {
         const next=(self.Active+1)%3;var previous:int32= -1;var pass:int32=1;
         if(same){previous=self.Active;pass=self.WitnessPass+1;}else{self.FillDirect(v,steps);}
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
-        self.Bounce(v,steps,previous,next,sky);
+        self.Bounce(v,steps,previous,next,sky,self.Exterior);
         if(same){self.WitnessPass=pass;}else{self.SaveWitness(v,steps,pass);}
         self.Active=next;self.Revision+=1;
         return UpdateResult(true,"",self.Revision,pass,v.bounces,false,invalidated,work);
@@ -285,17 +371,31 @@ pub class Transport {
         }
         const work=self.WorkBound(v,steps);
         if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
+        return self.SolvePrepared(v,steps,work,self.Exterior);
+    }
+    fn SolvePrepared(v:RealtimeGrid.Volume,steps:int32,work:int64,boundary:BoundarySnapshot)->SolveReceipt{
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
         self.FillDirect(v,steps);
         const first=(self.Active+1)%3;const second=(self.Active+2)%3;
         var previous:int32= -1;var next=first;
         for bounce in 0..v.bounces{
-            self.Bounce(v,steps,previous,next,sky);
+            self.Bounce(v,steps,previous,next,sky,boundary);
             previous=next;if(next==first){next=second;}else{next=first;}
         }
         self.Active=previous;self.Revision+=1;
         self.WitnessValid=false;self.WitnessPass=0;self.WitnessTarget=0;
         return Receipt(true,"",self.Revision,work);
+    }
+    // No direct point/sun crossing in the first certified boundary cohort.
+    // Exact source and owner generation witness is checked before scratch effects.
+    pub fn SolveBoundary(v:RealtimeGrid.Volume,steps:int32,maxWork:int64,boundary:BoundarySnapshot,level:int32,x:int64,y:int64,z:int64,generation:int64,geometry:int64,lighting:int64)->SolveReceipt{
+        const error=self.Validate(v,steps,maxWork);
+        if(error!=""){return Receipt(false,error,self.Revision,0);}
+        if(v.count!=0||HasSun(v)){return Receipt(false,"BoundaryDirectUnsupported",self.Revision,0);}
+        if(!boundary.Matches(v,level,x,y,z,generation,geometry,lighting)){return Receipt(false,"BoundaryWitness",self.Revision,0);}
+        if(self.Revision==9223372036854775807){return Receipt(false,"RevisionCapacity",self.Revision,0);}
+        const work=self.WorkBound(v,steps);if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
+        return self.SolvePrepared(v,steps,work,boundary);
     }
     pub fn Sample(x:int32,y:int32,z:int32)->int64{
         if(!self.Valid||self.Revision==0||!self.Inside(x,y,z)){return 0;}
@@ -321,7 +421,7 @@ pub fn Create(nx:int32,ny:int32,nz:int32,maxCells:int32)->Transport{
     if(dims){count=(nx as int64)*(ny as int64)*(nz as int64);}
     const ok=dims&&maxCells>=1&&maxCells<=MaxReferenceCells&&count<=maxCells;
     var n:int32=0;if(ok){n=count as int32;}
-    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0,WitnessValid:false,WitnessPass:0,WitnessTarget:0,WitnessSteps:0,WitnessCount:0,WitnessCells:List.New(),WitnessEnv:List.New(),WitnessPoints:List.New()};
+    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0,Exterior:CreateBoundary(0,0,0,0,0,0,0,0,0,0,0),WitnessValid:false,WitnessPass:0,WitnessTarget:0,WitnessSteps:0,WitnessCount:0,WitnessCells:List.New(),WitnessEnv:List.New(),WitnessPoints:List.New()};
     for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);t.Direct.Push(0);t.WitnessCells.Push(0);}
     if(ok){for i in 0..14{t.WitnessEnv.Push(0.0);}for i in 0..(RealtimeGrid.MaxLights*7){t.WitnessPoints.Push(0.0);}}
     return t;
