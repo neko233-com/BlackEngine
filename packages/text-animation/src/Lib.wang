@@ -1,4 +1,5 @@
 // Deterministic, renderer-independent animation of short text runs.
+import GuiInput;
 @Version("1")
 
 pub class Glyph {
@@ -119,12 +120,12 @@ pub class Component {
         return true;
     }
 
-    fn OpenTag(owner:Component,body:string)->bool{
+    fn OpenTag(owner:Component,body:string,firstByte:int32)->bool{
         const words=body.Split(" ");
         const name=words.Get(0);
         const id=Resolve(owner,name);
         if(id<0){self.error="unknown tag "+name;return false;}
-        const e=new Effect{name:name,id:id,first:self.glyphs.Len(),last:0,
+        const e=new Effect{name:name,id:id,first:firstByte,last:0,
             amp:4,period:32,step:2,seed:0,duration:12,rgb: -1,params:List.New(),
             from:1000,to:1250,dx:-24,dy:0,phase:0,active:false,progress:0};
         if(name=="shake"){e.amp=2;e.period=3;}
@@ -151,60 +152,63 @@ pub class Component {
     }
 
     fn Parse(owner:Component,text:string,markup:bool)->bool{
-        const n=text.Len();
-        if(n>8192){self.error="text exceeds 8192 scalars";return false;}
+        // Input bound remains 8192 Unicode scalars. Strip markup once into
+        // bounded UTF8 bytes, preserving exact raw positions and escapes.
+        if(text.Len()>8192){self.error="text exceeds 8192 scalars";return false;}
+        const raw=text.AsBytes();
+        if(raw.Len()>32768){self.error="text exceeds UTF8 byte envelope";return false;}
+        var plainBuffer=Bytes.New(raw.Len());
         const stack:List<int32> = List.New();
         var i:int32=0;
-        var prev:int64= -1;
-        var pair=false;
-        var boundary=false;
-        while(i<n){
-            const ch=text.Substr(i,1);
+        var used:int32=0;
+        while(i<raw.Len()){
+            const ch=raw[i];
             i+=1;
-            if(markup && ch=="["){
-                if(i<n && text.Substr(i,1)=="["){
+            if(markup && ch==91){
+                if(i<raw.Len() && raw[i]==91){
                     i+=1;
                 }else{
                     const start=i;
-                    while(i<n && text.Substr(i,1)!="]"){i+=1;}
-                    if(i==n || i==start){self.error="unterminated or empty tag";return false;}
-                    const body=text.Substr(start,i-start);
+                    while(i<raw.Len() && raw[i]!=93){i+=1;}
+                    if(i==raw.Len() || i==start){self.error="unterminated or empty tag";return false;}
+                    const body=raw.Slice(start,i).AsString();
                     const depth=stack.Len();
                     if(body.StartsWith("/")){
                         if(depth<1 || body!="/"+self.effects.Get(stack.Get(depth-1)).name){
                             self.error="unmatched close "+body;return false;
                         }
-                        self.effects.Get(stack.Get(depth-1)).last=self.glyphs.Len();
+                        self.effects.Get(stack.Get(depth-1)).last=used;
                         stack.Pop();
                     }else{
                         if(depth>=16){self.error="more than 16 nested tags";return false;}
-                        if(!self.OpenTag(owner,body)){return false;}
+                        if(!self.OpenTag(owner,body,used)){return false;}
                         stack.Push(self.effects.Len()-1);
                     }
-                    i+=1;boundary=true;continue;
+                    i+=1;continue;
                 }
             }
-            const bytes=ch.AsBytes();
-            var cp:int64=bytes[0];
-            if(bytes.Len()==2){cp=cp%32;}
-            if(bytes.Len()==3){cp=cp%16;}
-            if(bytes.Len()==4){cp=cp%8;}
-            var j:int32=1;
-            while(j<bytes.Len()){cp=cp*64+bytes[j]%64;j+=1;}
-            const join=prev>=0 && (Combining(cp) || prev==0x200d || (prev==13 && cp==10) ||
-                (pair && Regional(cp)));
-            if(join){
-                if(boundary){self.error="tag splits a text cluster";return false;}
-                const prior=self.glyphs.Get(self.glyphs.Len()-1);
-                prior.text=prior.text+ch;
-            }else{
-                self.glyphs.Push(new Glyph{text:ch,appear:0,interval: -1,
-                    visible:true,dx:0,dy:0,alpha:255,scale:1000,rgb:0xffffff,age:0});
-            }
-            pair=Regional(cp) && !join;
-            prev=cp;boundary=false;
+            plainBuffer[used]=ch;used+=1;
         }
         if(stack.Len()!=0){self.error="unclosed tag "+self.effects.Get(stack.Get(stack.Len()-1)).name;return false;}
+        const plain=plainBuffer.Slice(0,used);
+        // Single canonical UAX29 Unicode 17 segmentation per transactional
+        // replacement, not per frame. No duplicated property table or
+        // heuristic. Input facade owns the bounded immutable segmenter.
+        const segmenter=GuiInput.CreateGraphemeSegmenter();
+        const map=segmenter.SegmentBytes(plain,32768,8193);
+        if(!map.IsValid()){self.error=map.Code();return false;}
+        for k in 0..self.effects.Len(){
+            const effect=self.effects.Get(k);
+            const first=map.ByteIndex(effect.first);const last=map.ByteIndex(effect.last);
+            if(first<0 || last<first){self.error="tag splits a text cluster";return false;}
+            effect.first=first;effect.last=last;
+        }
+        for k in 0..map.ClusterCount(){
+            const start=map.ByteAt(k);const end=map.ByteAt(k+1);
+            const ch=plain.Slice(start,end).AsString();
+            self.glyphs.Push(new Glyph{text:ch,appear:0,interval: -1,
+                visible:true,dx:0,dy:0,alpha:255,scale:1000,rgb:0xffffff,age:0});
+        }
         return true;
     }
 
@@ -411,15 +415,6 @@ fn Number(value:string,hex:bool)->int64{
         n=n*base+d;i+=1;
     }
     return n*sign;
-}
-
-fn Regional(cp:int64)->bool{return cp>=0x1f1e6 && cp<=0x1f1ff;}
-fn Combining(cp:int64)->bool{
-    return (cp>=0x300 && cp<=0x36f) || (cp>=0x1ab0 && cp<=0x1aff) ||
-        (cp>=0x1dc0 && cp<=0x1dff) || (cp>=0x20d0 && cp<=0x20ff) ||
-        (cp>=0xfe00 && cp<=0xfe0f) || (cp>=0xfe20 && cp<=0xfe2f) ||
-        (cp>=0x1f3fb && cp<=0x1f3ff) || (cp>=0xe0100 && cp<=0xe01ef) ||
-        cp==0x3099 || cp==0x309a || cp==0x200d;
 }
 
 // Whitespace clusters split words. Only one-scalar ASCII/control spaces and

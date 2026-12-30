@@ -1,10 +1,10 @@
 # Text Animation Component · 文字动画组件
 
-`blackengine-text-animation` 是可选的纯 Wang 包。适合对白、任务提示、战斗文字和打字机叙事。包入口 [src/Lib.wang](src/Lib.wang) 没有引擎、窗口、字体或时钟依赖，其他宿主可直接用本地路径依赖。在与 `text-animation` 并列的工程中，给 `wang.toml` 添加以下条目。
+`blackengine-text-animation` 是可选的纯 Wang 包。适合对白、任务提示、战斗文字和打字机叙事。包入口 [src/Lib.wang](src/Lib.wang) 无物理窗口、字体、设备或时钟依赖；使用独立的 wang-gui/input 纯 Unicode17 模块。当前开发检查点的 Git 依赖已用官方 Wang 1.0.11 生成 v3 锁，固定 GuiInput 到 `7c16d615cfb66376ab27c90c686f8d6388d0a31a`。Wang 1.0.11 的混合本地 path + 传递 Git 图会明确拒绝（`E_GIT_PACKAGE_SCOPE`），不能把旧本地路径消费方式假装兼容。消费方使用全 Git 包图和已审核完整提交，不用浮动 main。下面只是开发图声明，独立公共安装验收仍待完成。
 
 ```toml
 [dependencies]
-TextAnimation = { path = "../text-animation" }
+TextAnimation = { git_package = { origin = "https://github.com/neko233-com/BlackEngine", branch = "main", subdir = "packages/text-animation" } }
 ```
 
 ```wang
@@ -81,9 +81,12 @@ fn main(){
 
 ## 限制与一致性
 
-单次输入最多 8192 个 Unicode 标量，含标签。最多嵌套 16 层，每个标签最多 16 个参数。组件将常用组合音标、变体选择符、肤色修饰符、ZWJ 序列、成对区域指示符和 CRLF 合并，禁止标签切断这些簇。完整 Unicode 字素分割、复杂文字塑形、双向布局和字体回退仍需宿主提供。示例的 BlackEngine 5×7 字体仅覆盖 ASCII，中文分簇由测试验证。
+单次输入最多 8192 个 Unicode 标量，含标签。最多嵌套 16 层，每个标签最多 16 个参数。组件使用 wang-gui/input 的单一 Unicode 17 UAX29 rev47 字素分割器，支持正确的组合、Hangul、Indic、emoji/RI、CRLF 等扩展字素边界；标记位置以去标记后的精确 UTF8 字节偏移验证，禁止切断字素。每次事务式文本替换最多 32768 字节、8193 个边界，只执行一次分割（创建该共享分割器的一次有限属性表解码），帧采样不分割、不放大缓存。大小写装饰仍按原先已分割簇应用，复杂文字塑形、双向布局和字体回退仍需宿主提供。示例的 BlackEngine 5×7 字体仅覆盖 ASCII，中文分簇由测试验证。
 
 ## 本地复验
+
+当前新开发图：官方 Wang 1.0.11 Mac ARM64，CWANG=0，精确 GuiInput 依赖 v3 lock SHA256 `40378a4add1252fc38c0ccaad15582670c0e0d8d508ad08be1d3cbdbfd88f142`。严格所有权 0 诊断（8 模块/276 函数），Source/WBC/native 各 17/17，含原 16 个用例原样和新增 Hangul/Indic/ZWJ/Prepend、标记切断事务性拒绝。仅包内真实合成测试，不代表独立外部 Git 安装、字体塑形、物理 GUI 或整个引擎。
+
 
 以下原有引擎脚本和 5×7 离屏示例记录均为历史验证，不能代表当前 Wang 1.0.11。当前独立纯组件实际验收已完成：官方 Wang 1.0.11 Linux x64（限定 experimental），CWANG=0。源码提交 `0531708d406f8cc05a6fc1bc2098371fce5cb783`，tree `9e21ca9f80217bde3049508612bdfe7d70b61231`；[run 52766028379](https://github.com/neko233-com/BlackEngine/actions/runs/52766028379)，证据归档 16,979 字节，SHA256 `7506539fc63070ff3af65e47f9c1f32e9d9ccf2b0efd36549cb1b4a0df104d36`。 Component 7 + Extended 9，严格所有权 0 诊断，Source/WBC/native 各 16/16，无失败或不支持。未重复物理窗口、字体验收或离屏示例，不代表完整 Unicode 字素/塑形。
 
