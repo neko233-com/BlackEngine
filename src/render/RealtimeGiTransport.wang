@@ -118,6 +118,32 @@ pub class BoundarySnapshot {
         for i in 0..count{if(self.Values.Get(begin+i)!=BoundaryUnset){return false;}}
         for i in 0..count{self.Values.Set(begin+i,q);}return true;
     }
+    pub fn FaceSize(face:int32)->int32{
+        if(!self.Valid||face<0||face>=6){return 0;}return self.Width(face)*self.Height(face);
+    }
+    // Entire face must still be unset. The coarse producer and current
+    // coordinator identities must be exact; no mixed partial publication.
+    pub fn CanPopulate(face:int32,coarseLevel:int32,generation:int64,geometry:int64,lighting:int64)->bool{
+        const count=self.FaceSize(face);
+        if(self.Sealed||count<=0||coarseLevel!=self.Level+1||self.Generation!=generation||self.Geometry!=geometry||self.Lighting!=lighting){return false;}
+        const begin=self.Offset(face);for i in 0..count{if(self.Values.Get(begin+i)!=BoundaryUnset){return false;}}return true;
+    }
+    // Piecewise constant map from the *outside* fine cell to its containing
+    // coarse cell. Validated fine anchors and extents guarantee no overflow.
+    pub fn CoarseCoordinate(face:int32,index:int32,axis:int32)->int64{
+        const count=self.FaceSize(face);if(index<0||index>=count||axis<0||axis>=3){return 9223372036854775807;}
+        const u=index%self.Width(face);const v=index/self.Width(face);
+        var x=self.X;var y=self.Y;var z=self.Z;
+        if(face<2){if(face==0){x+=self.Nx as int64;}else{x-=1;}y+=u as int64;z+=v as int64;}
+        else if(face<4){x+=u as int64;if(face==2){y+=self.Ny as int64;}else{y-=1;}z+=v as int64;}
+        else{x+=u as int64;y+=v as int64;if(face==4){z+=self.Nz as int64;}else{z-=1;}}
+        if(axis==0){return CoarseHalf(x);}if(axis==1){return CoarseHalf(y);}return CoarseHalf(z);
+    }
+    pub fn PopulateFace(face:int32,coarseLevel:int32,generation:int64,geometry:int64,lighting:int64,values:List<int64>)->bool{
+        if(!self.CanPopulate(face,coarseLevel,generation,geometry,lighting)||values.Len()!=self.FaceSize(face)){return false;}
+        for i in 0..values.Len(){const q=values.Get(i);if(q<0||!BoundaryValueValid(q)){return false;}}
+        const begin=self.Offset(face);for i in 0..values.Len(){self.Values.Set(begin+i,values.Get(i));}return true;
+    }
     fn VolumeShape(v:RealtimeGrid.Volume)->bool{
         if(!self.Valid||v.nx!=self.Nx||v.ny!=self.Ny||v.nz!=self.Nz||v.count!=0||HasSun(v)||!RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)){return false;}
         if(!WorldValid(v.x)||!WorldValid(v.y)||!WorldValid(v.z)||!SkyValid(v.skyR)||!SkyValid(v.skyG)||!SkyValid(v.skyB)){return false;}
@@ -166,6 +192,10 @@ pub class Transport {
     private WitnessValid:bool; private WitnessPass:int32; private WitnessTarget:int32;
     private WitnessSteps:int32; private WitnessCount:int32;
     private WitnessCells:List<int64>; private WitnessEnv:List<float64>; private WitnessPoints:List<float64>;
+    private DirValid:bool;private DirPrior:int32;private DirSteps:int32;private DirBounces:int32;
+    private DirLevel:int32;private DirX:int64;private DirY:int64;private DirZ:int64;
+    private DirGeneration:int64;private DirGeometry:int64;private DirLighting:int64;
+
     pub fn Ready()->bool{return self.Valid;}
     pub fn PublishedRevision()->int64{return self.Revision;}
     fn Index(x:int32,y:int32,z:int32)->int32{return x+self.Nx*(y+self.Ny*z);}
@@ -329,6 +359,9 @@ pub class Transport {
     // mutate Volume during synchronous solve/update.
     fn SameWitness(v:RealtimeGrid.Volume,steps:int32)->bool{
         if(!self.WitnessValid||steps!=self.WitnessSteps||v.bounces!=self.WitnessTarget||v.count!=self.WitnessCount){return false;}
+        return self.SameSource(v);
+    }
+    fn SameSource(v:RealtimeGrid.Volume)->bool{
         for i in 0..14{if(self.WitnessEnv.Get(i)!=EnvValue(v,i)){return false;}}
         for i in 0..v.count{
             const p=v.lights.Get(i);
@@ -360,7 +393,7 @@ pub class Transport {
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
         self.Bounce(v,steps,previous,next,sky,self.Exterior);
         if(same){self.WitnessPass=pass;}else{self.SaveWitness(v,steps,pass);}
-        self.Active=next;self.Revision+=1;
+        self.Active=next;self.Revision+=1;self.DirValid=false;
         return UpdateResult(true,"",self.Revision,pass,v.bounces,false,invalidated,work);
     }
     pub fn Solve(v:RealtimeGrid.Volume,steps:int32,maxWork:int64)->SolveReceipt{
@@ -377,13 +410,13 @@ pub class Transport {
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
         self.FillDirect(v,steps);
         const first=(self.Active+1)%3;const second=(self.Active+2)%3;
-        var previous:int32= -1;var next=first;
+        var previous:int32= -1;var next=first;var lastPrior:int32= -1;
         for bounce in 0..v.bounces{
             self.Bounce(v,steps,previous,next,sky,boundary);
-            previous=next;if(next==first){next=second;}else{next=first;}
+            lastPrior=previous;previous=next;if(next==first){next=second;}else{next=first;}
         }
         self.Active=previous;self.Revision+=1;
-        self.WitnessValid=false;self.WitnessPass=0;self.WitnessTarget=0;
+        self.WitnessValid=false;self.WitnessPass=0;self.WitnessTarget=0;self.DirValid=false;self.DirPrior=lastPrior;
         return Receipt(true,"",self.Revision,work);
     }
     // No direct point/sun crossing in the first certified boundary cohort.
@@ -396,6 +429,46 @@ pub class Transport {
         if(self.Revision==9223372036854775807){return Receipt(false,"RevisionCapacity",self.Revision,0);}
         const work=self.WorkBound(v,steps);if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
         return self.SolvePrepared(v,steps,work,boundary);
+    }
+    // Opt-in actual directional coarse source. The earlier bounce field is
+    // retained in the existing three buffers; no new physical volume copy
+    // beyond the existing exact source-witness storage. Ordinary publication
+    // invalidates this directional authority before those fields can change.
+    pub fn SolveDirectional(v:RealtimeGrid.Volume,steps:int32,maxWork:int64,level:int32,x:int64,y:int64,z:int64,generation:int64,geometry:int64,lighting:int64)->SolveReceipt{
+        const error=self.Validate(v,steps,maxWork);if(error!=""){return Receipt(false,error,self.Revision,0);}
+        if(v.count!=0||HasSun(v)){return Receipt(false,"DirectionalDirectUnsupported",self.Revision,0);}
+        if(level<1||level>30||!BoundedCoordinate(x)||!BoundedCoordinate(y)||!BoundedCoordinate(z)||generation<=0||geometry<=0||lighting<=0){return Receipt(false,"DirectionalIdentity",self.Revision,0);}
+        if(self.Revision==9223372036854775807){return Receipt(false,"RevisionCapacity",self.Revision,0);}
+        const work=self.WorkBound(v,steps);if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
+        const result=self.SolvePrepared(v,steps,work,self.Exterior);
+        // Save the exact coarse source into existing preallocated witness
+        // storage, but do not grant progressive reuse of this full solve.
+        self.SaveWitness(v,steps,v.bounces);self.WitnessValid=false;self.WitnessPass=0;self.WitnessTarget=0;
+        self.DirSteps=steps;self.DirBounces=v.bounces;self.DirLevel=level;self.DirX=x;self.DirY=y;self.DirZ=z;
+        self.DirGeneration=generation;self.DirGeometry=geometry;self.DirLighting=lighting;self.DirValid=true;
+        return result;
+    }
+    pub fn FillBoundaryFace(v:RealtimeGrid.Volume,b:BoundarySnapshot,face:int32,maxWork:int64,generation:int64,geometry:int64,lighting:int64)->SolveReceipt{
+        if(!self.DirValid||self.DirGeneration!=generation||self.DirGeometry!=geometry||self.DirLighting!=lighting){return Receipt(false,"DirectionalWitness",self.Revision,0);}
+        if(maxWork<1||maxWork>MaxRayWork||!b.CanPopulate(face,self.DirLevel,generation,geometry,lighting)){return Receipt(false,"BoundaryFaceIdentity",self.Revision,0);}
+        const count=b.FaceSize(face);const work=(count as int64)*(self.DirSteps as int64);
+        if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
+        const error=self.Validate(v,self.DirSteps,MaxRayWork);if(error!=""){return Receipt(false,error,self.Revision,0);}
+        if(v.count!=0||HasSun(v)||v.bounces!=self.DirBounces||!self.SameSource(v)){return Receipt(false,"DirectionalSource",self.Revision,0);}
+        // All mapped coarse start cells must be in-volume air before allocation
+        // or a single destination write. Solid-start visibility is unsupported.
+        for i in 0..count{
+            const x=b.CoarseCoordinate(face,i,0)-self.DirX;const y=b.CoarseCoordinate(face,i,1)-self.DirY;const z=b.CoarseCoordinate(face,i,2)-self.DirZ;
+            if(x<0||x>=self.Nx as int64||y<0||y>=self.Ny as int64||z<0||z>=self.Nz as int64){return Receipt(false,"CoarseOutside",self.Revision,0);}
+            if(v.At(x as int32,y as int32,z as int32)!=0){return Receipt(false,"CoarseSolidStart",self.Revision,0);}
+        }
+        const values:List<int64> = List.New();const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
+        for i in 0..count{
+            const x=(b.CoarseCoordinate(face,i,0)-self.DirX) as int32;const y=(b.CoarseCoordinate(face,i,1)-self.DirY) as int32;const z=(b.CoarseCoordinate(face,i,2)-self.DirZ) as int32;
+            values.Push(self.Ray(v,x,y,z,face,self.DirSteps,self.DirPrior,sky,self.Exterior));
+        }
+        if(!b.PopulateFace(face,self.DirLevel,generation,geometry,lighting,values)){return Receipt(false,"BoundaryFaceChanged",self.Revision,0);}
+        return Receipt(true,"",self.Revision,work);
     }
     pub fn Sample(x:int32,y:int32,z:int32)->int64{
         if(!self.Valid||self.Revision==0||!self.Inside(x,y,z)){return 0;}
@@ -421,7 +494,7 @@ pub fn Create(nx:int32,ny:int32,nz:int32,maxCells:int32)->Transport{
     if(dims){count=(nx as int64)*(ny as int64)*(nz as int64);}
     const ok=dims&&maxCells>=1&&maxCells<=MaxReferenceCells&&count<=maxCells;
     var n:int32=0;if(ok){n=count as int32;}
-    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0,Exterior:CreateBoundary(0,0,0,0,0,0,0,0,0,0,0),WitnessValid:false,WitnessPass:0,WitnessTarget:0,WitnessSteps:0,WitnessCount:0,WitnessCells:List.New(),WitnessEnv:List.New(),WitnessPoints:List.New()};
+    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0,Exterior:CreateBoundary(0,0,0,0,0,0,0,0,0,0,0),WitnessValid:false,WitnessPass:0,WitnessTarget:0,WitnessSteps:0,WitnessCount:0,WitnessCells:List.New(),WitnessEnv:List.New(),WitnessPoints:List.New(),DirValid:false,DirPrior:-1,DirSteps:0,DirBounces:0,DirLevel:0,DirX:0,DirY:0,DirZ:0,DirGeneration:0,DirGeometry:0,DirLighting:0};
     for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);t.Direct.Push(0);t.WitnessCells.Push(0);}
     if(ok){for i in 0..14{t.WitnessEnv.Push(0.0);}for i in 0..(RealtimeGrid.MaxLights*7){t.WitnessPoints.Push(0.0);}}
     return t;
