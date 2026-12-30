@@ -1,6 +1,6 @@
 // Deterministic software reference for the existing RealtimeGi occupancy.
-// First scope: axial visibility, emissive surfaces, sky and diffuse bounces.
-// No screen-space, physical GPU, point/sun light, or raw host pointer path.
+// Axial diffuse visibility, bounded point/sun supercover DDA and sky.
+// No screen-space, physical GPU or raw host pointer path.
 import "RealtimeGi.wang" as RealtimeGrid;
 @Version("1")
 
@@ -29,6 +29,20 @@ fn Surface(m:int64,prior:int64)->int64{
 fn SkyQ(x:float64)->int64{return Math.Floor(x*256.0+0.5) as int64;}
 fn Pixel(q:int64)->int32{return Math.Imin(255,(q*255+128)/256) as int32;}
 fn SkyValid(x:float64)->bool{return x>=0.0&&x<=4095.0;}
+fn HasSun(v:RealtimeGrid.Volume)->bool{return v.sunR!=0.0||v.sunG!=0.0||v.sunB!=0.0;}
+fn WorldValid(x:float64)->bool{return x>= -1000000000.0&&x<=1000000000.0;}
+fn GridPoint(x:float64,origin:float64,cell:float64)->float64{return (x-origin)/cell;}
+fn GridQ(x:float64)->int32{return Math.Floor(x*256.0) as int32;}
+fn DirectionQ(x:float64)->int32{
+    if(x<0.0){return 0-(Math.Floor(0.0-x*256.0+0.5) as int32);}
+    return Math.Floor(x*256.0+0.5) as int32;
+}
+fn Abs(x:int32)->int32{if(x<0){return 0-x;}return x;}
+fn Sign(x:int32)->int32{if(x<0){return -1;}if(x>0){return 1;}return 0;}
+fn Sum(a:int64,b:int64)->int64{return Pack(Red(a)+Red(b),Green(a)+Green(b),Blue(a)+Blue(b));}
+fn Attenuate(a:int64,remaining:int64,radius2:int64)->int64{
+    return Pack((Red(a)*remaining+radius2/2)/radius2,(Green(a)*remaining+radius2/2)/radius2,(Blue(a)*remaining+radius2/2)/radius2);
+}
 
 pub class SolveReceipt {
     readonly Ok:bool; readonly Error:string; readonly Revision:int64; readonly RayWorkBound:int64;
@@ -38,7 +52,7 @@ fn Receipt(ok:bool,error:string,revision:int64,work:int64)->SolveReceipt{
 }
 pub class Transport {
     private Valid:bool; private Nx:int32; private Ny:int32; private Nz:int32; private Cells:int32;
-    private A:List<int64>; private B:List<int64>; private C:List<int64>;
+    private A:List<int64>; private B:List<int64>; private C:List<int64>; private Direct:List<int64>;
     private Active:int32; private Revision:int64;
     pub fn Ready()->bool{return self.Valid;}
     pub fn PublishedRevision()->int64{return self.Revision;}
@@ -54,15 +68,37 @@ pub class Transport {
         else if(field==1){self.B.Set(i,q);}
         else{self.C.Set(i,q);}
     }
+    fn WorkBound(v:RealtimeGrid.Volume,steps:int32)->int64{
+        var lanes:int64=(v.count as int64)*7*(steps as int64);
+        if(HasSun(v)){if(v.sunShadow){lanes+=7*(steps as int64);}else{lanes+=1;}}
+        return (self.Cells as int64)*(6*(steps as int64)*(v.bounces as int64)+lanes);
+    }
+    fn ValidateLights(v:RealtimeGrid.Volume)->string{
+        if(v.count<0||v.count>RealtimeGrid.MaxLights||v.lights.Len()!=RealtimeGrid.MaxLights){return "InvalidLights";}
+        if(!WorldValid(v.x)||!WorldValid(v.y)||!WorldValid(v.z)){return "InvalidLightOrigin";}
+        if(!SkyValid(v.sunR)||!SkyValid(v.sunG)||!SkyValid(v.sunB)){return "LightCapacity";}
+        if(HasSun(v)){
+            if(!(v.sunX>= -1.0&&v.sunX<=1.0&&v.sunY>= -1.0&&v.sunY<=1.0&&v.sunZ>= -1.0&&v.sunZ<=1.0)){return "InvalidSun";}
+            const length=v.sunX*v.sunX+v.sunY*v.sunY+v.sunZ*v.sunZ;
+            if(length<0.999999||length>1.000001){return "InvalidSun";}
+        }
+        for i in 0..v.count{
+            const p=v.lights.Get(i);
+            if(!WorldValid(p.x)||!WorldValid(p.y)||!WorldValid(p.z)||!SkyValid(p.r)||!SkyValid(p.g)||!SkyValid(p.b)){return "LightCapacity";}
+            const gx=GridPoint(p.x,v.x,v.cell);const gy=GridPoint(p.y,v.y,v.cell);const gz=GridPoint(p.z,v.z,v.cell);
+            if(!(gx>=0.0&&gx<(self.Nx as float64)&&gy>=0.0&&gy<(self.Ny as float64)&&gz>=0.0&&gz<(self.Nz as float64))){return "LightOutsideVolume";}
+            const radius=p.radius/v.cell;
+            if(!(radius>=1.0/256.0&&radius<=256.0)){return "LightRadius";}
+            if(v.At(GridQ(gx)/256,GridQ(gy)/256,GridQ(gz)/256)!=0){return "LightInsideSolid";}
+        }
+        return "";
+    }
     // Preflight dimensions, canonical atlas and all source cells before
     // touching scratch or active cache. Volume's public values are untrusted.
     fn Validate(v:RealtimeGrid.Volume,steps:int32,maxWork:int64)->string{
         if(!self.Valid||v.nx!=self.Nx||v.ny!=self.Ny||v.nz!=self.Nz||
            !RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)){return "InvalidVolume";}
         if(steps<1||steps>64||maxWork<1||maxWork>MaxRayWork){return "InvalidBudget";}
-        const work=(self.Cells as int64)*6*(steps as int64)*(v.bounces as int64);
-        if(work>maxWork){return "RayBudget";}
-        if(v.count!=0||v.sunR!=0.0||v.sunG!=0.0||v.sunB!=0.0){return "DirectLightUnsupported";}
         if(!SkyValid(v.skyR)||!SkyValid(v.skyG)||!SkyValid(v.skyB)){return "SkyCapacity";}
         const tiles=Math.Ceil(Math.Sqrt((v.ny as float64)*(v.nz as float64)/(v.nx as float64))) as int32;
         const width=v.nx*tiles;const height=v.nz*((v.ny+tiles-1)/tiles);
@@ -71,7 +107,74 @@ pub class Transport {
             const m=v.At(x,y,z);
             if(m<0||m>4294967295||(m!=0&&m<16777216)){return "InvalidMaterial";}
         }}}
+        const lights=self.ValidateLights(v);if(lights!=""){return lights;}
+        if(self.WorkBound(v,steps)>maxWork){return "RayBudget";}
         return "";
+    }
+    // Integer supercover rays from a probe centre. Distances to the next
+    // boundary are fractions num/abs(delta); exact equal crossings inspect
+    // every nonempty subset of tied neighbours before advancing.
+    fn Visible(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dx:int32,dy:int32,dz:int32,tx:int32,ty:int32,tz:int32,point:bool,steps:int32)->bool{
+        const ax=Abs(dx);const ay=Abs(dy);const az=Abs(dz);
+        const sx=Sign(dx);const sy=Sign(dy);const sz=Sign(dz);
+        var xx=x;var yy=y;var zz=z;
+        var nx:int64=128;var ny:int64=128;var nz:int64=128;
+        for i in 0..steps{
+            if(point&&xx==tx&&yy==ty&&zz==tz){return true;}
+            var num:int64=0;var den:int64=0;
+            if(ax>0){num=nx;den=ax as int64;}
+            if(ay>0&&(den==0||ny*den<num*(ay as int64))){num=ny;den=ay as int64;}
+            if(az>0&&(den==0||nz*den<num*(az as int64))){num=nz;den=az as int64;}
+            if(den==0){return false;}
+            // A point endpoint on a grid plane may be exactly t=1;
+            // never walk past that snapped endpoint.
+            if(point&&num>den){return false;}
+            const hx=ax>0&&nx*den==num*(ax as int64);
+            const hy=ay>0&&ny*den==num*(ay as int64);
+            const hz=az>0&&nz*den==num*(az as int64);
+            for mask in 1..8{
+                const bx=mask%2==1;const by=mask/2%2==1;const bz=mask/4%2==1;
+                if((!bx||hx)&&(!by||hy)&&(!bz||hz)){
+                    var px=xx;var py=yy;var pz=zz;
+                    if(bx){px+=sx;}if(by){py+=sy;}if(bz){pz+=sz;}
+                    if(self.Inside(px,py,pz)&&v.At(px,py,pz)!=0){return false;}
+                }
+            }
+            if(point&&num==den){return true;}
+            if(hx){xx+=sx;nx+=256;}if(hy){yy+=sy;ny+=256;}if(hz){zz+=sz;nz+=256;}
+            if(!self.Inside(xx,yy,zz)){return !point;}
+        }
+        return point&&xx==tx&&yy==ty&&zz==tz;
+    }
+    // Separate preallocated direct field. It is scratch, never an exposed
+    // revision. Point energy is linear in squared-distance remainder,
+    // with Q8 coordinates/radius; shadowed sun needs actual grid escape.
+    fn FillDirect(v:RealtimeGrid.Volume,steps:int32){
+        for i in 0..self.Cells{self.Direct.Set(i,0);}
+        for i in 0..v.count{
+            const p=v.lights.Get(i);
+            const px=GridQ(GridPoint(p.x,v.x,v.cell));const py=GridQ(GridPoint(p.y,v.y,v.cell));const pz=GridQ(GridPoint(p.z,v.z,v.cell));
+            const radius=GridQ(p.radius/v.cell) as int64;const radius2=radius*radius;
+            const energy=Pack(SkyQ(p.r),SkyQ(p.g),SkyQ(p.b));
+            for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
+                if(v.At(x,y,z)==0){
+                    const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
+                    const dist2=(dx as int64)*(dx as int64)+(dy as int64)*(dy as int64)+(dz as int64)*(dz as int64);
+                    if(dist2<radius2&&self.Visible(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps)){
+                        const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),Attenuate(energy,radius2-dist2,radius2)));
+                    }
+                }
+            }}}
+        }
+        if(HasSun(v)){
+            const dx=DirectionQ(v.sunX);const dy=DirectionQ(v.sunY);const dz=DirectionQ(v.sunZ);
+            const energy=Pack(SkyQ(v.sunR),SkyQ(v.sunG),SkyQ(v.sunB));
+            for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
+                if(v.At(x,y,z)==0&&(!v.sunShadow||self.Visible(v,x,y,z,dx,dy,dz,0,0,0,false,steps))){
+                    const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),energy));
+                }
+            }}}
+        }
     }
     // Six exact cardinal directions. A ray samples the air immediately
     // before a hit (not the far side of a surface). A step budget ending
@@ -102,8 +205,9 @@ pub class Transport {
             if(error!=""){return Receipt(false,error,self.Revision,0);}
             return Receipt(false,"RevisionCapacity",self.Revision,0);
         }
-        const work=(self.Cells as int64)*6*(steps as int64)*(v.bounces as int64);
+        const work=self.WorkBound(v,steps);
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
+        self.FillDirect(v,steps);
         // One published field remains untouched. Alternate the other two
         // preallocated fields; commit the scalar index only after all passes.
         const first=(self.Active+1)%3;const second=(self.Active+2)%3;
@@ -117,7 +221,7 @@ pub class Transport {
                         const value=self.Ray(v,x,y,z,dir,steps,previous,sky);
                         r+=Red(value);g+=Green(value);b+=Blue(value);
                     }
-                    q=Pack((r+3)/6,(g+3)/6,(b+3)/6);
+                    q=Sum(self.Direct.Get(self.Index(x,y,z)),Pack((r+3)/6,(g+3)/6,(b+3)/6));
                 }
                 self.Write(next,self.Index(x,y,z),q);
             }}}
@@ -151,7 +255,7 @@ pub fn Create(nx:int32,ny:int32,nz:int32,maxCells:int32)->Transport{
     if(dims){count=(nx as int64)*(ny as int64)*(nz as int64);}
     const ok=dims&&maxCells>=1&&maxCells<=MaxReferenceCells&&count<=maxCells;
     var n:int32=0;if(ok){n=count as int32;}
-    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Active:0,Revision:0};
-    for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);}
+    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0};
+    for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);t.Direct.Push(0);}
     return t;
 }
