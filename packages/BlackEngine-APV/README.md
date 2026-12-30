@@ -71,3 +71,10 @@ macOS Apple M4 上独立包严格检查 0 条诊断，package-graph 包含一个
 本包显式声明 Wang 1.0.11，使用官方已发布的 Mac ARM64 CWANG=0 编译器进行了独立严格所有权检查，Source、WBC、Native 各 6/6 测试通过。只验证本库的确定性 CPU 光照探针逻辑，未验证 TidalGarden 的混合依赖图、GUI、物理 GPU 或整个 BlackEngine。
 
 This dependency-free package is qualified independently on the official Wang 1.0.11 Mac ARM64 target: strict ownership check and six passing cases in each of Source, WBC and Native. No full-engine, GUI, physical GPU or other-platform claim.
+
+
+### Independent named CPU source consumer
+
+The existing immutable [APV source v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/apv-v0.1.0) already exists at bbf0a044; all eight package blobs match the current independent qualified branch source f748d696 exactly. Do not move or republish that tag. Prior official Mac ARM64 strict3 modules/118 functions and six cases each Source/WBC/native remain unchanged (qualification SHA256 `78565bfa0b919aa29c95bade1fdc706ddb97f80ef535e2ff1a785cf4fd4c1568`, all22 raw receipts reverified). The only metadata addition since the original private test snapshot is the engine version sidecar, not a dependency or runtime change.
+
+Separate independent branch-installed named CPU source marker [run52861155588](https://github.com/neko233-com/BlackEngine/actions/runs/52861155588) on exact f748d696: strict119/4 zero diagnostics, one official v3 row and one clean exact source generation, lock SHA256 `3a0a1bc78d7b2acec702d5cdaccefdb7c5738bcfe81b0352fe0726739126d4bf`, qualification SHA256 `18bf29b8392226e5ee98fb6663a8d9ac0f0de92b5bd94323a33e585b5a57e72e`. This exercises only a synthetic CPU probe bake/sample, not a repeated original six tests or separately executed tag install. Existing APV release and global Latest unchanged. No TidalGarden linked graph, physical GPU, renderer or Full engine claim.
