@@ -13,8 +13,9 @@ An invalid atlas/material, excessive work, invalid direct-light parameters or
 invalid sky is refused without changing the published revision. Sample returns packed Q8
 linear RGB; use Red/Green/Blue to decode. SliceRgba8 makes a caller-owned,
 bounded diagnostic slice with opaque alpha and clipped HDR (no tone mapper).
-No frame allocation or physical scanout is claimed. Four preallocated scalar fields provide a published generation, two Jacobi
-scratch fields, and one direct-light scratch field.
+No frame allocation or physical scanout is claimed. Four preallocated scalar radiance fields provide a published generation,
+two Jacobi scratch fields, and one direct-light scratch field. The opt-in
+progressive path also owns a bounded exact source witness.
 
 Opaque surfaces inject emissive energy and reflect the previous incident-side
 air value (reflectance capped at 239/255); a wall cannot sample the field on its
@@ -106,6 +107,49 @@ WBC `45b395ca57dc97994de10b47b189f57974c5bd49f05e0f71ea17c9eb8d462081`;
 native `8ce6ceb2ea7f677a75a65df80c893af4046c6feca009fbc05e38212b4bbdb4d7`;
 oracle `67ae9a4769fdb01defea075baffb27e1e44509b94b4e74e237b2b67cd99370a4`.
 
-Next: scene/material bridge, revision-aware probe/history updates; typed
+## Progressive exact-source probe updates
+
+Use the opt-in `Transport.Advance(v,steps,maxWork)` for one Jacobi pass per
+call. A completed, unchanged input returns a reuse receipt, the same published
+revision and zero new ray work. This still validates the source and compares
+its exact scalar/cell witness, O(cells + point count); it is not a zero-cost
+or dirty-region incremental scene check. The fixed transport owns a
+preallocated cell witness, 14 environment/configuration floats and up to
+16×7 point-source floats. It does not retain the input Volume or a raw handle.
+Inactive sun direction is irrelevant and canonicalized; all active source
+fields and all occupancy are compared directly (no hash collision or reliance
+on staticRevision). The input must not be concurrently mutated during this
+synchronous call.
+
+A changed scene, light, steps or bounce target restarts at pass1 with no
+previous irradiance from the old source. Moving geometry, emitter removal
+or disocclusion cannot reintroduce stale prior energy. On an exact subsequent
+call the same source's previous complete pass contributes incident-side
+reflection. The direct field is rebuilt only on a new input generation; it
+contributes the same direct energy once at each pass. The receipt identifies
+pass/target, reuse, invalidation, published revision and conservative ray work.
+Every new pass needs 6×steps×cells; a changed input additionally budgets
+the direct ray work from the preceding section. Invalid input or insufficient
+work refuses without changing the previous published field or exact witness.
+A successful full `Solve` remains independent and clears the progressive
+witness, so a later Advance starts a new progressive generation.
+
+Actual official Wang 1.0.11 Apple ARM64 stock0: strict0 (68 functions,
+3 modules), Source VM/WBC/native 10/10 each. The seven preceding exact
+direct/emissive/sky controls remain green; the three new tests compare
+all 175 cells for each progressive pass1–4 to a separately recomputed
+full Solve, verify completed reuse at minimal caller budget with no ray work,
+dynamic corner wall and disocclusion plus point-light movement/removal
+at unchanged staticRevision, and failed source/budget retention followed by
+resuming the exact prior witness. This is progressive deterministic
+probe refinement, **not** camera history blending or large-scene performance.
+
+Raw log SHA256: strict `99b208d71feffdf89d19b59195cc3a43755dfc6d83d4bc7abec591037dedbdb8`;
+Source `fc807ad4cc84af5fc690a2c3c040feebd07a7568efddb9f4da310a8d75a4316a`;
+WBC `90aa6730a4ac7d505d29cdba54d9b60fb55ca9ef1454b41827783eef99940a7e`;
+native `b023aaf8b55c48868b2b1dfd062e7aceb33dfc224de553e6aa04cb23ce801ea2`.
+
+Next: actual typed scene/material bridge with complete prevalidation and
+staged volume, dirty-region/version manifests for larger scenes, and typed
 GPU parity on an actually qualified provider. No GPU, physical scene,
-outside-volume source support, temporal reuse, or updated timing/FPS claim.
+outside-volume source support, temporal image blur or updated FPS claim.

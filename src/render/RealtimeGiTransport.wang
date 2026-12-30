@@ -50,10 +50,36 @@ pub class SolveReceipt {
 fn Receipt(ok:bool,error:string,revision:int64,work:int64)->SolveReceipt{
     return new SolveReceipt{Ok:ok,Error:error,Revision:revision,RayWorkBound:work};
 }
+// Exact progressive probe update, not a camera-history blend. A changed
+// source never consumes a previous scene's irradiance field.
+pub class UpdateReceipt {
+    readonly Ok:bool; readonly Error:string; readonly Revision:int64;
+    readonly Pass:int32; readonly Target:int32; readonly Reused:bool;
+    readonly Invalidated:bool; readonly RayWorkBound:int64;
+}
+fn UpdateResult(ok:bool,error:string,revision:int64,pass:int32,target:int32,reused:bool,invalidated:bool,work:int64)->UpdateReceipt{
+    return new UpdateReceipt{Ok:ok,Error:error,Revision:revision,Pass:pass,Target:target,Reused:reused,Invalidated:invalidated,RayWorkBound:work};
+}
+fn EnvValue(v:RealtimeGrid.Volume,i:int32)->float64{
+    if(i==0){return v.x;}if(i==1){return v.y;}if(i==2){return v.z;}if(i==3){return v.cell;}
+    if(i==4){return v.skyR;}if(i==5){return v.skyG;}if(i==6){return v.skyB;}
+    if(i>=7&&i<=9&&!HasSun(v)){return 0.0;}
+    if(i==7){return v.sunX;}if(i==8){return v.sunY;}if(i==9){return v.sunZ;}
+    if(i==10){return v.sunR;}if(i==11){return v.sunG;}if(i==12){return v.sunB;}
+    if(HasSun(v)&&v.sunShadow){return 1.0;}return 0.0;
+}
+fn PointValue(p:RealtimeGrid.Point,i:int32)->float64{
+    if(i==0){return p.x;}if(i==1){return p.y;}if(i==2){return p.z;}
+    if(i==3){return p.r;}if(i==4){return p.g;}if(i==5){return p.b;}
+    return p.radius;
+}
 pub class Transport {
     private Valid:bool; private Nx:int32; private Ny:int32; private Nz:int32; private Cells:int32;
     private A:List<int64>; private B:List<int64>; private C:List<int64>; private Direct:List<int64>;
     private Active:int32; private Revision:int64;
+    private WitnessValid:bool; private WitnessPass:int32; private WitnessTarget:int32;
+    private WitnessSteps:int32; private WitnessCount:int32;
+    private WitnessCells:List<int64>; private WitnessEnv:List<float64>; private WitnessPoints:List<float64>;
     pub fn Ready()->bool{return self.Valid;}
     pub fn PublishedRevision()->int64{return self.Revision;}
     fn Index(x:int32,y:int32,z:int32)->int32{return x+self.Nx*(y+self.Ny*z);}
@@ -108,7 +134,6 @@ pub class Transport {
             if(m<0||m>4294967295||(m!=0&&m<16777216)){return "InvalidMaterial";}
         }}}
         const lights=self.ValidateLights(v);if(lights!=""){return lights;}
-        if(self.WorkBound(v,steps)>maxWork){return "RayBudget";}
         return "";
     }
     // Integer supercover rays from a probe centre. Distances to the next
@@ -199,6 +224,59 @@ pub class Transport {
         }
         return 0;
     }
+    fn Bounce(v:RealtimeGrid.Volume,steps:int32,previous:int32,next:int32,sky:int64){
+        for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
+            var q:int64=0;
+            if(v.At(x,y,z)==0){
+                var r:int64=0;var g:int64=0;var b:int64=0;
+                for dir in 0..6{
+                    const value=self.Ray(v,x,y,z,dir,steps,previous,sky);
+                    r+=Red(value);g+=Green(value);b+=Blue(value);
+                }
+                q=Sum(self.Direct.Get(self.Index(x,y,z)),Pack((r+3)/6,(g+3)/6,(b+3)/6));
+            }
+            self.Write(next,self.Index(x,y,z),q);
+        }}}
+    }
+    // Exact scalar/cell comparison, including dynamic occupancy, not a hash
+    // or the Volume's static revision. The caller must not concurrently
+    // mutate Volume during synchronous solve/update.
+    fn SameWitness(v:RealtimeGrid.Volume,steps:int32)->bool{
+        if(!self.WitnessValid||steps!=self.WitnessSteps||v.bounces!=self.WitnessTarget||v.count!=self.WitnessCount){return false;}
+        for i in 0..14{if(self.WitnessEnv.Get(i)!=EnvValue(v,i)){return false;}}
+        for i in 0..v.count{
+            const p=v.lights.Get(i);
+            for j in 0..7{if(self.WitnessPoints.Get(i*7+j)!=PointValue(p,j)){return false;}}
+        }
+        for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
+            if(self.WitnessCells.Get(self.Index(x,y,z))!=v.At(x,y,z)){return false;}
+        }}}
+        return true;
+    }
+    fn SaveWitness(v:RealtimeGrid.Volume,steps:int32,pass:int32){
+        for i in 0..14{self.WitnessEnv.Set(i,EnvValue(v,i));}
+        for i in 0..v.count{const p=v.lights.Get(i);for j in 0..7{self.WitnessPoints.Set(i*7+j,PointValue(p,j));}}
+        for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{self.WitnessCells.Set(self.Index(x,y,z),v.At(x,y,z));}}}
+        self.WitnessSteps=steps;self.WitnessTarget=v.bounces;self.WitnessCount=v.count;self.WitnessPass=pass;self.WitnessValid=true;
+    }
+    pub fn Advance(v:RealtimeGrid.Volume,steps:int32,maxWork:int64)->UpdateReceipt{
+        const error=self.Validate(v,steps,maxWork);
+        if(error!=""){return UpdateResult(false,error,self.Revision,self.WitnessPass,self.WitnessTarget,false,false,0);}
+        const same=self.SameWitness(v,steps);
+        if(same&&self.WitnessPass==self.WitnessTarget){return UpdateResult(true,"",self.Revision,self.WitnessPass,self.WitnessTarget,true,false,0);}
+        if(self.Revision==9223372036854775807){return UpdateResult(false,"RevisionCapacity",self.Revision,self.WitnessPass,self.WitnessTarget,false,false,0);}
+        const single=(self.Cells as int64)*6*(steps as int64);
+        var work=single;if(!same){work+=self.WorkBound(v,steps)-single*(v.bounces as int64);}
+        if(work>maxWork){return UpdateResult(false,"RayBudget",self.Revision,self.WitnessPass,self.WitnessTarget,false,false,0);}
+        const invalidated=self.WitnessValid&&!same;
+        const next=(self.Active+1)%3;var previous:int32= -1;var pass:int32=1;
+        if(same){previous=self.Active;pass=self.WitnessPass+1;}else{self.FillDirect(v,steps);}
+        const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
+        self.Bounce(v,steps,previous,next,sky);
+        if(same){self.WitnessPass=pass;}else{self.SaveWitness(v,steps,pass);}
+        self.Active=next;self.Revision+=1;
+        return UpdateResult(true,"",self.Revision,pass,v.bounces,false,invalidated,work);
+    }
     pub fn Solve(v:RealtimeGrid.Volume,steps:int32,maxWork:int64)->SolveReceipt{
         const error=self.Validate(v,steps,maxWork);
         if(error!=""||self.Revision==9223372036854775807){
@@ -206,29 +284,17 @@ pub class Transport {
             return Receipt(false,"RevisionCapacity",self.Revision,0);
         }
         const work=self.WorkBound(v,steps);
+        if(work>maxWork){return Receipt(false,"RayBudget",self.Revision,0);}
         const sky=Pack(SkyQ(v.skyR),SkyQ(v.skyG),SkyQ(v.skyB));
         self.FillDirect(v,steps);
-        // One published field remains untouched. Alternate the other two
-        // preallocated fields; commit the scalar index only after all passes.
         const first=(self.Active+1)%3;const second=(self.Active+2)%3;
         var previous:int32= -1;var next=first;
         for bounce in 0..v.bounces{
-            for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
-                var q:int64=0;
-                if(v.At(x,y,z)==0){
-                    var r:int64=0;var g:int64=0;var b:int64=0;
-                    for dir in 0..6{
-                        const value=self.Ray(v,x,y,z,dir,steps,previous,sky);
-                        r+=Red(value);g+=Green(value);b+=Blue(value);
-                    }
-                    q=Sum(self.Direct.Get(self.Index(x,y,z)),Pack((r+3)/6,(g+3)/6,(b+3)/6));
-                }
-                self.Write(next,self.Index(x,y,z),q);
-            }}}
-            previous=next;
-            if(next==first){next=second;}else{next=first;}
+            self.Bounce(v,steps,previous,next,sky);
+            previous=next;if(next==first){next=second;}else{next=first;}
         }
         self.Active=previous;self.Revision+=1;
+        self.WitnessValid=false;self.WitnessPass=0;self.WitnessTarget=0;
         return Receipt(true,"",self.Revision,work);
     }
     pub fn Sample(x:int32,y:int32,z:int32)->int64{
@@ -255,7 +321,8 @@ pub fn Create(nx:int32,ny:int32,nz:int32,maxCells:int32)->Transport{
     if(dims){count=(nx as int64)*(ny as int64)*(nz as int64);}
     const ok=dims&&maxCells>=1&&maxCells<=MaxReferenceCells&&count<=maxCells;
     var n:int32=0;if(ok){n=count as int32;}
-    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0};
-    for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);t.Direct.Push(0);}
+    const t=new Transport{Valid:ok,Nx:nx,Ny:ny,Nz:nz,Cells:n,A:List.New(),B:List.New(),C:List.New(),Direct:List.New(),Active:0,Revision:0,WitnessValid:false,WitnessPass:0,WitnessTarget:0,WitnessSteps:0,WitnessCount:0,WitnessCells:List.New(),WitnessEnv:List.New(),WitnessPoints:List.New()};
+    for i in 0..n{t.A.Push(0);t.B.Push(0);t.C.Push(0);t.Direct.Push(0);t.WitnessCells.Push(0);}
+    if(ok){for i in 0..14{t.WitnessEnv.Push(0.0);}for i in 0..(RealtimeGrid.MaxLights*7){t.WitnessPoints.Push(0.0);}}
     return t;
 }
