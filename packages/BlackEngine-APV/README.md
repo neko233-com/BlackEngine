@@ -5,10 +5,10 @@
 ## 接入
 
 ```wang
-import "src/ProbeVolume.wang" as apv;
+import "src/ProbeVolume.wang" as ProbeVolume;
 
-fn Room() -> apv.Volume {
-    const v=apv.New();
+fn Room() -> ProbeVolume.Volume {
+    const v=ProbeVolume.New();
     Assert(v.Bounds(0.0,0.0,0.0,8.0,8.0,8.0));
     Assert(v.Sky(0x353749,0x080c17));
     Assert(v.Box(3.9,0.0,0.0,4.1,8.0,8.0));
@@ -65,3 +65,9 @@ try {
 macOS Apple M4 上独立包严格检查 0 条诊断，package-graph 包含一个本地模块与内嵌 jsonwire、utf8。六个无窗口用例分别通过 VM 和 native。覆盖方向、三线性插值、所有角点有效时的薄墙遮光、昼夜混合、绿色地板反弹、预算与换场失败保留。
 
 在 Tidal Garden 的 1920×1080 原生离屏验收中，保持相机和姿态相同，禁用探针贡献后通过了超过 1000 个 RGB 像素变化的检查。这项对照验证光照参数实际影响最终画面。GPU 耗时与其他操作系统尚未验证。
+
+## Wang 工具链验收 / Toolchain verification
+
+本包显式声明 Wang 1.0.11，使用官方已发布的 Mac ARM64 CWANG=0 编译器进行了独立严格所有权检查，Source、WBC、Native 各 6/6 测试通过。只验证本库的确定性 CPU 光照探针逻辑，未验证 TidalGarden 的混合依赖图、GUI、物理 GPU 或整个 BlackEngine。
+
+This dependency-free package is qualified independently on the official Wang 1.0.11 Mac ARM64 target: strict ownership check and six passing cases in each of Source, WBC and Native. No full-engine, GUI, physical GPU or other-platform claim.
