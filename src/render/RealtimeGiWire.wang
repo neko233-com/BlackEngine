@@ -1,0 +1,177 @@
+// BGI1/BGR1 pure immutable request/result wire. A checked result is shape
+// and input binding, never proof that a GPU computed it.
+import "RealtimeGi.wang" as RealtimeGrid;
+import "RealtimeGiTransport.wang" as ProbeTransport;
+@Version("1")
+pub const RequestHeader:int32=128;
+pub const ResultHeader:int32=72;
+pub const MaxRequestBytes:int32=131648;
+pub const MaxResultBytes:int32=393288;
+const MaxEnergy:int64=1048320;
+const MaxRadiance:int64=1048575;
+
+pub class Packet {readonly Ok:bool;readonly Error:string;readonly Data:bytes;}
+fn Bad(error:string)->Packet{return new Packet{Ok:false,Error:error,Data:Bytes.New(0)};}
+fn U32(data:bytes,at:int32)->int64{
+    return (data[at] as int64)+(data[at+1] as int64)*256+(data[at+2] as int64)*65536+(data[at+3] as int64)*16777216;
+}
+fn S32(data:bytes,at:int32)->int32{const n=U32(data,at);if(n>=2147483648){return (n-4294967296) as int32;}return n as int32;}
+fn Put32(var data:bytes,at:int32,n:int64){
+    var v=n;if(v<0){v+=4294967296;}
+    for i in 0..4{data[at+i]=(v%256) as int32;v/=256;}
+}
+fn F64(data:bytes,at:int32)->float64{
+    var n:uint64=0;var i:int32=7;
+    while(i>=0){n=n*(256 as uint64)+(data[at+i] as uint64);i-=1;}
+    return Math.Float64FromBits(n);
+}
+fn PutF64(var data:bytes,at:int32,x:float64){
+    var n:uint64=0;if(x!=0.0){n=Math.Float64ToBits(x);}
+    for i in 0..8{data[at+i]=(n%(256 as uint64)) as int32;n/=(256 as uint64);}
+}
+fn GridQ(x:float64)->int32{return Math.Floor(x*256.0) as int32;}
+fn EnergyQ(x:float64)->int64{return Math.Floor(x*256.0+0.5) as int64;}
+fn DirectionQ(x:float64)->int32{if(x<0.0){return 0-(Math.Floor(0.0-x*256.0+0.5) as int32);}return Math.Floor(x*256.0+0.5) as int32;}
+fn ValidWorld(x:float64)->bool{return x>= -1000000000.0&&x<=1000000000.0;}
+fn ValidEnergy(x:float64)->bool{return x>=0.0&&x<=4095.0;}
+fn ValidDirection(x:float64,y:float64,z:float64)->bool{
+    if(!(x>= -1.0&&x<=1.0&&y>= -1.0&&y<=1.0&&z>= -1.0&&z<=1.0)){return false;}
+    const n=x*x+y*y+z*z;return n>=0.999999&&n<=1.000001;
+}
+fn Material(n:int64)->bool{return n>=0&&n<=4294967295&&(n==0||n>=16777216);}
+fn Work(cells:int64,steps:int64,bounces:int64,points:int64,sun:int64)->int64{
+    var lanes=points*7*steps;
+    if(sun==1){lanes+=7*steps;}else if(sun==2){lanes+=1;}
+    return cells*(6*steps*bounces+lanes);
+}
+fn Cells(nx:int64,ny:int64,nz:int64)->int64{
+    if(nx<3||nx>256||ny<3||ny>256||nz<3||nz>256){return 0;}
+    const n=nx*ny*nz;if(n>ProbeTransport.MaxReferenceCells as int64){return 0;}return n;
+}
+fn CellOffset(nx:int32,ny:int32,x:int32,y:int32,z:int32)->int32{return RequestHeader+4*(x+nx*(y+ny*z));}
+
+pub fn EncodeRequest(v:RealtimeGrid.Volume,steps:int32,maxWork:int64,maxBytes:int32)->Packet{
+    const cells=Cells(v.nx as int64,v.ny as int64,v.nz as int64);
+    if(cells==0||!RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)||!ValidWorld(v.x)||!ValidWorld(v.y)||!ValidWorld(v.z)){return Bad("InvalidVolume");}
+    if(steps<1||steps>64||maxWork<1||maxWork>ProbeTransport.MaxRayWork||v.count<0||v.count>RealtimeGrid.MaxLights||v.lights.Len()!=RealtimeGrid.MaxLights){return Bad("InvalidBudgetOrLights");}
+    if(!ValidEnergy(v.skyR)||!ValidEnergy(v.skyG)||!ValidEnergy(v.skyB)||!ValidEnergy(v.sunR)||!ValidEnergy(v.sunG)||!ValidEnergy(v.sunB)){return Bad("InvalidEnergy");}
+    var sun:int64=0;
+    if(v.sunR!=0.0||v.sunG!=0.0||v.sunB!=0.0){
+        if(!ValidDirection(v.sunX,v.sunY,v.sunZ)){return Bad("InvalidSun");}
+        if(EnergyQ(v.sunR)==0&&EnergyQ(v.sunG)==0&&EnergyQ(v.sunB)==0){return Bad("UnrepresentableSunEnergy");}
+        if(v.sunShadow){sun=1;}else{sun=2;}
+    }
+    const work=Work(cells,steps as int64,v.bounces as int64,v.count as int64,sun);
+    if(work>maxWork){return Bad("WorkBudget");}
+    const pointOffset=RequestHeader+4*(cells as int32);const total=pointOffset+28*v.count;
+    if(total>maxBytes||total>MaxRequestBytes){return Bad("OutputBudget");}
+    const tiles=Math.Ceil(Math.Sqrt((v.ny as float64)*(v.nz as float64)/(v.nx as float64))) as int32;
+    const width=v.nx*tiles;const height=v.nz*((v.ny+tiles-1)/tiles);
+    if(v.tiles!=tiles||v.width!=width||v.height!=height||v.cells.Len()!=width*height){return Bad("InvalidAtlas");}
+    for z in 0..v.nz{for y in 0..v.ny{for x in 0..v.nx{if(!Material(v.At(x,y,z))){return Bad("InvalidMaterial");}}}}
+    for i in 0..v.count{
+        const p=v.lights.Get(i);
+        if(!ValidWorld(p.x)||!ValidWorld(p.y)||!ValidWorld(p.z)||!ValidEnergy(p.r)||!ValidEnergy(p.g)||!ValidEnergy(p.b)){return Bad("InvalidPoint");}
+        const gx=(p.x-v.x)/v.cell;const gy=(p.y-v.y)/v.cell;const gz=(p.z-v.z)/v.cell;const radius=p.radius/v.cell;
+        if(!(gx>=0.0&&gx<(v.nx as float64)&&gy>=0.0&&gy<(v.ny as float64)&&gz>=0.0&&gz<(v.nz as float64)&&radius>=1.0/256.0&&radius<=256.0)){return Bad("InvalidPoint");}
+        if(v.At(GridQ(gx)/256,GridQ(gy)/256,GridQ(gz)/256)!=0){return Bad("PointInsideSolid");}
+    }
+    var out=Bytes.New(total);
+    Put32(out,0,826885954); // BGI1
+    Put32(out,4,RequestHeader as int64);Put32(out,8,total as int64);
+    Put32(out,12,v.nx as int64);Put32(out,16,v.ny as int64);Put32(out,20,v.nz as int64);
+    Put32(out,24,steps as int64);Put32(out,28,v.bounces as int64);Put32(out,32,cells);Put32(out,36,v.count as int64);Put32(out,40,sun);Put32(out,44,work);
+    Put32(out,48,EnergyQ(v.skyR));Put32(out,52,EnergyQ(v.skyG));Put32(out,56,EnergyQ(v.skyB));
+    if(sun!=0){
+        Put32(out,60,EnergyQ(v.sunR));Put32(out,64,EnergyQ(v.sunG));Put32(out,68,EnergyQ(v.sunB));
+        Put32(out,72,DirectionQ(v.sunX) as int64);Put32(out,76,DirectionQ(v.sunY) as int64);Put32(out,80,DirectionQ(v.sunZ) as int64);
+        PutF64(out,84,v.sunX);PutF64(out,92,v.sunY);PutF64(out,100,v.sunZ);
+    }
+    Put32(out,112,RequestHeader as int64);Put32(out,116,pointOffset as int64);
+    for z in 0..v.nz{for y in 0..v.ny{for x in 0..v.nx{Put32(out,CellOffset(v.nx,v.ny,x,y,z),v.At(x,y,z));}}}
+    for i in 0..v.count{
+        const p=v.lights.Get(i);const at=pointOffset+28*i;
+        Put32(out,at,GridQ((p.x-v.x)/v.cell) as int64);Put32(out,at+4,GridQ((p.y-v.y)/v.cell) as int64);Put32(out,at+8,GridQ((p.z-v.z)/v.cell) as int64);
+        Put32(out,at+12,GridQ(p.radius/v.cell) as int64);Put32(out,at+16,EnergyQ(p.r));Put32(out,at+20,EnergyQ(p.g));Put32(out,at+24,EnergyQ(p.b));
+    }
+    return new Packet{Ok:true,Error:"",Data:out};
+}
+
+class Header {
+    readonly Ok:bool;readonly Error:string;readonly Nx:int32;readonly Ny:int32;readonly Nz:int32;
+    readonly Steps:int32;readonly Bounces:int32;readonly Cells:int32;readonly Points:int32;readonly Sun:int32;
+    readonly Work:int64;readonly PointOffset:int32;
+}
+fn Invalid(error:string)->Header{return new Header{Ok:false,Error:error,Nx:0,Ny:0,Nz:0,Steps:0,Bounces:0,Cells:0,Points:0,Sun:0,Work:0,PointOffset:0};}
+fn Inspect(data:bytes)->Header{
+    if(data.Len()<RequestHeader||data.Len()>MaxRequestBytes||U32(data,0)!=826885954||U32(data,4)!=RequestHeader as int64||U32(data,8)!=data.Len() as int64){return Invalid("RequestHeader");}
+    const nx=U32(data,12);const ny=U32(data,16);const nz=U32(data,20);const cells=Cells(nx,ny,nz);
+    const steps=U32(data,24);const bounces=U32(data,28);const points=U32(data,36);const sun=U32(data,40);
+    if(cells==0||U32(data,32)!=cells||steps<1||steps>64||bounces<1||bounces>4||points>16||sun>2){return Invalid("RequestShape");}
+    const work=Work(cells,steps,bounces,points,sun);
+    if(work>ProbeTransport.MaxRayWork||U32(data,44)!=work){return Invalid("RequestWork");}
+    const pointOffset=RequestHeader+4*(cells as int32);
+    if(U32(data,108)!=0||U32(data,112)!=RequestHeader as int64||U32(data,116)!=pointOffset as int64||U32(data,120)!=0||U32(data,124)!=0||data.Len()!=pointOffset+28*(points as int32)){return Invalid("RequestExtent");}
+    for i in 0..6{if(U32(data,48+i*4)>MaxEnergy){return Invalid("RequestEnergy");}}
+    if(sun==0){for i in 60..108{if(data[i]!=0){return Invalid("InactiveSun");}}}
+    else{
+        if(U32(data,60)+U32(data,64)+U32(data,68)==0){return Invalid("SunEnergy");}
+        const x=F64(data,84);const y=F64(data,92);const z=F64(data,100);
+        if(!ValidDirection(x,y,z)||DirectionQ(x)!=S32(data,72)||DirectionQ(y)!=S32(data,76)||DirectionQ(z)!=S32(data,80)){return Invalid("SunDirection");}
+        if((x==0.0&&data[91]!=0)||(y==0.0&&data[99]!=0)||(z==0.0&&data[107]!=0)){return Invalid("SunZero");}
+    }
+    for i in 0..cells as int32{if(!Material(U32(data,RequestHeader+4*i))){return Invalid("RequestMaterial");}}
+    for i in 0..points as int32{
+        const at=pointOffset+28*i;const x=U32(data,at);const y=U32(data,at+4);const z=U32(data,at+8);const radius=U32(data,at+12);
+        if(x>=nx*256||y>=ny*256||z>=nz*256||radius<1||radius>65536||U32(data,at+16)>MaxEnergy||U32(data,at+20)>MaxEnergy||U32(data,at+24)>MaxEnergy){return Invalid("RequestPoint");}
+        if(U32(data,CellOffset(nx as int32,ny as int32,(x/256) as int32,(y/256) as int32,(z/256) as int32))!=0){return Invalid("PointInsideSolid");}
+    }
+    return new Header{Ok:true,Error:"",Nx:nx as int32,Ny:ny as int32,Nz:nz as int32,Steps:steps as int32,Bounces:bounces as int32,Cells:cells as int32,Points:points as int32,Sun:sun as int32,Work:work,PointOffset:pointOffset};
+}
+
+pub fn ValidRequest(data:bytes)->bool{return Inspect(data).Ok;}
+fn Energy(data:bytes,at:int32)->float64{return (U32(data,at) as float64)/256.0;}
+// No second transport algorithm: reconstruct the canonical Q8 inputs then
+// execute the actual qualified reference transport on the normalized grid.
+pub fn CpuReference(data:bytes,maxOutputBytes:int32)->Packet{
+    const h=Inspect(data);if(!h.Ok){return Bad(h.Error);}
+    const total=ResultHeader+h.Cells*12;
+    if(total>maxOutputBytes||total>MaxResultBytes){return Bad("OutputBudget");}
+    const v=RealtimeGrid.New(0.0,0.0,0.0,h.Nx,h.Ny,h.Nz,1.0,h.Bounces);
+    for z in 0..h.Nz{for y in 0..h.Ny{for x in 0..h.Nx{
+        const m=U32(data,CellOffset(h.Nx,h.Ny,x,y,z));const i=v.Index(x,y,z);v.cells.Set(i,m);v.original.Set(i,m);
+    }}}
+    v.Sky(Energy(data,48),Energy(data,52),Energy(data,56));
+    if(h.Sun!=0){v.sunX=F64(data,84);v.sunY=F64(data,92);v.sunZ=F64(data,100);v.sunR=Energy(data,60);v.sunG=Energy(data,64);v.sunB=Energy(data,68);v.sunShadow=h.Sun==1;}
+    for i in 0..h.Points{
+        const at=h.PointOffset+28*i;
+        if(!v.Light(Energy(data,at),Energy(data,at+4),Energy(data,at+8),Energy(data,at+16),Energy(data,at+20),Energy(data,at+24),Energy(data,at+12))){return Bad("PointReconstruction");}
+    }
+    const t=ProbeTransport.Create(h.Nx,h.Ny,h.Nz,h.Cells);
+    const solved=t.Solve(v,h.Steps,h.Work);if(!solved.Ok||solved.RayWorkBound!=h.Work){return Bad("ReferenceRefusal");}
+    var out=Bytes.New(total);
+    Put32(out,0,827475778); // BGR1
+    Put32(out,4,ResultHeader as int64);Put32(out,8,total as int64);
+    Put32(out,12,h.Nx as int64);Put32(out,16,h.Ny as int64);Put32(out,20,h.Nz as int64);
+    Put32(out,24,h.Cells as int64);Put32(out,28,h.Bounces as int64);Put32(out,32,h.Work);
+    const digest=Crypto.HexDecodeBytes(Crypto.Sha256Hex(Crypto.HexEncode(data)));
+    for i in 0..32{out[40+i]=digest[i];}
+    var at=ResultHeader;
+    for z in 0..h.Nz{for y in 0..h.Ny{for x in 0..h.Nx{
+        const q=t.Sample(x,y,z);Put32(out,at,ProbeTransport.Red(q));Put32(out,at+4,ProbeTransport.Green(q));Put32(out,at+8,ProbeTransport.Blue(q));at+=12;
+    }}}
+    return new Packet{Ok:true,Error:"",Data:out};
+}
+// Structural result validation and exact request digest binding only.
+pub fn ValidResult(data:bytes,result:bytes)->bool{
+    const h=Inspect(data);if(!h.Ok||result.Len()!=ResultHeader+h.Cells*12||result.Len()>MaxResultBytes){return false;}
+    if(U32(result,0)!=827475778||U32(result,4)!=ResultHeader as int64||U32(result,8)!=result.Len() as int64||U32(result,12)!=h.Nx as int64||U32(result,16)!=h.Ny as int64||U32(result,20)!=h.Nz as int64||U32(result,24)!=h.Cells as int64||U32(result,28)!=h.Bounces as int64||U32(result,32)!=h.Work||U32(result,36)!=0){return false;}
+    const digest=Crypto.HexDecodeBytes(Crypto.Sha256Hex(Crypto.HexEncode(data)));
+    for i in 0..32{if(result[40+i]!=digest[i]){return false;}}
+    for i in 0..h.Cells{
+        const at=ResultHeader+12*i;const r=U32(result,at);const g=U32(result,at+4);const b=U32(result,at+8);
+        if(r>MaxRadiance||g>MaxRadiance||b>MaxRadiance){return false;}
+        if(U32(data,RequestHeader+4*i)!=0&&(r!=0||g!=0||b!=0)){return false;}
+    }
+    return true;
+}
