@@ -4,15 +4,15 @@
 
 ```toml
 [dependencies]
-openidea = { path = "../packages/BlackEngine-IDE-OpenIdea" }
+OpenIdea = { path = "../packages/BlackEngine-IDE-OpenIdea" }
 ```
 
 ```wang
-import openidea;
+import OpenIdea;
 @Version("1")
 
 pub fn Target(root:string,manifest:string,exe:string)->List<string>{
-    const plan=openidea.Plan(root,manifest,"src/角色 AI.wang",exe,12,5);
+    const plan=OpenIdea.Plan(root,manifest,"src/角色 AI.wang",exe,12,5);
     if(!plan.ok){Panic(plan.error);}
     return plan.args;
 }

@@ -4,15 +4,15 @@
 
 ```toml
 [dependencies]
-vscode = { path = "../packages/BlackEngine-IDE-VSCode" }
+VsCode = { path = "../packages/BlackEngine-IDE-VSCode" }
 ```
 
 ```wang
-import vscode;
+import VsCode;
 @Version("1")
 
 pub fn Target(root:string,manifest:string,exe:string)->List<string>{
-    const plan=vscode.Plan(root,manifest,"src/手牌 UI.wang",exe,12,5);
+    const plan=VsCode.Plan(root,manifest,"src/手牌 UI.wang",exe,12,5);
     if(!plan.ok){Panic(plan.error);}
     return plan.args;
 }

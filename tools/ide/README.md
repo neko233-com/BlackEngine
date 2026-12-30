@@ -44,9 +44,10 @@ $w=Get-Wang
 $cache=Join-Path $PWD 'build/native-tests'
 Push-Location tools/ide
 try {
-    Invoke-BeProcess $w @('check','src/main.wang','--ownership') 50
+    Invoke-BeProcess $w @('check','.','--ownership') 50
     Invoke-BeProcess $w @('check','tests/Dispatch.test.wang','--ownership') 50
     Invoke-BeProcess $w @('test','tests/Dispatch.test.wang','--strict') 90
+    Invoke-BeProcess $w @('test','tests/Dispatch.test.wang','--strict','--wbc') 90
     Invoke-BeProcess $w @('test','tests/Dispatch.test.wang','--strict','--native','--native-cache-dir',$cache) 90
 } finally { Pop-Location }
 pwsh -NoProfile -File ./tools/test-ide.ps1 -Code $code
