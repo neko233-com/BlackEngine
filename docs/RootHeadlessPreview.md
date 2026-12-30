@@ -7,3 +7,5 @@ Official Wang 1.0.11 Mac ARM64 (`CWANG=0`, compiler SHA-256 `da1e03b7ec26f5a5111
 Additional private migration diagnostics: the existing DisplayProfile and RenderDensity test leaves were adapted to canonical aliases and checked as local test graphs; Source/native 7/7 each, WBC RenderDensity 1/1 passed, DisplayProfile 6/6 failed before execution due to a mandatory module array initializer not lowerable. That genuine WBC failure remains an explicit corrective task, not a pass or skipped case. Full mixed `tests/wang.toml` graph remains separate.
 
 The next actual 0.5.0 candidate will separately bind the qualified compiler/target, final clean source and executable, package checksum and native smoke receipts. Do not relabel this preview witness or substitute the old full runtime locks.
+
+Development-only EAC correction: a private scalar packed table replaces the mandatory global array after independent 128-lane equivalence review. The three adapted local test leaves and a manual standard Linux x64 qualification workflow are now present; actual results are pending. This is not the final 0.5.0 source or package qualification.

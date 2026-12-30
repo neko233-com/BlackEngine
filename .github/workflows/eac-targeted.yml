@@ -1,0 +1,133 @@
+name: BlackEngine targeted EAC source qualification
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      source_tree:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  targeted:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE: ${{ inputs.source_commit }}
+      TREE: ${{ inputs.source_tree }}
+      CWANG: '0'
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact compiler and bounded local test closure
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE" && "$(git rev-parse HEAD^{tree})" == "$TREE" && -z "$(git status --porcelain)" ]]
+          [[ "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]
+          work="$(mktemp -d "$RUNNER_TEMP/be-eac.XXXXXXXX")"
+          echo "BE_EAC_WORK=$work" >> "$GITHUB_ENV"
+          mkdir "$work/source" "$work/home" "$work/empty" "$work/evidence"
+          archive=wang-1.0.11-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --max-time 120 --max-filesize 40000000 "https://github.com/neko233-com/wang-mig/releases/download/v1.0.11/$archive" -o "$work/$archive"
+          python3 - "$work" "$archive" <<'PYTHON'
+          import hashlib,json,os,pathlib,re,stat,subprocess,sys,tarfile
+          w=pathlib.Path(sys.argv[1]); a=w/sys.argv[2]; assert a.stat().st_size==38585678
+          assert hashlib.sha256(a.read_bytes()).hexdigest()=='5e9f12f766e84d091062fcb40e28568d39519cfb113e1acad727c289e8f1808d'
+          with tarfile.open(a,'r:gz') as t:
+              rows=t.getmembers(); assert len(rows)==1 and rows[0].name=='wang' and rows[0].isreg() and 0<rows[0].size<=268435456
+              b=t.extractfile(rows[0]).read()
+          assert hashlib.sha256(b).hexdigest()=='6d9e46b347e4f833bdf36102db3267db7957fd7df71aff0c242ab5cf8816b5e2'
+          compiler=w/'wang'; compiler.write_bytes(b);compiler.chmod(0o700)
+          src=w/'source'; hashes={}
+          paths=[
+              'packages/asset-library/src/Gzip.wang',
+              'packages/asset-library/src/SimdPolicy.wang',
+              'src/core/Bmath.wang',
+              'src/core/Deflate.wang',
+              'src/core/Image.wang',
+              'src/core/ImageIo.wang',
+              'src/core/Png.wang',
+              'src/core/PngDecode.wang',
+              'src/core/PngPalette.wang',
+              'src/core/Scene.wang',
+              'src/core/Texture.wang',
+              'src/core/TextureAstc.wang',
+              'src/core/TextureAstcColor.wang',
+              'src/core/TextureAstcWeights.wang',
+              'src/core/TextureBc.wang',
+              'src/core/TextureBc7.wang',
+              'src/core/TextureBc7Tables.wang',
+              'src/core/TextureEtc2.wang',
+              'src/main.wang',
+              'src/platform/BackendAndroid.wang',
+              'src/platform/BackendIos.wang',
+              'src/platform/BackendSoft.wang',
+              'src/platform/BackendSwitch.wang',
+              'src/platform/BackendWeb.wang',
+              'src/platform/BackendWechat.wang',
+              'src/platform/Platform.wang',
+              'src/render/AutoGi.wang',
+              'src/render/DisplayCapture.wang',
+              'src/render/DisplayProfile.wang',
+              'src/render/Pipeline.wang',
+              'src/render/Post.wang',
+              'src/render/Raster.wang',
+              'src/render/RenderDensity.wang',
+              'src/render/Shade.wang',
+              'src/render/Shadow.wang',
+              'tests/DisplayProfile.test.wang',
+              'tests/RenderDensity.test.wang',
+              'tests/TextureEtc2.test.wang',
+          ]
+          assert len(paths)==len(set(paths))==38
+          for name in paths:
+              p=pathlib.Path(name); assert p.is_file() and not p.is_symlink() and 0<p.stat().st_size<=2*1024*1024
+              raw=subprocess.check_output(['git','show','HEAD:'+name]);assert raw==p.read_bytes();q=src/p;q.parent.mkdir(parents=True,exist_ok=True);q.write_bytes(raw);hashes[name]=hashlib.sha256(raw).hexdigest()
+          (w/'evidence/source.json').write_text(json.dumps({'commit':os.environ['SOURCE'],'tree':os.environ['TREE'],'compiler_sha256':hashlib.sha256(b).hexdigest(),'scope':'only 38 exact source files; pure local tests, not mixed tests project','files':hashes},sort_keys=True)+'\n')
+          env={'CWANG':'0','PATH':str(w/'empty'),'HOME':str(w/'home'),'TMPDIR':str(w),'WANG_SANDBOX':str(src),'LC_ALL':'C'}
+          cases={'tests/DisplayProfile.test.wang':6,'tests/RenderDensity.test.wang':1,'tests/TextureEtc2.test.wang':12}
+          all_ok=True; records=[]
+          for file,n in cases.items():
+              label=pathlib.Path(file).stem
+              (src/'wang.toml').write_text('[package]\nname="BlackEngineEacLocalTestProbe"\nversion="0.0.0"\nentry="'+file+'"\n')
+              for backend,args in [('strict',['check','.','--ownership','--json']),('source',['test',file,'--strict','-j','1']),('wbc',['test',file,'--strict','-j','1','--wbc']),('native',['test',file,'--strict','-j','1','--native'])]:
+                  try:
+                      r=subprocess.run([str(compiler),*args],cwd=src,env=env,capture_output=True,timeout=180)
+                      out,err,code=r.stdout,r.stderr,r.returncode
+                  except subprocess.TimeoutExpired as e:
+                      out,err,code=e.stdout or b'',e.stderr or b'',124
+                  assert len(out)<=2*1024*1024 and len(err)<=2*1024*1024
+                  (w/'evidence'/f'{label}-{backend}.out').write_bytes(out);(w/'evidence'/f'{label}-{backend}.err').write_bytes(err)
+                  ok=False
+                  if code==0:
+                      if backend=='strict':
+                          x=json.loads(out);ok=x.get('ok') is True and x.get('ownership')=='strict' and x.get('diagnostics')==[]
+                      elif backend=='source':ok=re.findall(rb'(?m)^result: (\d+) passed, 0 skipped, 0 failed, (\d+) total$',out)==[(str(n).encode(),str(n).encode())]
+                      elif backend=='wbc':
+                          x=re.findall(rb'(?m)^WBC test result: (.+)$',out);ok=len(x)==1 and json.loads(x[0])=={'failed':0,'files':1,'passed':n,'skipped':0,'total':n,'unsupported':0}
+                      else:ok=re.findall(rb'(?m)^native: (\d+) passed, 0 failed, 0 unsupported, 1 file\(s\)$',out)==[str(n).encode()]
+                  records.append({'file':file,'mode':backend,'expected':n,'exit':code,'passed_gate':ok,'stdout_sha256':hashlib.sha256(out).hexdigest(),'stderr_sha256':hashlib.sha256(err).hexdigest()});all_ok &= ok
+                  print(label,backend,code,ok,flush=True)
+                  if code==124:
+                      # Timeout leaves child custody uncertain: stop all further launches.
+                      (w/'evidence/summary.json').write_text(json.dumps({'ok':False,'rows':records,'scope':'targeted pure local test closure only','reason':'watchdog; further execution withheld'},sort_keys=True)+'\n')
+                      raise SystemExit(124)
+          (w/'evidence/summary.json').write_text(json.dumps({'ok':all_ok,'rows':records,'scope':'targeted pure local test closure only'},sort_keys=True)+'\n')
+          assert all_ok, 'one or more exact affected gates did not qualify'
+          PYTHON
+          [[ -z "$(git status --porcelain)" ]]
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: always() && env.BE_EAC_WORK != ''
+        with:
+          name: blackengine-eac-targeted-${{ inputs.source_commit }}
+          path: ${{ env.BE_EAC_WORK }}/evidence/
+          if-no-files-found: error
+          retention-days: 1
