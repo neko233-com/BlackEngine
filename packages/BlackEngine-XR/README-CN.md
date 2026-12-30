@@ -7,10 +7,15 @@
 - 缺失能力返回 `false` 并带 `platform: feature <name> not available`，不构造任何回退路径。
 - 帧应用前先核对发送方声明和本地能力。过期平面、锚点或不受支持的载荷被拒绝时，位姿、tick 和追踪对象保持原值。快照恢复只接收 `xr-snapshot/1`。
 
-无窗口验收（不打开 GUI、不访问设备）：
+无窗口验收（不打开 GUI、不访问设备）：使用已独立核验的官方 Wang 1.0.11（Mac ARM64、CWANG=0），所有权严格检查零诊断；两个测试文件共 17 个原有用例，Source、WBC、Native 各全部通过（51 次执行，无跳过、失败或不支持）。本次只迁移规范 import 别名，不改变 XR 协议和逻辑。引擎声明是计划中的 BlackEngine 0.5.0 最低版本要求，不代表完整引擎或未来版本已经验收。
 
-```powershell
-pwsh -NoProfile -File ./tools/test-xr.ps1
+在本包根目录使用已核验的官方编译器执行：
+
+```sh
+CWANG=0 wang check . --ownership
+CWANG=0 wang test tests --strict -j 1 --result-json
+CWANG=0 wang test tests --wbc --strict -j 1 --result-json
+CWANG=0 wang test tests --native --strict -j 1
 ```
 
 架构与明确未验证的硬件目标见 [docs/xr.md](../../docs/xr.md)。

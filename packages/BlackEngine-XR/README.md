@@ -7,10 +7,15 @@ Optional, dependency-free, pure Wang XR capability abstraction for future platfo
 - Missing capabilities return `false` with `platform: feature <name> not available`; no fallback path is invented.
 - Frame application checks declared and local capabilities before changing tracking state. Expired planes or anchors are rejected with the current pose, tick and tracks intact. Snapshot restore requires `xr-snapshot/1`.
 
-Headless verification (no GUI, no device):
+Headless qualification (no GUI, no device) with the independently verified official Wang 1.0.11 Mac ARM64 compiler, CWANG=0. Strict ownership: zero diagnostics; all 17 existing cases across the two test files passed in each Source, WBC and Native lane (51 executions, no skips, failures or unsupported cases). The canonical import migration changed aliases only, not the XR protocol or behavior. The engine sidecar is a minimum requirement for the planned BlackEngine 0.5.0 release, not a claim of full-engine or future-release qualification.
 
-```powershell
-pwsh -NoProfile -File ./tools/test-xr.ps1
+From this package root, using the exact verified official compiler:
+
+```sh
+CWANG=0 wang check . --ownership
+CWANG=0 wang test tests --strict -j 1 --result-json
+CWANG=0 wang test tests --wbc --strict -j 1 --result-json
+CWANG=0 wang test tests --native --strict -j 1
 ```
 
 Architecture and explicit unverified hardware targets: [docs/xr.md](../../docs/xr.md).
