@@ -26,6 +26,14 @@ fn PacketBad(e:string,r:int64)->PacketReceipt{return new PacketReceipt{Ok:false,
 
 pub class DirectionalReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly TransportRevision:int64;readonly Reused:bool;readonly RayWorkBound:int64;}
 fn DirectionBad(e:string,r:int64,t:int64)->DirectionalReceipt{return new DirectionalReceipt{Ok:false,Error:e,Revision:r,TransportRevision:t,Reused:false,RayWorkBound:0};}
+// Face policy is explicit and local to this solve. Sky is a caller-declared
+// true exterior; unknown internal faces are dark; coarse uses the actual
+// adjacent-level directional snapshot, never averaged irradiance.
+pub const FineFaceDark:int32=0;
+pub const FineFaceCoarse:int32=1;
+pub const FineFaceExterior:int32=2;
+pub class FineSliceReceipt{readonly Ok:bool;readonly Error:string;readonly FineRevision:int64;readonly CoarseRevision:int64;readonly CoarseTransportRevision:int64;readonly RayWorkBound:int64;readonly Width:int32;readonly Height:int32;readonly Y:int32;readonly Rgba:bytes;}
+fn FineBad(e:string,f:int64,c:int64)->FineSliceReceipt{return new FineSliceReceipt{Ok:false,Error:e,FineRevision:f,CoarseRevision:c,CoarseTransportRevision:0,RayWorkBound:0,Width:0,Height:0,Y:0,Rgba:Bytes.New(0)};}
 // Tile anchor bound ensures exact anchor*8 falls inside the boundary logical
 // coordinate budget (±2^57). No world-large float conversion.
 fn DirectionAnchor(n:int64)->bool{return n>= -18014398509481984&&n<=18014398509481984;}
@@ -201,6 +209,34 @@ pub class Cache{
         const result=self.DirTransport.FillBoundaryFace(self.DirVolume,boundary,face,maxWork,generation,geometry,lighting);
         if(!result.Ok){return DirectionBad(result.Error,self.Revision,prior);}
         return new DirectionalReceipt{Ok:true,Error:"",Revision:self.Revision,TransportRevision:prior,Reused:false,RayWorkBound:result.RayWorkBound};
+    }
+    // A synchronous bounded two-level operation returns a detached complete
+    // fine slice, never a live externally mutable boundary or stale cached
+    // result. Both owner caches remain unchanged (including on failure).
+    pub fn SolveFineSlice(coarse:Cache,expectedFineRevision:int64,expectedCoarseRevision:int64,level:int32,generation:int64,geometry:int64,lighting:int64,steps:int32,bounces:int32,faces:List<int32>,y:int32,maxWork:int64,maxBytes:int32)->FineSliceReceipt{
+        const fineRevision=self.Revision;const coarseRevision=coarse.Revision;
+        if(self.Token!=0||!self.Initialized||expectedFineRevision!=fineRevision||self.LightRevision!=fineRevision){return FineBad("StaleFineScene",fineRevision,coarseRevision);}
+        if(coarse.Token!=0||!coarse.Initialized||expectedCoarseRevision!=coarseRevision||coarse.LightRevision!=coarseRevision||coarse.DirRevision!=coarseRevision||coarse.DirGeneration!=generation||coarse.DirGeometry!=geometry||coarse.DirLighting!=lighting){return FineBad("StaleCoarseSource",fineRevision,coarseRevision);}
+        if(self.LightCount!=0||coarse.LightCount!=0){return FineBad("FineDirectUnsupported",fineRevision,coarseRevision);}
+        if(level<0||level>=30||coarse.DirLevel!=level+1||generation<=0||geometry<=0||lighting<=0||!DirectionAnchor(self.X)||!DirectionAnchor(self.Y)||!DirectionAnchor(self.Z)){return FineBad("FineIdentity",fineRevision,coarseRevision);}
+        const n=self.Side*8;const cells=n*n*n;const faceSize=n*n;const facesTotal=6*faceSize;
+        if(steps<1||steps>64||bounces<1||bounces>4||maxWork<1||maxWork>Transport.MaxRayWork||faces.Len()!=6||y<0||y>=n||maxBytes<4*faceSize){return FineBad("FineBudget",fineRevision,coarseRevision);}
+        var coarseFaces:int32=0;for face in 0..6{const policy=faces.Get(face);if(policy==FineFaceCoarse){coarseFaces+=1;}else if(policy!=FineFaceDark&&policy!=FineFaceExterior){return FineBad("FineFacePolicy",fineRevision,coarseRevision);}}
+        if(coarseFaces==0){return FineBad("FineFacePolicy",fineRevision,coarseRevision);}
+        const faceWork=(faceSize as int64)*(coarse.DirSteps as int64);const fineWork=(cells as int64)*6*(steps as int64)*(bounces as int64);const total=fineWork+faceWork*(coarseFaces as int64);
+        if(total>maxWork){return FineBad("RayBudget",fineRevision,coarseRevision);}
+        const boundary=Transport.CreateBoundary(n,n,n,level,self.X*8,self.Y*8,self.Z*8,generation,geometry,lighting,facesTotal);
+        if(!boundary.Ready()){return FineBad("FineBoundary",fineRevision,coarseRevision);}
+        for face in 0..6{
+            const policy=faces.Get(face);
+            if(policy==FineFaceCoarse){const r=coarse.FillDirectionalFace(coarseRevision,boundary,face,faceWork,generation,geometry,lighting);if(!r.Ok){return FineBad(r.Error,fineRevision,coarseRevision);}}
+            else{var value=Transport.BoundaryDark;if(policy==FineFaceExterior){value=Transport.BoundaryExterior;}if(!boundary.FillFace(face,value)){return FineBad("FineBoundary",fineRevision,coarseRevision);}}
+        }
+        const volume=self.BuildVolume(bounces);if(!boundary.Seal(volume)){return FineBad("FineBoundary",fineRevision,coarseRevision);}
+        const solver=Transport.Create(n,n,n,cells);const result=solver.SolveBoundary(volume,steps,fineWork,boundary,level,self.X*8,self.Y*8,self.Z*8,generation,geometry,lighting);
+        if(!result.Ok){return FineBad(result.Error,fineRevision,coarseRevision);}
+        const rgba=solver.SliceRgba8(y,maxBytes);if(rgba.Len()!=faceSize*4){return FineBad("FineReadback",fineRevision,coarseRevision);}
+        return new FineSliceReceipt{Ok:true,Error:"",FineRevision:fineRevision,CoarseRevision:coarseRevision,CoarseTransportRevision:coarse.DirTransport.PublishedRevision(),RayWorkBound:total,Width:n,Height:n,Y:y,Rgba:rgba};
     }
     pub fn CopyPacket(expectedRevision:int64,maxBytes:int32)->bytes{
         if(expectedRevision!=self.Revision||self.PacketRevision!=self.Revision||self.PacketRevision==0||self.Cached.Len()>maxBytes){return Bytes.New(0);}
