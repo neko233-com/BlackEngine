@@ -60,3 +60,7 @@ wang test --native tests/<Suite>.test.wang
 ## 许可
 
 见 `LICENSE`。
+
+## Wang / BlackEngine 兼容性
+
+要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定WangJson公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。实际官方Mac ARM64 CWANG=0严格零（154/4函数/模块），原3测试文件Source VM/WBC/native各 **6/6**。仅此单仓源码范围，独立安装待验证，不声称完整引擎或其他平台。

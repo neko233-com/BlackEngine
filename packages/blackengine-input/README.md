@@ -60,3 +60,7 @@ wang test --native tests/<Suite>.test.wang
 ## License
 
 See `LICENSE`.
+
+## Wang / BlackEngine compatibility
+
+Requires Wang **1.0.11**, declares BlackEngine **>=0.5.0**, exact v3 lock pins `WangJson` public commit `773cb30ac82968053c8108b3193bffce6f522b84`. Official Mac ARM64 stock CWANG=0 strict ownership zero (154/4 functions/modules), original three test files each Source VM/WBC/native **6/6**, exact raw receipt `a1f0ae2f88bfddce610b8aeb4e609f9d46dab206a746706f027b7a9cd5bc080f`. Scope exact mono package source only, independent installed source selector pending; no full engine/platform or physical claim.
