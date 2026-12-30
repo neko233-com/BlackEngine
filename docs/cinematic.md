@@ -82,7 +82,7 @@ Assert(render.Add(r,reverse));
 if (!render.RenderTimeline(r,sc,state)) { Panic(r.error); }
 ```
 
-只在初始化时创建 `Rig`、添加关键帧。每次刷新可调用 `render.RenderTimeline` 或 `render.Render(r,sc,ms)`，成功后读取 `r.output`。时间轴接口只读取 [TimelineState](../src/animation/Timeline.wang) 的 `time_ms`，由宿主调用 `TimelineAdvance` 控制速度、方向和循环。只需相机时可调用 `film.SampleKeys(keys,ms)` 直接采样镜头数据，无需为每次采样分配图像。若宿主自行渲染，可先定位，再把同一相机下的 RGB8 和深度写入 `r.raw`，最后调用 `render.Develop(r)`。返回 `false` 时读取 `r.error`。
+只在初始化时创建 `Rig`、添加关键帧。每次刷新可调用 `render.RenderTimeline` 或 `render.Render(r,sc,ms)`，成功后读取 `r.output`。时间轴接口只读取 [TimelineState](../packages/BlackEngine-Timeline/src/Timeline.wang) 的 `time_ms`，由宿主调用 `TimelineAdvance` 控制速度、方向和循环。只需相机时可调用 `film.SampleKeys(keys,ms)` 直接采样镜头数据，无需为每次采样分配图像。若宿主自行渲染，可先定位，再把同一相机下的 RGB8 和深度写入 `r.raw`，最后调用 `render.Develop(r)`。返回 `false` 时读取 `r.error`。
 
 - 关键帧在 0 至 86,400,000 毫秒内严格递增，最多 4096 个。`Add` 复制位置、目标与镜头参数。改动原对象不影响已添加的镜头。时间早于首帧或晚于尾帧时保持端点，负时间被拒绝。
 - 相机默认向上为世界 Y。镜头时间轴的垂直视角使用备用向上轴。`Add` 保留原有的非垂直关键帧约束。默认使用按时间加权的三次 Hermite 曲线，镜头参数平滑缓入缓出。起点键设置 `smooth=false` 可使该段线性插值。目标键设置 `cut=true` 后，前一帧保持到切点，切点处直接切换。

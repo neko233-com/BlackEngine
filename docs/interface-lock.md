@@ -1852,7 +1852,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 ## 2026-12-22 Animator、全身 GLB 与原生蒙皮
 
-[Animator](../src/animation/Animator.wang) 和 [Timeline](../src/animation/Timeline.wang) 的公开读值允许调用方保留跨帧快照。帧内只读当前姿态可直接遍历 `st.pose.entries` 的有效前缀。`AnimatorPose(st)` 返回独立快照。`MachineNodeAt(m,i)` 返回含独立片段的节点快照。控制器在创建时固定机器内容，后续编辑应重建控制器。
+[Animator](../packages/BlackEngine-Animator/src/Animator.wang) 和 [Timeline](../packages/BlackEngine-Timeline/src/Timeline.wang) 的公开读值允许调用方保留跨帧快照。帧内只读当前姿态可直接遍历 `st.pose.entries` 的有效前缀。`AnimatorPose(st)` 返回独立快照。`MachineNodeAt(m,i)` 返回含独立片段的节点快照。控制器在创建时固定机器内容，后续编辑应重建控制器。
 
 - `AnimatorPlay(st,ctrl,id:int64,fade_ms:int64) -> bool` 显式切换或重启。`AnimatorAdvance(st,ctrl,dt_ms:int64,input:Map<string,int64>) -> int64` 按注册顺序选择至多一条可用过渡并推进整数毫秒时钟，返回触发数。内置通道采样沿用 `AnimatorUpdate`。
 - `AnimatorNextTime(st,ctrl,dt_ms)` 与 `AnimatorNextBlendWeight(ctrl,dt_ms)` 只预测当前播放和混合，不检查新转移。`AnimatorBlendWeight(ctrl)` 及预测结果使用千分制。中断以当前已显示的姿态为起点。首尾权重保留原通道集合，旋转走最短弧。
@@ -2046,7 +2046,7 @@ pub fn LastError(s: Store) -> string
 
 [RenderDensity](../src/render/RenderDensity.wang) 的 DefaultDensity() 为 2，DefaultPercent() 为 200。ValidDensity 在乘法之前限制倍率和目标尺寸。ScaleRatio 分离窗口逻辑点、场景像素和背板像素。软件入口显式指定的预设和比例保留原意。参见 2× 验收。
 
-[Timeline](../src/animation/Timeline.wang) 的 TimelineSample(tl, st, out) 现在使用 TimelineBufferNew(capacity) 创建的缓冲。旧调用应把裸列表改为这个缓冲，并读取 out.values 的有效前缀。TimelineEventList 返回独立快照。只读事件使用 TimelineEventCount 和 TimelineEventAt。TimelineSeek 清除事件窗口、循环计数和不足 1 ms 的余量。[Animator](../src/animation/Animator.wang) 的 AnimatorPose 返回独立姿态快照，实时遍历可以读取当前 pose 的有效前缀。新增 Vec3.NormalizeInto(x,y,z) 只在向量可归一化时就地更新。
+[Timeline](../packages/BlackEngine-Timeline/src/Timeline.wang) 的 TimelineSample(tl, st, out) 现在使用 TimelineBufferNew(capacity) 创建的缓冲。旧调用应把裸列表改为这个缓冲，并读取 out.values 的有效前缀。TimelineEventList 返回独立快照。只读事件使用 TimelineEventCount 和 TimelineEventAt。TimelineSeek 清除事件窗口、循环计数和不足 1 ms 的余量。[Animator](../packages/BlackEngine-Animator/src/Animator.wang) 的 AnimatorPose 返回独立姿态快照，实时遍历可以读取当前 pose 的有效前缀。新增 Vec3.NormalizeInto(x,y,z) 只在向量可归一化时就地更新。
 
 ## 2026-12-23 vbuilder 默认技能与自动拉取接口
 

@@ -1,6 +1,6 @@
 # Timeline + Animator（纯 Wang，确定性）
 
-`src/animation/Timeline.wang` 与 `src/animation/Animator.wang` 是可选叶子库：
+`packages/BlackEngine-Timeline/src/Timeline.wang` 与 `packages/BlackEngine-Animator/src/Animator.wang` 是可选叶子库：
 `main.wang` 不导入，不使用即零字节进入产物。二者都不依赖时钟、随机源或全局可变变量；
 `(state, dt, input) -> state` 由整数参数完整决定，同一序列双端逐位一致。
 
@@ -44,31 +44,31 @@ Unity Animator 的历史包袱在这里**不存在**，不是"更温和的实现
 ## 使用面
 
 ```wang
-import "../src/animation/Timeline.wang" as tl;
-import "../src/animation/Animator.wang" as anim;
+import "../packages/BlackEngine-Timeline/src/Timeline.wang" as TimelineModel;
+import "../packages/BlackEngine-Animator/src/Animator.wang" as AnimatorModel;
 
 // Timeline
-const tr = tl.TrackNew("root.x", [0, 500, 1000], [0, 5000, 10000]);
-const timeline = tl.TimelineNew(1000);
-tl.TimelineAdd(timeline, tr);
-tl.TimelineSetEvents(timeline, tl.EventTrackNew([200, 700], [11, 22]));
-const st = tl.TimelineStateNew(1000, true, 1000);
-tl.TimelineAdvanceWithEvents(st, timeline.events, 400);
-const v = tl.TimelineSampleSum(timeline, st); // 4000（weight 默认 1000）
+const tr = TimelineModel.TrackNew("root.x", [0, 500, 1000], [0, 5000, 10000]);
+const timeline = TimelineModel.TimelineNew(1000);
+TimelineModel.TimelineAdd(timeline, tr);
+TimelineModel.TimelineSetEvents(timeline, TimelineModel.EventTrackNew([200, 700], [11, 22]));
+const st = TimelineModel.TimelineStateNew(1000, true, 1000);
+TimelineModel.TimelineAdvanceWithEvents(st, timeline.events, 400);
+const v = TimelineModel.TimelineSampleSum(timeline, st); // 4000（weight 默认 1000）
 
 // Animator
-const m = anim.MachineNew();
-const idle = anim.MachineAddNode(m, "idle", clip_idle, true);
-const run  = anim.MachineAddNode(m, "run", clip_run, true);
-anim.MachineAddTransition(m, idle, run,
-    anim.PredParamEquals(), "go", 1, 200, true, false);
-const ctrl = anim.ControllerNew(m, idle);
-const state = anim.AnimatorStateNew(m);
+const m = AnimatorModel.MachineNew();
+const idle = AnimatorModel.MachineAddNode(m, "idle", clip_idle, true);
+const run  = AnimatorModel.MachineAddNode(m, "run", clip_run, true);
+AnimatorModel.MachineAddTransition(m, idle, run,
+    AnimatorModel.PredParamEquals(), "go", 1, 200, true, false);
+const ctrl = AnimatorModel.ControllerNew(m, idle);
+const state = AnimatorModel.AnimatorStateNew(m);
 const input: Map<string, int64> = Map.New();
-anim.ControllerSetParam(ctrl, "go", 1);
-anim.AnimatorUpdate(state, ctrl, 16, input);
-const next = anim.NextState(ctrl, input); // 显式可查询
-const pose = anim.AnimatorPose(state);
+AnimatorModel.ControllerSetParam(ctrl, "go", 1);
+AnimatorModel.AnimatorUpdate(state, ctrl, 16, input);
+const next = AnimatorModel.NextState(ctrl, input); // 显式可查询
+const pose = AnimatorModel.AnimatorPose(state);
 ```
 
 2D 与 3D clip fixture 都在 `tests/Animator.test.wang` 内嵌（不依赖外部资源）：
@@ -89,7 +89,7 @@ const pose = anim.AnimatorPose(state);
 
 未改动 `docs/interface-lock.md`：本模块为新增叶子库，未修改任何既有签名。
 
-## 验证证据（2026-12-11，本机 debug 编译器）
+## 历史验证证据（2026-12-11，本机 debug 编译器；保留当时路径和范围）
 
 命令（Wang 编译器绝对路径）：
 
@@ -108,3 +108,6 @@ $w = Get-Wang
 - 解释器：`12 passed, 0 skipped, 0 failed, 12 total`。
 - native AOT：`12 passed, 0 failed, 0 unsupported, 1 file(s)`。
 - 断言覆盖：键帧插值（0/250/500/750/1000ms，钳制）、定点倍速与循环、跨事件 id（含环绕）、双轨加权叠加、clip 通道采样与最短角、状态转移与非法条件拒绝（越界目标 + 未知谓词）、相位对齐 crossfade（400→320ms，pose 160→500→1040）、`phase_align=false` 对照、2D/3D 两套 fixture 状态序列、显式层权重（700/300 混合得 x=700）、双跑逐位一致（trace 长度 165，双端同值）。
+## 当前独立包源码阶段
+
+Timeline/Animator 均已移动到独立无依赖包，源码字节完全不变；现有 root tests 的 import 路径更新，旧 alias 由两个编译器 semantic plan 迁移。CinematicRenderer/Preview/PhysicsDebug 以及它们原有测试仅更正真实源码路径；其他 legacy 渲染/GUI 图并未重新验收。当前 Wang1.0.11 独立安装及 headless 测试待实际验证。
