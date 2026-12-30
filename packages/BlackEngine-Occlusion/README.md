@@ -36,3 +36,18 @@ try {
 ```
 
 macOS M4，Wang Release `DDB5D058…E77829F`。两个文件严格所有权检查通过。VM 和 native 各通过 4 项，其中 3 项验证可见性时序、等待及故障，1 项验证缺失图形后端时显式报错并保留绘制。
+
+## 当前 Wang1.0.11 纯模型验收 / Current CPU query-state model
+
+根包 `src/Occlusion.wang` 是无依赖的保守可见性查询状态模型；不是图形设备，也不执行任何真实遮挡查询。当前只验证模拟 `Queries` 结果、版本/帧号、等待、连续两次零样本与错误状态。旧 OpenGL 适配器、`GpuApi.test.wang`、TidalGarden 链接图未迁移、未运行；以上旧工具链和 M4 图形记录仅为历史证据。
+
+官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0，Mac ARM64 stock；strict5 函数/1 模块零诊断，原 `Visibility.test.wang` 3 用例各 Source/WBC/native（9次实际执行，无跳过/失败/不支持）。仅官方语义导入别名 occ→Occlusion 的8个准确区间，业务源码、原断言、字符串/注释、清单与未迁移图形适配器原字节不变。实际凭证 `5a6d6598c50d7a1e8c2c72e01750dbc2788694ac1054e5febd950910dac520b8`。独立命名核心安装尚待验证。无 GPU、真实可见性/遮挡、硬件查询、设备或渲染验收。
+
+Current scope: CPU-only query-state model and original three mock query cases, no GPU, actual visibility, real query provider, renderer or physical target. Explicit package commands:
+
+```bash
+wang check . --ownership --json
+wang test tests/Visibility.test.wang --strict -j1 --result-json
+wang test tests/Visibility.test.wang --strict -j1 --wbc --result-json
+wang test tests/Visibility.test.wang --strict -j1 --native
+```
