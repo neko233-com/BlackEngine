@@ -282,7 +282,7 @@ function Get-BeDesktopPlan {
     $inputs+=@('editor/tools/play/Strokes.wang.in','src/tools/AsmdefCli.wang','src/tools/BuildCli.wang','src/tools/UpdateHost.wang','tools/sdk-repos.json')
     foreach($item in 'src/tools/ObjInspect.wang','src/tools/TiledInspect.wang','src/tools/FbxInspect.wang',
         'src/editor/FbxPreview.wang','packages/asset-library/src/Fbx.wang','packages/asset-library/src/FbxMesh.wang',
-        'packages/asset-library/src/FbxRig.wang','packages/wang-tiled/src/lib.wang','tools/ide/src/main.wang',
+        'packages/asset-library/src/FbxRig.wang','packages/wang-tiled/src/Lib.wang','tools/ide/src/main.wang',
         'tools/ide/src/Dispatch.wang','tools/ide/wang.toml','packages/BlackEngine-IDE-Common/src/Common.wang',
         'packages/BlackEngine-IDE-Common/wang.toml','packages/BlackEngine-IDE-OpenIdea/wang.toml',
         'packages/BlackEngine-IDE-OpenIdea/src/OpenIdea.wang','packages/BlackEngine-IDE-VSCode/wang.toml',
