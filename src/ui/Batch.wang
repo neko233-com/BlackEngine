@@ -37,6 +37,7 @@ pub class PicturePin {owner:Rc<Picture>;}
 // Metadata only for the explicit bounded texture packet. No pixel reference,
 // vertex records or ordinary picture pins are stored in the quad-only Batch.
 pub class PixelImageQuad {SourceId:int64;Index:int32;X:int32;Y:int32;Right:int32;Bottom:int32;SrcX:int32;SrcY:int32;TexW:int32;TexH:int32;}
+pub class PixelScaledImageQuad {SourceId:int64;Index:int32;X:int32;Y:int32;Right:int32;Bottom:int32;FullX:int32;FullY:int32;FullW:int32;FullH:int32;TexW:int32;TexH:int32;}
 class Quad {
     picture:int32;left:int64;top:int64;width:int64;height:int64;
     source_id:int64;revision:int64;
@@ -68,10 +69,11 @@ class BatchStorage {
 }
 
 pub class BatchBuilder {
-    private pixel_only:bool;private pixel_fault:bool;private pixel_limit:int32;private pixel_textured:bool;
+    private pixel_only:bool;private pixel_fault:bool;private pixel_limit:int32;private pixel_textured:bool;private pixel_scaled:bool;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
     pub fn PixelLimit()->int32{return self.pixel_limit;}
     pub fn PixelTextured()->bool{return self.pixel_textured;}
+    pub fn PixelScaled()->bool{return self.pixel_scaled;}
     pub fn PixelEmptyVertices()->bool{return self.verts.Len()==0&&self.vertex_pool.Len()==0&&self.batches.Len()==0&&self.batch_pool.Len()==0&&self.pictures.Len()==0;}
     spine_views:int64;
     retaining:bool;cursor:int32;picture_cursor:int32;regroup:bool;
@@ -205,12 +207,29 @@ pub class BatchBuilder {
     // Only the explicit texture cohort can append exact metadata-only quads.
     // Every scalar/extent is checked before the retained cursor or pool write.
     pub fn SubmitPixelImage(m:PixelImageQuad)->bool{
-        if(!self.pixel_only||!self.pixel_textured||!self.retaining){return false;}
+        if(!self.pixel_only||!self.pixel_textured||self.pixel_scaled||!self.retaining){return false;}
         if(self.pixel_fault||self.cursor<0||self.cursor>=self.pixel_limit||m.SourceId<0||m.SourceId>=128||
            m.Index<0||m.Index>=4||m.TexW<1||m.TexW>64||m.TexH<1||m.TexH>64||
            m.X<0||m.Y<0||m.Right<=m.X||m.Bottom<=m.Y||m.Right>4096||m.Bottom>4096||
            m.SrcX<0||m.SrcY<0||m.SrcX>m.TexW||m.SrcY>m.TexH||
            m.Right-m.X>m.TexW-m.SrcX||m.Bottom-m.Y>m.TexH-m.SrcY){self.pixel_fault=true;return false;}
+        return self.WritePixelImage(m);
+    }
+    // CPT2 full destination layout is distinct from source texel extent.
+    pub fn SubmitPixelScaledImage(m:PixelScaledImageQuad)->bool{
+        if(!self.pixel_only||!self.pixel_textured||!self.pixel_scaled||!self.retaining){return false;}
+        if(self.pixel_fault||self.cursor<0||self.cursor>=self.pixel_limit||m.SourceId<0||m.SourceId>=128||m.Index<0||m.Index>=4||
+           m.TexW<1||m.TexW>64||m.TexH<1||m.TexH>64||m.FullW<1||m.FullW>4096||m.FullH<1||m.FullH>4096||
+           m.FullX< -1000000||m.FullX>1000000||m.FullY< -1000000||m.FullY>1000000||
+           m.X<0||m.Y<0||m.Right<=m.X||m.Bottom<=m.Y||m.Right>4096||m.Bottom>4096||
+           m.X<m.FullX||m.Y<m.FullY||m.Right>m.FullX+m.FullW||m.Bottom>m.FullY+m.FullH){self.pixel_fault=true;return false;}
+        const meta=new PixelImageQuad{SourceId:m.SourceId,Index:m.Index,X:m.X,Y:m.Y,Right:m.Right,Bottom:m.Bottom,
+            SrcX:m.X-m.FullX,SrcY:m.Y-m.FullY,TexW:m.FullW,TexH:m.FullH};
+        return self.WritePixelImage(meta);
+    }
+    // Validated metadata means the same retained scalar quad write. For
+    // scaled pictures the stored full width/height are destination extent.
+    fn WritePixelImage(m:PixelImageQuad)->bool{
         const slot=self.cursor;const reuses=self.quad_reuses;
         self.Submit(m.X as float64,m.Y as float64,(m.Right-m.X) as float64,(m.Bottom-m.Y) as float64,0xffffff,-1,255,false,-1);
         if(self.cursor!=slot+1){self.pixel_fault=true;return false;}
@@ -345,11 +364,12 @@ pub fn BatchNew() -> BatchBuilder {return BatchNewMode(false);}
 pub fn BatchNewMode(pixelOnly:bool) -> BatchBuilder {return BatchNewProfile(pixelOnly,false);}
  // Fixed larger constructor profile, not a runtime toggle. Normal mode ignores it.
 pub fn BatchNewProfile(pixelOnly:bool,bounded:bool)->BatchBuilder{return BatchNewPixelProfile(pixelOnly,bounded,false);}
-pub fn BatchNewPixelProfile(pixelOnly:bool,bounded:bool,textured:bool)->BatchBuilder{
+pub fn BatchNewPixelProfile(pixelOnly:bool,bounded:bool,textured:bool)->BatchBuilder{return BatchNewScaledProfile(pixelOnly,bounded,textured,false);}
+pub fn BatchNewScaledProfile(pixelOnly:bool,bounded:bool,textured:bool,scaled:bool)->BatchBuilder{
     var limit:int32=0;
     if(pixelOnly){limit=64;if(bounded){limit=1024;}}
     const pools=new BatchStorage {vertex_pool:List.New(),quad_pool:List.New(),batch_pool:List.New()};
-    return new BatchBuilder { pixel_only:pixelOnly,pixel_fault:false,pixel_limit:limit,pixel_textured:pixelOnly&&bounded&&textured,retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
+    return new BatchBuilder { pixel_only:pixelOnly,pixel_fault:false,pixel_limit:limit,pixel_textured:pixelOnly&&bounded&&textured,pixel_scaled:pixelOnly&&bounded&&textured&&scaled,retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
         spine_views:0,pictures:List.New(),storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: CanvasBatchText.GlyphAtlasNew(), geom_calls: 0, text_calls: 0,
         vertex_pool: pools.vertex_pool, quad_pool: pools.quad_pool, batch_pool: pools.batch_pool,
@@ -380,6 +400,19 @@ pub fn BatchGlyphQuad(b: BatchBuilder, x: float64, y: float64, w: float64, h: fl
 fn Sample(at:int64,src:int64,dst:int64)->int64{
     if(src==dst){return at*256;}
     return Math.Imax(0,Math.Imin((src-1)*256,((2*at+1)*src*128+dst/2)/dst-128));
+}
+// Same existing scalar center-sample authority, with explicit admission
+// for bounded external metadata; default raster uses its proven loop.
+pub fn PictureSampleQ8(at:int64,src:int64,dst:int64)->int64{
+    if(src<1||src>8192||dst<1||dst>100000000||at<0||at>=dst){return -1;}
+    return Sample(at,src,dst);
+}
+fn PremultipliedChannel(color:int64,sum:int64,dst:int64)->int64{
+    return (color+(16711680-sum)*dst+8355840)/16711680;
+}
+pub fn PicturePremultipliedChannel(color:int64,sum:int64,dst:int64)->int64{
+    if(sum<0||sum>16711680||dst<0||dst>255||color<0||color>sum*255){return -1;}
+    return PremultipliedChannel(color,sum,dst);
 }
 class RasterPass {
     img: CanvasBatchImage.Image;
@@ -540,7 +573,7 @@ class RasterPass {
                 for j in 0..3{
                     const i=j as int32;
                     const color=a*data[tl+i]+b0*data[tr+i]+c*data[bl+i]+d*data[br+i];
-                    rgb.Set(index+i,(color+(16711680-sum)*rgb.Get(index+i)+8355840)/16711680);
+                    rgb.Set(index+i,PremultipliedChannel(color,sum,rgb.Get(index+i)));
                 }
             }
         }

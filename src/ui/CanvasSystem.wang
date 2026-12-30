@@ -155,7 +155,7 @@ fn BadTexturePacket()->CanvasTexturePacket{
     return new CanvasTexturePacket{Ok:false,Frame:0,Quads:0,Particles:0,Solids:0,Images:0,Runs:0,Scans:0,Data:Bytes.New(0)};
 }
 pub class CanvasSystem {
-    private pixel_only:bool;private pixel_bounded:bool;private pixel_textured:bool;
+    private pixel_only:bool;private pixel_bounded:bool;private pixel_textured:bool;private pixel_scaled:bool;
     private pixel_scans:int64;private pixel_records:int32;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
     fn PixelQuadCap()->int32{if(self.pixel_bounded){return 1024;}return 64;}
@@ -850,10 +850,16 @@ pub class CanvasSystem {
             if(e.effect<0){
                 if(e.imageIndex>=0){
                     const pic=self.pictures.Get(e.imageIndex).owner.Get();const full=e.rect;
-                    if(!PixelInt(full.x,-1000000.0,1000000.0)||!PixelInt(full.y,-1000000.0,1000000.0)||
-                       full.w!=pic.w as float64||full.h!=pic.h as float64){return BadPixelAdmission();}
-                    const sx=x-full.x as int32;const sy=y-full.y as int32;
-                    if(sx<0||sy<0||sx>pic.w||sy>pic.h||right-x>pic.w-sx||bottom-y>pic.h-sy){return BadPixelAdmission();}
+                    if(!PixelInt(full.x,-1000000.0,1000000.0)||!PixelInt(full.y,-1000000.0,1000000.0)){return BadPixelAdmission();}
+                    if(self.pixel_scaled){
+                        if(!PixelInt(full.w,1.0,4096.0)||!PixelInt(full.h,1.0,4096.0)){return BadPixelAdmission();}
+                    }else if(full.w!=pic.w as float64||full.h!=pic.h as float64){return BadPixelAdmission();}
+                    const sx=x-full.x as int32;const sy=y-full.y as int32;const fw=full.w as int32;const fh=full.h as int32;
+                    if(sx<0||sy<0||sx>fw||sy>fh||right-x>fw-sx||bottom-y>fh-sy){return BadPixelAdmission();}
+                    if(self.pixel_scaled&&(CanvasSystemBatch.PictureSampleQ8(sx as int64,pic.w,fw as int64)<0||
+                       CanvasSystemBatch.PictureSampleQ8((sx+right-x-1) as int64,pic.w,fw as int64)<0||
+                       CanvasSystemBatch.PictureSampleQ8(sy as int64,pic.h,fh as int64)<0||
+                       CanvasSystemBatch.PictureSampleQ8((sy+bottom-y-1) as int64,pic.h,fh as int64)<0)){return BadPixelAdmission();}
                 }
                 ordinary+=1;
             }else{
@@ -930,9 +936,16 @@ pub class CanvasSystem {
                 if(textured&&e.imageIndex>=0){
                     const pic=self.pictures.Get(e.imageIndex).owner.Get();
                     const x=r.x as int32;const y=r.y as int32;
-                    const meta=new CanvasSystemBatch.PixelImageQuad{SourceId:e.id,Index:imageIndex,X:x,Y:y,Right:x+r.w as int32,Bottom:y+r.h as int32,
-                        SrcX:x-e.rect.x as int32,SrcY:y-e.rect.y as int32,TexW:pic.w as int32,TexH:pic.h as int32};
-                    if(!self.batch.SubmitPixelImage(meta)){self.paint_dirty=true;return false;}imageIndex+=1;
+                    if(self.pixel_scaled){
+                        const meta=new CanvasSystemBatch.PixelScaledImageQuad{SourceId:e.id,Index:imageIndex,X:x,Y:y,Right:x+r.w as int32,Bottom:y+r.h as int32,
+                            FullX:e.rect.x as int32,FullY:e.rect.y as int32,FullW:e.rect.w as int32,FullH:e.rect.h as int32,TexW:pic.w as int32,TexH:pic.h as int32};
+                        if(!self.batch.SubmitPixelScaledImage(meta)){self.paint_dirty=true;return false;}
+                    }else{
+                        const meta=new CanvasSystemBatch.PixelImageQuad{SourceId:e.id,Index:imageIndex,X:x,Y:y,Right:x+r.w as int32,Bottom:y+r.h as int32,
+                            SrcX:x-e.rect.x as int32,SrcY:y-e.rect.y as int32,TexW:pic.w as int32,TexH:pic.h as int32};
+                        if(!self.batch.SubmitPixelImage(meta)){self.paint_dirty=true;return false;}
+                    }
+                    imageIndex+=1;
                 }else{CanvasSystemBatch.BatchQuad(self.batch,r.x,r.y,r.w,r.h,e.color,-1);}
             }
             drawn+=1;
@@ -945,7 +958,7 @@ pub class CanvasSystem {
         self.pixel_scans=plan.Scans;self.pixel_records=self.last_particles as int32;return true;
     }
     fn PixelReady(frame:int64,maxQuads:int32,maxScans:int64)->bool{
-        return self.pixel_only&&self.batch.PixelQuadsOnly()&&self.batch.PixelLimit()==self.PixelQuadCap()&&self.batch.PixelTextured()==self.pixel_textured&&self.batch.PixelEmptyVertices()&&!self.batch.retaining&&
+        return self.pixel_only&&self.batch.PixelQuadsOnly()&&self.batch.PixelLimit()==self.PixelQuadCap()&&self.batch.PixelTextured()==self.pixel_textured&&self.batch.PixelScaled()==self.pixel_scaled&&self.batch.PixelEmptyVertices()&&!self.batch.retaining&&
            frame==self.batch.rebuilds&&frame>=0&&frame<9223372036854775807&&maxQuads>=0&&maxQuads<=self.PixelQuadCap()&&maxScans>=0&&maxScans<=self.PixelScanCap();
     }
     pub fn PreparePixelQuads(frame:int64,maxQuads:int32,maxScans:int64)->bool{
@@ -1002,7 +1015,7 @@ pub class CanvasSystem {
     }
     // The same admitted geometry/order/particle span authority; only CPT1
     // extends wire records and copies the exact visible image bytes.
-    fn BuildTexturePacket(plan:PixelAdmission)->CanvasTexturePacket{
+    fn BuildTexturePacket(plan:PixelAdmission,scaled:bool)->CanvasTexturePacket{
         if(!plan.Ok||plan.Frame!=self.batch.rebuilds+1||plan.Particles<0||plan.Ordinary<0||
            plan.Particles+plan.Ordinary>self.PixelQuadCap()){return BadTexturePacket();}
         const total=plan.Particles+plan.Ordinary;var imageCount:int32=0;var textureBytes:int32=0;
@@ -1012,7 +1025,8 @@ pub class CanvasSystem {
             const pic=self.pictures.Get(e.imageIndex).owner.Get();imageCount+=1;textureBytes+=pic.rgba.Len();
         }
         if(imageCount>4||imageCount>plan.Ordinary||textureBytes<0||textureBytes>65536){return BadTexturePacket();}
-        const tableStart=48+48*total;const payloadStart=tableStart+16*imageCount;
+        var stride:int32=48;if(scaled){stride=64;}
+        const tableStart=48+stride*total;const payloadStart=tableStart+16*imageCount;
         const out=Bytes.New(payloadStart+textureBytes);
         const layer=self.canvases.Get(0);
         var cursor:int32=0;var particleCursor:int32=0;var solids:int32=0;var images:int32=0;var copied:int32=0;var runs:int32=0;
@@ -1021,7 +1035,7 @@ pub class CanvasSystem {
             if(e.kind=="group"||!e.eff_visible||r.w<=0.0||r.h<=0.0){continue;}
             if(e.effect<0){
                 if(cursor>=total){return BadTexturePacket();}
-                const at=48+48*cursor;const x=r.x as int32;const y=r.y as int32;
+                const at=48+stride*cursor;const x=r.x as int32;const y=r.y as int32;
                 Binary.write_le(out,at,4,x);Binary.write_le(out,at+4,4,y);
                 Binary.write_le(out,at+8,4,x+r.w as int32);Binary.write_le(out,at+12,4,y+r.h as int32);
                 out[at+19]=255;Binary.write_le(out,at+20,4,4294967295);
@@ -1031,7 +1045,13 @@ pub class CanvasSystem {
                     if(n>textureBytes-copied){return BadTexturePacket();}
                     out[at+16]=255;out[at+17]=255;out[at+18]=255;
                     Binary.write_le(out,at+24,4,e.id);Binary.write_le(out,at+32,4,2);Binary.write_le(out,at+36,4,images);
+                    // CPT2 offset is clipped destination offset; full signed
+                    // destination rect follows, not a fabricated source offset.
                     Binary.write_le(out,at+40,4,x-e.rect.x as int32);Binary.write_le(out,at+44,4,y-e.rect.y as int32);
+                    if(scaled){
+                        Binary.write_signed_le(out,at+48,4,e.rect.x as int32);Binary.write_signed_le(out,at+52,4,e.rect.y as int32);
+                        Binary.write_le(out,at+56,4,e.rect.w as int32);Binary.write_le(out,at+60,4,e.rect.h as int32);
+                    }
                     const t=tableStart+16*images;Binary.write_le(out,t,4,pic.w);Binary.write_le(out,t+4,4,pic.h);
                     Binary.write_le(out,t+8,4,copied);Binary.write_le(out,t+12,4,n);
                     if(!Binary.copy(out,payloadStart+copied,pic.rgba,0,n)){return BadTexturePacket();}
@@ -1045,7 +1065,7 @@ pub class CanvasSystem {
                 const span=(e.id as int32)*8;const first=Binary.read_le(plan.Ranges,span,4) as int32-1;const count=Binary.read_le(plan.Ranges,span+4,4) as int32;
                 if(first!=particleCursor||count<0||count>plan.Particles-particleCursor||count>total-cursor){return BadTexturePacket();}
                 for j in 0..count{
-                    const at=48+48*(cursor+j);
+                    const at=48+stride*(cursor+j);
                     if(!Binary.copy(out,at,plan.Data,32+32*(first+j),32)){return BadTexturePacket();}
                     Binary.write_le(out,at+32,4,1);Binary.write_le(out,at+36,4,4294967295);
                 }
@@ -1053,17 +1073,26 @@ pub class CanvasSystem {
             }
         }
         if(cursor!=total||particleCursor!=plan.Particles||solids+images!=plan.Ordinary||images!=imageCount||copied!=textureBytes){return BadTexturePacket();}
-        Binary.copy(out,0,b"CPT1",0,4);Binary.write_le(out,4,4,layer.w);Binary.write_le(out,8,4,layer.h);
+        if(scaled){Binary.copy(out,0,b"CPT2",0,4);}else{Binary.copy(out,0,b"CPT1",0,4);}
+        Binary.write_le(out,4,4,layer.w);Binary.write_le(out,8,4,layer.h);
         Binary.write_le(out,12,4,total);Binary.write_le(out,16,4,plan.Particles);Binary.write_le(out,20,4,solids);Binary.write_le(out,24,4,images);
-        Binary.write_le(out,28,4,runs);Binary.write_le(out,32,4,48);Binary.write_signed_le(out,36,8,plan.Frame);Binary.write_le(out,44,4,textureBytes);
+        Binary.write_le(out,28,4,runs);Binary.write_le(out,32,4,stride);Binary.write_signed_le(out,36,8,plan.Frame);Binary.write_le(out,44,4,textureBytes);
         return new CanvasTexturePacket{Ok:true,Frame:plan.Frame,Quads:total,Particles:plan.Particles,Solids:solids,Images:images,Runs:runs,Scans:plan.Scans,Data:out};
     }
     pub fn PreparePixelTexturePacket(frame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
-        if(!self.pixel_textured||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
+        if(self.pixel_scaled){return BadTexturePacket();}
+        return self.PrepareTextureProfile(frame,maxQuads,maxScans,false);
+    }
+    pub fn PreparePixelScaledTexturePacket(frame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
+        if(!self.pixel_scaled){return BadTexturePacket();}
+        return self.PrepareTextureProfile(frame,maxQuads,maxScans,true);
+    }
+    fn PrepareTextureProfile(frame:int64,maxQuads:int32,maxScans:int64,scaled:bool)->CanvasTexturePacket{
+        if(!self.pixel_textured||self.pixel_scaled!=scaled||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
         self.paint_dirty=true;
         const admission=self.AdmitPixelQuads(maxQuads,maxScans,true);
         if(!admission.Ok){return BadTexturePacket();}
-        const packet=self.BuildTexturePacket(admission);
+        const packet=self.BuildTexturePacket(admission,scaled);
         if(!packet.Ok||!self.ReplayAdmittedPixels(admission,true)){return BadTexturePacket();}
         return packet;
     }
@@ -1188,30 +1217,33 @@ fn FeedText(b: CanvasSystemBatch.BatchBuilder, e: CanvasElement, r: CanvasSystem
 // "WorldSpace" (local texture layout). Any other string is treated as
 // overlay but preserved in stats for diagnostics.
 pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
-    return CanvasNewCore(w,h,scale,sorting_order,mode,false,false,false);
+    return CanvasNewCore(w,h,scale,sorting_order,mode,false,false,false,false);
 }
 // Constructor-only developer pixel cohort. Geometry is explicitly admitted at prepare.
 pub fn CanvasNewPixelQuads(w:int64,h:int64)->CanvasSystem{
-    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,false,false);
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,false,false,false);
 }
 // Explicit fixed larger pixel cohort; invalid dimensions remain unadmitted
 // before layout, BPI allocation, or retained writes. No default mode toggle.
 pub fn CanvasNewPixelQuadsBounded(w:int64,h:int64)->CanvasSystem{
-    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,false);
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,false,false);
 }
 // Explicit separate CPT1 texture cohort; CMP1 never admits images.
 pub fn CanvasNewPixelTexturedQuads(w:int64,h:int64)->CanvasSystem{
-    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,true);
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,true,false);
 }
-fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool,pixelBounded:bool,pixelTextured:bool)->CanvasSystem {
+pub fn CanvasNewPixelScaledTextureQuads(w:int64,h:int64)->CanvasSystem{
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,true,true);
+}
+fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool,pixelBounded:bool,pixelTextured:bool,pixelScaled:bool)->CanvasSystem {
     const sys = new CanvasSystem {
-        pixel_only:pixelOnly,pixel_bounded:pixelBounded,pixel_textured:pixelTextured,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        pixel_only:pixelOnly,pixel_bounded:pixelBounded,pixel_textured:pixelTextured,pixel_scaled:pixelScaled,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:CanvasSystemProgressBar.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
         pressed_id: -1,focus_id: -1,input_root: -1,
         panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:CanvasSystemFeedback.NewMarks(),
         siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,spine_views:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
-        batch: CanvasSystemBatch.BatchNewPixelProfile(pixelOnly,pixelBounded,pixelTextured), layout_dirty: true, last_calls: 0, last_drawn: 0,
+        batch: CanvasSystemBatch.BatchNewScaledProfile(pixelOnly,pixelBounded,pixelTextured,pixelScaled), layout_dirty: true, last_calls: 0, last_drawn: 0,
     };
     sys.pointerIds.Push(-1);sys.pointerRects.Push(EmptyRect());
     CanvasAddCanvas(sys, w, h, scale, sorting_order, mode);
@@ -1378,6 +1410,9 @@ pub fn CanvasPreparePixelPacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:in
 }
 pub fn CanvasPreparePixelTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
     return sys.PreparePixelTexturePacket(expectedFrame,maxQuads,maxScans);
+}
+pub fn CanvasPreparePixelScaledTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
+    return sys.PreparePixelScaledTexturePacket(expectedFrame,maxQuads,maxScans);
 }
 fn Channel(value:float64)->int64 {
     if(value>=255.0){return 255;}
