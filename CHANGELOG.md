@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.5.0
+
+- Target Wang 1.0.11 and BlackEngine minimum module version >=0.5.0; package versions remain independent.
+- Canonical root source and exact immutable Spine2D v1.1.0 dependency lock; verified software CLI preview and actual focused EAC correction, and a scoped synthetic Web gameplay proof.
+- First 0.5.0 release candidate is Headless only, with native target-specific package qualification, receipts and checksums required before publication. Full desktop editor/installer, Windows and mobile binaries, physical browser/GPU/device validation and global runtime lock replacement are separate unqualified scopes. No old compiler fallback.
+
 ## 0.4.14-preview.1
 
 - Detect optional SIMD for decompression and desktop texture uploads. Run `be simd` to check the selected path or set `BLACKENGINE_SIMD=off` to use scalar loops.
