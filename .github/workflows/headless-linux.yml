@@ -1,0 +1,111 @@
+name: BlackEngine 0.5.0 Linux x64 Headless
+on:
+  workflow_dispatch:
+    inputs:
+      source_commit:
+        required: true
+        type: string
+      source_tree:
+        required: true
+        type: string
+permissions:
+  contents: read
+jobs:
+  qualify:
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      SOURCE: ${{ inputs.source_commit }}
+      TREE: ${{ inputs.source_tree }}
+      CWANG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - name: Verify exact immutable source and qualify native headless
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$SOURCE" =~ ^[0-9a-f]{40}$ && "$TREE" =~ ^[0-9a-f]{40}$ ]]
+          [[ "$SOURCE" == "$GITHUB_SHA" && "$GITHUB_WORKFLOW_SHA" == "$GITHUB_SHA" ]]
+          [[ "$(git rev-parse HEAD)" == "$SOURCE" && "$(git rev-parse HEAD^{tree})" == "$TREE" ]]
+          [[ -z "$(git status --porcelain)" && "$(uname -s)" == Linux && "$(uname -m)" == x86_64 ]]
+          git show "$SOURCE:scripts/EngineHeadless.py" | cmp - scripts/EngineHeadless.py
+          work="$(mktemp -d "$RUNNER_TEMP/be-headless.XXXXXXXX")"
+          echo "BE_HEADLESS_WORK=$work" >> "$GITHUB_ENV"
+          mkdir -p "$work/home" "$work/git-only" "$work/output" "$work/evidence"
+          ln -s "$(command -v git)" "$work/git-only/git"
+          archive=wang-1.0.11-x86_64-unknown-linux-musl.tar.gz
+          curl --fail --silent --show-error --location --proto '=https' --max-time 120 --max-filesize 40000000             "https://github.com/neko233-com/wang-mig/releases/download/v1.0.11/$archive" -o "$work/$archive"
+          python3 - "$work" "$archive" <<'PY'
+          import pathlib,hashlib,tarfile,sys
+          w=pathlib.Path(sys.argv[1]);p=w/sys.argv[2]
+          assert p.stat().st_size==38585678
+          assert hashlib.sha256(p.read_bytes()).hexdigest()=="5e9f12f766e84d091062fcb40e28568d39519cfb113e1acad727c289e8f1808d"
+          with tarfile.open(p,"r:gz") as t:
+              rows=t.getmembers();assert len(rows)==1 and rows[0].name=="wang" and rows[0].isreg() and 0<rows[0].size<=256*1024*1024
+              b=t.extractfile(rows[0]).read()
+          assert hashlib.sha256(b).hexdigest()=="6d9e46b347e4f833bdf36102db3267db7957fd7df71aff0c242ab5cf8816b5e2"
+          (w/"wang").write_bytes(b);(w/"wang").chmod(0o700)
+          PY
+          # Exactly one pinned root dependency. No update, branch selection or old compiler fallback.
+          /usr/bin/env HOME="$work/home" GIT_TERMINAL_PROMPT=0 "$work/wang" get . --install Spine2D --commit fbeee70e64f100e0ebd3ac1917fb471a1c5a6bc0
+          offline=(/usr/bin/env "HOME=$work/home" "PATH=$work/git-only" GIT_ALLOW_PROTOCOL='' GIT_TERMINAL_PROMPT=0 CWANG=0)
+          "${offline[@]}" "$work/wang" get .
+          [[ -z "$(git status --porcelain)" ]]
+          "${offline[@]}" "$work/wang" check . --ownership --json > "$work/evidence/strict.json"
+          "${offline[@]}" "$work/wang" run . -- --mode version > "$work/evidence/vm-version.out"
+          [[ "$(cat "$work/evidence/vm-version.out")" == 'blackengine 0.5.0' ]]
+          "${offline[@]}" WANG_SANDBOX="$work" "$work/wang" run . -- --mode demo --resolution pixel --width 64 --height 48 --out "$work/vm-tiny" > "$work/evidence/vm-tiny.out"
+          "${offline[@]}" "$work/wang" build-bin . --backend native --no-plugins -o "$work/output" > "$work/evidence/build.log" 2>&1
+          [[ -z "$(git status --porcelain)" ]]
+          python3 - "$work" "$SOURCE" "$TREE" <<'PY'
+          import hashlib,json,pathlib,sys
+          w=pathlib.Path(sys.argv[1]);e=w/"evidence";b=w/"output/blackengine"
+          def h(p):return hashlib.sha256(pathlib.Path(p).read_bytes()).hexdigest()
+          s=json.loads((e/"strict.json").read_bytes())
+          assert s["ok"] is True and s["ownership"]=="strict" and s["diagnostics"]==[]
+          r={"format":"blackengine.headless-build/1","tag":"v0.5.0","target":"linux-x64","entry":"src/main.wang","cwang":"0","source_clean":True,"source_commit":sys.argv[2],"source_tree":sys.argv[3],"manifest_sha256":h("wang.toml"),"lock_sha256":h("wang.lock"),"compiler_sha256":h(w/"wang"),"compiler_receipt_sha256":h("editor/wang-target-receipts/wang-release-target-x86_64-unknown-linux-musl.json"),"binary":{"name":"blackengine","bytes":b.stat().st_size,"sha256":h(b)},"strict_diagnostics":0,"vm_png_sha256":h(w/"vm-tiny/main.png"),"build_log_sha256":h(e/"build.log")}
+          (e/"build.json").write_text(json.dumps(r,sort_keys=True,separators=(",",":"))+"\n")
+          PY
+          # Same owned native binary, independently checked version/plan/PNG/refusal.
+          # The run's witness is uploaded for independent review; no publication privileges.
+          python3 -I scripts/EngineHeadless.py assemble --target linux-x64             --source "$PWD" --binary "$work/output/blackengine" --compiler "$work/wang"             --witness "$work/evidence/build.json" --approved-witness-sha "$(sha256sum "$work/evidence/build.json" | cut -d' ' -f1)"             --build-log "$work/evidence/build.log" --out "$work/package"
+          python3 -I scripts/EngineHeadless.py verify --target linux-x64             --receipt "$work/package/blackengine-release-target-linux-x64-Headless.json"             --approved-receipt-sha "$(sha256sum "$work/package/blackengine-release-target-linux-x64-Headless.json" | cut -d' ' -f1)"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: blackengine-0.5.0-linux-x64-headless-${{ inputs.source_commit }}
+          path: |
+            ${{ env.BE_HEADLESS_WORK }}/package/*
+            ${{ env.BE_HEADLESS_WORK }}/evidence/build.json
+            ${{ env.BE_HEADLESS_WORK }}/evidence/build.log
+            ${{ env.BE_HEADLESS_WORK }}/evidence/strict.json
+            ${{ env.BE_HEADLESS_WORK }}/evidence/vm-version.out
+            ${{ env.BE_HEADLESS_WORK }}/evidence/vm-tiny.out
+            ${{ env.BE_HEADLESS_WORK }}/vm-tiny/main.png
+          if-no-files-found: error
+          retention-days: 3
+      - name: Bound diagnostic evidence on failure
+        if: failure() && env.BE_HEADLESS_WORK != ''
+        shell: bash
+        run: |
+          set -euo pipefail
+          [[ "$BE_HEADLESS_WORK" == "$RUNNER_TEMP"/be-headless.* ]]
+          mkdir "$BE_HEADLESS_WORK/failure-evidence"
+          for leaf in strict.json vm-version.out vm-tiny.out build.log build.json; do
+            from="$BE_HEADLESS_WORK/evidence/$leaf"
+            if [[ -f "$from" && ! -L "$from" ]]; then
+              [[ "$(stat -c %s "$from")" -le 1048576 ]] || continue
+              cp -- "$from" "$BE_HEADLESS_WORK/failure-evidence/$leaf"
+            fi
+          done
+          printf 'failed target; no qualifying package\n' > "$BE_HEADLESS_WORK/failure-evidence/status.txt"
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        if: failure() && env.BE_HEADLESS_WORK != ''
+        with:
+          name: blackengine-0.5.0-linux-x64-headless-failure-${{ inputs.source_commit }}
+          path: ${{ env.BE_HEADLESS_WORK }}/failure-evidence/
+          if-no-files-found: error
+          retention-days: 3
