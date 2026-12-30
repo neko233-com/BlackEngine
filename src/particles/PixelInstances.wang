@@ -1,0 +1,111 @@
+// Opt-in bounded pixel-aligned particle instance cohort. No Canvas/GPU default.
+import "Pool.wang" as ParticlePool;
+import "Sim.wang" as Simulation;
+import Binary;
+@Version("1")
+// BPI1 wire: 32-byte header, 32-byte records, LE.
+// Header magic, width/height/count/runs/stride u32, generation i64.
+// Record x0/y0/x1/y1 i32, RGBA8, slot/sourceId/additive u32.
+pub class PixelInstanceBuilder {
+    private Valid:bool;private Cap:int32;private ScanCap:int64;
+    private Stage:bytes;private Active:bytes;
+    private Pending:bool;private W:int32;private H:int32;private Generation:int64;
+    private Count:int32;private Runs:int32;private LastBlend:int32;private Scans:int64;
+    private PublishedGeneration:int64;private PublishedCount:int32;private PublishedRuns:int32;private PublishedScans:int64;
+    pub fn Ready()->bool{return self.Valid;}
+    pub fn IsPending()->bool{return self.Pending;}
+    pub fn ActiveGeneration()->int64{return self.PublishedGeneration;}
+    pub fn ActiveCount()->int32{return self.PublishedCount;}
+    pub fn ActiveRuns()->int32{return self.PublishedRuns;}
+    pub fn ActiveScans()->int64{return self.PublishedScans;}
+    pub fn StagedCount()->int32{return self.Count;}
+    pub fn StagedScans()->int64{return self.Scans;}
+    pub fn Begin(width:int32,height:int32,generation:int64)->bool{
+        if(!self.Valid||self.Pending||width<1||height<1||width>4096||height>4096||generation<=self.PublishedGeneration){return false;}
+        self.W=width;self.H=height;self.Generation=generation;
+        self.Count=0;self.Runs=0;self.LastBlend= -1;self.Scans=0;self.Pending=true;return true;
+    }
+    pub fn Abort()->bool{
+        if(!self.Pending){return false;}
+        self.Pending=false;self.Count=0;self.Runs=0;self.LastBlend= -1;self.Scans=0;return true;
+    }
+    fn Write(index:int32,x0:int32,y0:int32,x1:int32,y1:int32,color:int64,alpha:int32,slot:int32,sourceId:int32,blend:int32){
+        const at=32+index*32;
+        Binary.write_le(self.Stage,at,4,x0);Binary.write_le(self.Stage,at+4,4,y0);
+        Binary.write_le(self.Stage,at+8,4,x1);Binary.write_le(self.Stage,at+12,4,y1);
+        self.Stage[at+16]=(color/65536%256) as int32;self.Stage[at+17]=(color/256%256) as int32;
+        self.Stage[at+18]=(color%256) as int32;self.Stage[at+19]=alpha;
+        Binary.write_le(self.Stage,at+20,4,slot);Binary.write_le(self.Stage,at+24,4,sourceId);Binary.write_le(self.Stage,at+28,4,blend);
+    }
+    // Caller appends only consecutive particle cohorts in existing painter order.
+    // The candidate suffix is inaccessible until all slots validate; a failed
+    // append preserves admitted prefix and all public transaction counters.
+    pub fn Append(p:ParticlePool.Pool,sourceId:int32,originX:int32,originY:int32,clipX0:int32,clipY0:int32,clipX1:int32,clipY1:int32,additive:bool)->bool{
+        if(!self.Pending||sourceId<0||originX< -1000000||originX>1000000||originY< -1000000||originY>1000000||
+           clipX0<0||clipY0<0||clipX1>self.W||clipY1>self.H||clipX1<=clipX0||clipY1<=clipY0||!Shape(p)){return false;}
+        if(p.capacity>self.ScanCap-self.Scans){return false;}
+        var count=self.Count;var runs=self.Runs;var last=self.LastBlend;var alive:int64=0;
+        var blend:int32=0;if(additive){blend=1;}
+        var i:int32=0;while(i<p.capacity){
+            const slot=i;i+=1;const state=p.state.Get(slot);
+            if(state==0){continue;}if(state!=1){return false;}alive+=1;
+            if(!SlotValid(p,slot)){return false;}
+            const size=Simulation.CurveSize(p,slot as int64);
+            const alpha=Channel(Simulation.CurveA(p,slot as int64));
+            if(alpha==0||size<=0.0){continue;}
+            var x=(originX as float64)+p.px.Get(slot)-size*0.5;
+            var y=(originY as float64)+p.py.Get(slot)-size*0.5;
+            var right=x+size;var bottom=y+size;
+            if(x<clipX0 as float64){x=clipX0 as float64;}if(y<clipY0 as float64){y=clipY0 as float64;}
+            if(right>clipX1 as float64){right=clipX1 as float64;}if(bottom>clipY1 as float64){bottom=clipY1 as float64;}
+            if(!(right>x&&bottom>y)){continue;}
+            // Restricted pixel-aligned cohort, no fractional coverage claim.
+            // Visible bounds are now inside the 4096x4096 target.
+            const x0=x as int32;const y0=y as int32;const x1=right as int32;const y1=bottom as int32;
+            if(x!=x0 as float64||y!=y0 as float64||right!=x1 as float64||bottom!=y1 as float64||count>=self.Cap){return false;}
+            const color=(Channel(Simulation.CurveR(p,slot as int64)) as int64)*65536+
+                (Channel(Simulation.CurveG(p,slot as int64)) as int64)*256+Channel(Simulation.CurveB(p,slot as int64)) as int64;
+            self.Write(count,x0,y0,x1,y1,color,alpha,slot,sourceId,blend);count+=1;
+            if(last!=blend){runs+=1;last=blend;}
+        }
+        if(alive!=p.active){return false;}
+        self.Count=count;self.Runs=runs;self.LastBlend=last;self.Scans+=p.capacity;return true;
+    }
+    pub fn Finish()->bool{
+        if(!self.Pending){return false;}
+        Binary.copy(self.Stage,0,b"BPI1",0,4);Binary.write_le(self.Stage,4,4,self.W);Binary.write_le(self.Stage,8,4,self.H);
+        Binary.write_le(self.Stage,12,4,self.Count);Binary.write_le(self.Stage,16,4,self.Runs);Binary.write_le(self.Stage,20,4,32);
+        Binary.write_signed_le(self.Stage,24,8,self.Generation);
+        Binary.copy(self.Active,0,self.Stage,0,32+self.Count*32);
+        self.PublishedGeneration=self.Generation;self.PublishedCount=self.Count;self.PublishedRuns=self.Runs;self.PublishedScans=self.Scans;
+        self.Pending=false;return true;
+    }
+    // Exact detached used prefix only. No caller write changes active storage.
+    pub fn Snapshot()->bytes{
+        if(self.PublishedGeneration==0){return Bytes.New(0);}
+        return self.Active.Slice(0,32+self.PublishedCount*32);
+    }
+}
+fn Shape(p:ParticlePool.Pool)->bool{
+    if(!p.Ready()||p.capacity<0||p.capacity>131072||p.active<0||p.active>p.capacity){return false;}
+    const n=p.capacity as int32;
+    return p.state.Len()==n&&p.px.Len()==n&&p.py.Len()==n&&p.tnorm.Len()==n&&
+        p.size0.Len()==n&&p.size1.Len()==n&&p.cr0.Len()==n&&p.cg0.Len()==n&&p.cb0.Len()==n&&p.ca0.Len()==n&&
+        p.cr1.Len()==n&&p.cg1.Len()==n&&p.cb1.Len()==n&&p.ca1.Len()==n;
+}
+fn SlotValid(p:ParticlePool.Pool,i:int32)->bool{
+    return ParticlePool.IsFiniteBounded(p.px.Get(i))&&ParticlePool.IsFiniteBounded(p.py.Get(i))&&
+        ParticlePool.IsBounded(p.tnorm.Get(i),0.0,1.0)&&ParticlePool.IsBounded(p.size0.Get(i),0.0,1000000000.0)&&
+        ParticlePool.IsBounded(p.size1.Get(i),0.0,1000000000.0)&&
+        ParticlePool.IsBounded(p.cr0.Get(i),0.0,255.0)&&ParticlePool.IsBounded(p.cg0.Get(i),0.0,255.0)&&
+        ParticlePool.IsBounded(p.cb0.Get(i),0.0,255.0)&&ParticlePool.IsBounded(p.ca0.Get(i),0.0,255.0)&&
+        ParticlePool.IsBounded(p.cr1.Get(i),0.0,255.0)&&ParticlePool.IsBounded(p.cg1.Get(i),0.0,255.0)&&
+        ParticlePool.IsBounded(p.cb1.Get(i),0.0,255.0)&&ParticlePool.IsBounded(p.ca1.Get(i),0.0,255.0);
+}
+fn Channel(value:float64)->int32{if(value>=255.0){return 255;}if(value>0.0){return value as int32;}return 0;}
+pub fn NewPixelInstanceBuilder(maxInstances:int32,maxScans:int64)->PixelInstanceBuilder{
+    const valid=maxInstances>=0&&maxInstances<=131072&&maxScans>=0&&maxScans<=524288;
+    var cap:int32=0;var scans:int64=0;var bytesCount:int32=0;if(valid){cap=maxInstances;scans=maxScans;bytesCount=32+cap*32;}
+    return new PixelInstanceBuilder{Valid:valid,Cap:cap,ScanCap:scans,Stage:Bytes.New(bytesCount),Active:Bytes.New(bytesCount),
+        Pending:false,W:0,H:0,Generation:0,Count:0,Runs:0,LastBlend:-1,Scans:0,PublishedGeneration:0,PublishedCount:0,PublishedRuns:0,PublishedScans:0};
+}
