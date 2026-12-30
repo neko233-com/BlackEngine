@@ -64,4 +64,6 @@ wang test --native tests/<Suite>.test.wang
 
 ## Wang / BlackEngine 兼容
 
-要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定 WangJson 公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。原3测试文件实际官方Mac ARM64 CWANG=0严格所有权零诊断，Source VM/WBC 各 **5/5**；同一源码独立 Linux x64 native **5/5**（[run52811314612](https://github.com/neko233-com/BlackEngine/actions/runs/52811314612)）。仅此单仓源码范围，不声明独立安装、完整引擎或其他平台。
+要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定 WangJson 公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。原3测试文件实际官方Mac ARM64 CWANG=0严格所有权零诊断，Source VM/WBC 各 **5/5**；同一源码独立 Linux x64 native **5/5**（[run52811314612](https://github.com/neko233-com/BlackEngine/actions/runs/52811314612)）。仅此单仓源码范围，不声明完整引擎或其他平台。
+
+不可变[组件源码发布v0.1.1](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-inventory-v0.1.1)等于1a5183b6；实际两模块安装图使用同树共享标签 `mono-inventory-camera-v0.1.1`，严格194/6零诊断及Source集成marker通过（[run52813321990](https://github.com/neko233-com/BlackEngine/actions/runs/52813321990)），消费者别名GameInventory、GameCamera2D。未声称每个组件标签分别重复安装。

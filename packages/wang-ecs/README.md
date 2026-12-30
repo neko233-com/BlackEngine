@@ -13,6 +13,8 @@ Lightweight entity-component-system.
 ## Test
 
 ```bash
-wang test libraries/wang-ecs/tests/*.test.wang
-wang test --native libraries/wang-ecs/tests/*.test.wang
+wang check packages/wang-ecs --ownership
+wang test packages/wang-ecs --strict
+wang test packages/wang-ecs --wbc --strict
+wang test packages/wang-ecs --native --strict
 ```

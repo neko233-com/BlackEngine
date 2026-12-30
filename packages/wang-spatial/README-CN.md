@@ -13,6 +13,8 @@
 ## 测试
 
 ```bash
-wang test libraries/wang-spatial/tests/*.test.wang
-wang test --native libraries/wang-spatial/tests/*.test.wang
+wang check packages/wang-spatial --ownership
+wang test packages/wang-spatial --strict
+wang test packages/wang-spatial --wbc --strict
+wang test packages/wang-spatial --native --strict
 ```

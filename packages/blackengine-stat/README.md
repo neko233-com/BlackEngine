@@ -4,7 +4,7 @@
 
 Engine stat runtime for BlackEngine: bounded stat definitions, base values clamped to definition bounds, flat and percent modifier layers with source tracking, one-shot/removal APIs, effective value clamping, events, JSON config.
 
-Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`WangJson`) for JSON parsing and resource validation.
 
 ## Features
 
@@ -25,7 +25,7 @@ BlackEngine-Stat/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # runtime API (entry)
-│   ├── Resources.wang    # manifest/config validators (wjson)
+│   ├── Resources.wang    # manifest/config validators (WangJson)
 │   └── resources/        # default resources shipped with the library
 │       ├── manifest.json
 │       └── default-stats.json
@@ -58,3 +58,7 @@ wang test --native tests/Stat.test.wang
 ## License
 
 See `LICENSE`.
+
+## Wang / BlackEngine compatibility
+
+Requires Wang **1.0.11**, declares BlackEngine **>=0.5.0**; exact v3 lock pins `WangJson` public commit `773cb30ac82968053c8108b3193bffce6f522b84`. Original three test files: actual Mac ARM64 stock `CWANG=0` strict ownership zero and Source VM/WBC each **5/5**; identical source independently Linux x64 native **5/5** in [run52809193871](https://github.com/neko233-com/BlackEngine/actions/runs/52809193871), native receipt SHA256 `2aecaf474e644096ca93ae1f7d21868008955518422e01ea64e65db08c821ca3`. Immutable component [source release v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-stat-v0.1.0) equals `ec9158924acc19eacbaf547132a8c50c7dd5fc90`; actual six-subdir installed source consumer used the same-tree [shared selector mono-gameplay-v0.1.0](https://github.com/neko233-com/BlackEngine/tree/mono-gameplay-v0.1.0), strict266/10 zero and actual aggregate Source marker in [run52812762406](https://github.com/neko233-com/BlackEngine/actions/runs/52812762406), receipt `d7bd58b334adc27785c89320371f6b5406e807902d6779d7c365fe3ec456c37f`. Use a distinct PascalCase consumer alias (e.g. `GameTimer`, not reserved `Timer`). This is focused mono package source and shared-selector aggregate proof, not a separately repeated install under each component tag or full engine/platform qualification.

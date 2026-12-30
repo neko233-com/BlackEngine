@@ -4,24 +4,24 @@
 
 ## 接入
 
-在消费项目的 `wang.toml` 中给本包配置依赖别名 `audit`。下面的函数接收已经读取的清单内容。普通工程使用 `audit.Create()` 创建的默认状态即可。
+在消费项目的 `wang.toml` 中给本包配置依赖别名 `AssetAudit`。下面的函数接收已经读取的清单内容。普通工程使用 `AssetAudit.Create()` 创建的默认状态即可。
 
 ```wang
-import audit;
+import AssetAudit;
 @Version("1")
 
-fn build_index(body:string)->audit.Index{
-    const index=audit.Create();
-    if(!audit.Read(index,"cn","shop",body)){
+fn build_index(body:string)->AssetAudit.Index{
+    const index=AssetAudit.Create();
+    if(!AssetAudit.Read(index,"cn","shop",body)){
         Panic(index.error+" line "+ToString(index.line));
     }
     return index;
 }
 ```
 
-用 `audit.Path(index,"assets/img/foo.png")` 取得相对工程根的路径。完整键区分大小写，未配置的合法路径保持原样。已映射文件从本次暂存目录读取，未映射文件仍由原工程提供。解析失败时 `index.valid` 为假，先前映射和半成品都会被清除。此时任何路径查询均返回空串，调用方应终止本次构建。错误行号从 1 开始，0 表示整份清单或配置错误。
+用 `AssetAudit.Path(index,"assets/img/foo.png")` 取得相对工程根的路径。完整键区分大小写，未配置的合法路径保持原样。已映射文件从本次暂存目录读取，未映射文件仍由原工程提供。解析失败时 `index.valid` 为假，先前映射和半成品都会被清除。此时任何路径查询均返回空串，调用方应终止本次构建。错误行号从 1 开始，0 表示整份清单或配置错误。
 
-`audit.Variant(original)` 只计算候选文件名。必须在同一目录、最后一个扩展名前加一次 `_audit`，大小写和其余字符都保持原样。例如 `assets/sp/hero.skel.bytes` 对应 `assets/sp/hero.skel_audit.bytes`。原名已有该后缀、路径越界或扩展名无效时返回空串。
+`AssetAudit.Variant(original)` 只计算候选文件名。必须在同一目录、最后一个扩展名前加一次 `_audit`，大小写和其余字符都保持原样。例如 `assets/sp/hero.skel.bytes` 对应 `assets/sp/hero.skel_audit.bytes`。原名已有该后缀、路径越界或扩展名无效时返回空串。
 
 ## 清单约定
 
@@ -37,7 +37,7 @@ UTF-8、无 BOM、LF 结尾。首行由 `BEAUDIT1`、区域和渠道组成，后
 pwsh -NoProfile -File ./tools/test-asset-audit.ps1
 . ./scripts/guard.ps1
 $compiler=Get-Wang
-foreach ($suite in 'audit','capacity') {
+foreach ($suite in 'Audit','Capacity') {
     $file="packages/asset-audit/tests/$suite.test.wang"
     Invoke-BeProcess $compiler @('test',$file) 240 -SlotWaitSeconds 30
     Invoke-BeProcess $compiler @('test',$file,'--native') 180 -SlotWaitSeconds 30

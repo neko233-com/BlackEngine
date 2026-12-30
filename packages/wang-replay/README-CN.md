@@ -13,6 +13,8 @@
 ## 测试
 
 ```bash
-wang test libraries/wang-replay/tests/*.test.wang
-wang test --native libraries/wang-replay/tests/*.test.wang
+wang check packages/wang-replay --ownership
+wang test packages/wang-replay --strict
+wang test packages/wang-replay --wbc --strict
+wang test packages/wang-replay --native --strict
 ```
