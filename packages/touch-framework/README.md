@@ -32,24 +32,24 @@ A deterministic multi-touch gesture framework in pure Wang for BlackEngine's uni
 Add `wang.toml` as a dependency or include `src/Lib.wang` directly:
 
 ```wang
-import "path/to/BlackEngine-TouchFramework/src/Lib.wang" as touch;
+import "path/to/BlackEngine-TouchFramework/src/Lib.wang" as TouchFramework;
 
-const s = touch.New(touch.DefaultConfig());
-const moveArea = touch.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
-touch.AddArea(s, moveArea);
+const s = TouchFramework.New(TouchFramework.DefaultConfig());
+const moveArea = TouchFramework.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
+TouchFramework.AddArea(s, moveArea);
 
-const stick = touch.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
-touch.JoystickSetArea(stick, "move");
+const stick = TouchFramework.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
+TouchFramework.JoystickSetArea(stick, "move");
 
 // Per frame: host feeds raw touch points
-touch.Begin(s, id, x, y, pressure, timeMs);
-touch.Move(s, id, x, y, pressure, timeMs);
-touch.End(s, id, x, y, pressure, timeMs);
-touch.Update(s, timeMs);          // Long Press fires even without movement
-touch.JoystickUpdate(stick, s);   // Read stick.x / stick.y / stick.magnitude / stick.angle
+TouchFramework.Begin(s, id, x, y, pressure, timeMs);
+TouchFramework.Move(s, id, x, y, pressure, timeMs);
+TouchFramework.End(s, id, x, y, pressure, timeMs);
+TouchFramework.Update(s, timeMs);          // Long Press fires even without movement
+TouchFramework.JoystickUpdate(stick, s);   // Read stick.x / stick.y / stick.magnitude / stick.angle
 
-const events = touch.Drain(s);      // tap / swipe / pinch / rotate / ...
-touch.EndFrame(s);                // Remove Ended/Canceled touches
+const events = TouchFramework.Drain(s);      // tap / swipe / pinch / rotate / ...
+TouchFramework.EndFrame(s);                // Remove Ended/Canceled touches
 ```
 
 ## Event Types
@@ -65,7 +65,7 @@ wang test tests/TouchFramework.test.wang
 wang test --native tests/TouchFramework.test.wang
 ```
 
-8 test groups cover Tap/Double Tap, Long Press, 8-way Swipe, Drag, Pinch/Rotate, hit area priority/exclusivity, fixed/floating joysticks, cancel, and reset. VM and native both pass 8/8.
+8 test groups cover Tap/Double Tap, Long Press, 8-way Swipe, Drag, Pinch/Rotate, hit area priority/exclusivity, fixed/floating joysticks, cancel, and reset. Historical VM/native receipts each passed 8/8. The current official Wang 1.0.11 synthetic Source/WBC/native gate is pending; no physical input claim.
 
 ## Layout
 

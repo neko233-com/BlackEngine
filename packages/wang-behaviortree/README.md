@@ -13,6 +13,9 @@ Behavior tree runtime with blackboard.
 ## Test
 
 ```bash
-wang test libraries/wang-behaviortree/tests/*.test.wang
-wang test --native libraries/wang-behaviortree/tests/*.test.wang
+wang check . --ownership
+wang test --strict tests/BehaviorTree.test.wang
+wang test --strict --native tests/BehaviorTree.test.wang
 ```
+
+Canonical entry: `src/Lib.wang`. Module alias: `BehaviorTree`. Wang 1.0.11 and BlackEngine >=0.5.0 are explicit package requirements.

@@ -13,6 +13,9 @@ Grid A* pathfinding with Manhattan heuristic and blocked-cell support.
 ## Test
 
 ```bash
-wang test libraries/wang-pathfinding/tests/*.test.wang
-wang test --native libraries/wang-pathfinding/tests/*.test.wang
+wang check . --ownership
+wang test --strict tests/Pathfinding.test.wang
+wang test --strict --native tests/Pathfinding.test.wang
 ```
+
+Canonical entry: `src/Lib.wang`. Module alias: `Pathfinding`. Wang 1.0.11 and BlackEngine >=0.5.0 are explicit package requirements.

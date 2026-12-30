@@ -4,25 +4,25 @@
 
 ```toml
 [dependencies]
-ta = { path = "../text-animation" }
+TextAnimation = { path = "../text-animation" }
 ```
 
 ```wang
-import ta;
+import TextAnimation;
 @Version("1")
 
 fn main(){
-    const c=ta.Create();
-    Assert(ta.Register(c,"lift",101));
-    Assert(ta.Typewriter(c,3));
-    Assert(ta.SetText(c,"你好，[wave amp=6][lift height=4]世界[/lift][/wave]！"));
-    ta.Sample(c,12);
+    const c=TextAnimation.Create();
+    Assert(TextAnimation.Register(c,"lift",101));
+    Assert(TextAnimation.Typewriter(c,3));
+    Assert(TextAnimation.SetText(c,"你好，[wave amp=6][lift height=4]世界[/lift][/wave]！"));
+    TextAnimation.Sample(c,12);
     var i:int32=0;
     while(i<c.calls.Len()){
         const call=c.calls.Get(i);i+=1;
         if(call.active && call.effectId==101){
             const g=c.glyphs.Get(call.index);
-            g.Offset(0,0-ta.Param(call,"height",2));
+            g.Offset(0,0-TextAnimation.Param(call,"height",2));
         }
     }
 }
@@ -85,7 +85,7 @@ fn main(){
 
 ## 本地复验
 
-在 BlackEngine 根目录用 pwsh 7.7+ 执行。macOS 本轮使用 `../wang/target/release/wang`。组件和离屏示例均通过严格所有权检查，两个测试文件在 VM 和 native 分别通过 7 和 9 项。
+以下原有引擎脚本和 5×7 离屏示例记录均为历史验证，不能代表当前 Wang 1.0.11。当前官方 1.0.11 纯组件测试尚待独立 Source/WBC/native 实测；不重复物理窗口或字体验收。
 
 ```powershell
 . ./scripts/guard.ps1

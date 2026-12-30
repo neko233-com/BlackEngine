@@ -32,24 +32,24 @@
 `wang.toml` 依赖或直接把 `src/Lib.wang` 纳入工程：
 
 ```wang
-import "path/to/BlackEngine-TouchFramework/src/Lib.wang" as touch;
+import "path/to/BlackEngine-TouchFramework/src/Lib.wang" as TouchFramework;
 
-const s = touch.New(touch.DefaultConfig());
-const moveArea = touch.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
-touch.AddArea(s, moveArea);
+const s = TouchFramework.New(TouchFramework.DefaultConfig());
+const moveArea = TouchFramework.Area("move", 0.0, 900.0, 450.0, 1624.0 - 900.0, 0);
+TouchFramework.AddArea(s, moveArea);
 
-const stick = touch.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
-touch.JoystickSetArea(stick, "move");
+const stick = TouchFramework.FixedJoystick("moveStick", 180.0, 1250.0, 140.0);
+TouchFramework.JoystickSetArea(stick, "move");
 
 // 每帧：宿主喂入原始触点
-touch.Begin(s, id, x, y, pressure, timeMs);
-touch.Move(s, id, x, y, pressure, timeMs);
-touch.End(s, id, x, y, pressure, timeMs);
-touch.Update(s, timeMs);          // 无移动也会触发 Long Press
-touch.JoystickUpdate(stick, s);   // 读取 stick.x / stick.y / stick.magnitude / stick.angle
+TouchFramework.Begin(s, id, x, y, pressure, timeMs);
+TouchFramework.Move(s, id, x, y, pressure, timeMs);
+TouchFramework.End(s, id, x, y, pressure, timeMs);
+TouchFramework.Update(s, timeMs);          // 无移动也会触发 Long Press
+TouchFramework.JoystickUpdate(stick, s);   // 读取 stick.x / stick.y / stick.magnitude / stick.angle
 
-const events = touch.Drain(s);      // tap / swipe / pinch / rotate / ...
-touch.EndFrame(s);                // 清理 Ended/Canceled 触点
+const events = TouchFramework.Drain(s);      // tap / swipe / pinch / rotate / ...
+TouchFramework.EndFrame(s);                // 清理 Ended/Canceled 触点
 ```
 
 ## 事件类型
@@ -65,7 +65,7 @@ wang test tests/TouchFramework.test.wang
 wang test --native tests/TouchFramework.test.wang
 ```
 
-当前 8 组测试覆盖 Tap/Double Tap、Long Press、8 向 Swipe、Drag、Pinch/Rotate、命中区域优先级/独占、固定/浮动摇杆、取消与重置，VM 与 native 均 8/8 通过。
+当前 8 组测试覆盖 Tap/Double Tap、Long Press、8 向 Swipe、Drag、Pinch/Rotate、命中区域优先级/独占、固定/浮动摇杆、取消与重置，历史 VM 与 native 均 8/8 通过；当前官方 Wang 1.0.11 合成 Source/WBC/native 独立验收待执行，不声明真实设备输入。
 
 ## 目录
 
