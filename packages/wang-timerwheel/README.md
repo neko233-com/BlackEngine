@@ -13,6 +13,8 @@ Deterministic hashed timer wheel with tick clock.
 ## Test
 
 ```bash
-wang test libraries/wang-timerwheel/tests/*.test.wang
-wang test --native libraries/wang-timerwheel/tests/*.test.wang
+wang check packages/wang-timerwheel --ownership
+wang test packages/wang-timerwheel --strict
+wang test packages/wang-timerwheel --wbc --strict
+wang test packages/wang-timerwheel --native --strict
 ```

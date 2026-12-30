@@ -13,6 +13,8 @@ Deterministic value noise, FBM and Worley noise.
 ## Test
 
 ```bash
-wang test libraries/wang-noise/tests/*.test.wang
-wang test --native libraries/wang-noise/tests/*.test.wang
+wang check packages/wang-noise --ownership
+wang test packages/wang-noise --strict
+wang test packages/wang-noise --wbc --strict
+wang test packages/wang-noise --native --strict
 ```

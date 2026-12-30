@@ -16,10 +16,10 @@ BlackEngine 源码、测试与工具一律用 **Wang**（`*.wang`）。引擎内
 ## 1. 模块与命名
 
 ```wang
-import "../packages/wang-fixed/src/lib.wang" as fixed;
+import "../packages/wang-fixed/src/Lib.wang" as FixedMath;
 @Version("1")
 
-pub fn StartSpeed() -> int64 { return fixed.FromFloat(1.5); }
+pub fn StartSpeed() -> int64 { return FixedMath.FromFloat(1.5); }
 ```
 
 - 文件与测试用 PascalCase：`Physics2d.wang`、`SaveCodec.test.wang`。
@@ -63,9 +63,9 @@ pub fn StartSpeed() -> int64 { return fixed.FromFloat(1.5); }
 ```wang
 @Test
 fn FixedPointRoundTrip() {
-    const a = fixed.FromFloat(1.5);
-    AssertEq(fixed.ToFloat(a), 1.5);
-    Assert(a > fixed.FromFloat(1.0));
+    const a = FixedMath.FromFloat(1.5);
+    AssertEq(FixedMath.ToFloat(a), 1.5);
+    Assert(a > FixedMath.FromFloat(1.0));
 }
 ```
 
