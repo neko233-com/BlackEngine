@@ -29,6 +29,7 @@ import "Text.wang" as CanvasSystemText;
 import "../particles/Pool.wang" as CanvasSystemParticlePool;
 import "../particles/Sim.wang" as CanvasSystemParticleSimulation;
 import "../particles/PixelInstances.wang" as CanvasSystemPixelInstances;
+import Binary;
 
 @Version("1")
 
@@ -132,9 +133,18 @@ class BarStyle {
 }
 
 class ModelBinding {node:int64;owner:Rc<CanvasSystemModelView.ModelView>;}
+// Private detached receipt for one admitted, synchronous pixel-only frame.
+// Range at 8*elementId: first record +1 (0 = absent), then count.
+class PixelAdmission {Ok:bool;Data:bytes;Ranges:bytes;Frame:int64;Scans:int64;Particles:int32;Ordinary:int32;}
+fn BadPixelAdmission()->PixelAdmission{
+    return new PixelAdmission{Ok:false,Data:Bytes.New(0),Ranges:Bytes.New(0),Frame:0,Scans:0,Particles:0,Ordinary:0};
+}
 pub class CanvasSystem {
     private pixel_only:bool;
+    private pixel_scans:int64;private pixel_records:int32;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
+    pub fn PixelScannedSlots()->int64{return self.pixel_scans;}
+    pub fn PixelEmittedRecords()->int32{return self.pixel_records;}
     pointerIds:List<int64>; pointerRects:List<CanvasSystemMath.Rect>;
     pressed_id:int64; focus_id:int64;input_root:int64;
     panels:List<CanvasSystemFeedback.Panel>;panelOrder:List<int32>;capturedPanel:int32;
@@ -754,59 +764,131 @@ pub class CanvasSystem {
         const el=self.elements.Get(self.focus_id as int32);
         self.marks.Focus(el.after,el.draw_rect,self.pressed_id==self.focus_id);
     }
-    // Pure preflight of the tiny explicit cohort before retaining/writing any
-    // batch state. Layout cache may be refreshed after structural admission.
-    // Existing BPI authority validates each visible particle's integer bounds
-    // and complete pool shape; this initial mode deliberately scans twice.
-    fn AdmitPixelQuads(maxQuads:int32,maxScans:int64)->bool{
+    // Existing BPI1 producer is the geometry/color authority: one slot scan.
+    // Structural/layout admission and all bounded record/range checks happen
+    // before any Batch retaining/writes; no external packet is accepted.
+    fn AdmitPixelQuads(maxQuads:int32,maxScans:int64)->PixelAdmission{
         if(self.canvases.Len()!=1||self.elements.Len()>128||self.siblings.Len()!=self.elements.Len()||
            self.effects.Len()>64||self.panels.Len()!=0||self.focus_id!= -1||self.pressed_id!= -1||
-           self.capturedPanel!= -1||self.models.Len()!=0||self.pictures.Len()!=0||self.bars.Len()!=0){return false;}
+           self.capturedPanel!= -1||self.models.Len()!=0||self.pictures.Len()!=0||self.bars.Len()!=0){return BadPixelAdmission();}
         const layer=self.canvases.Get(0);
         if(layer.id!=0||!layer.enabled||layer.w<1||layer.w>64||layer.h<1||layer.h>64||
-           layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return false;}
+           layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return BadPixelAdmission();}
         const seen=Bytes.New(self.elements.Len());
         for i in 0..self.elements.Len(){
             const e=self.elements.Get(i);const id=self.siblings.Get(i);
-            if(id<0||id>=self.elements.Len()||seen[id as int32]!=0){return false;}seen[id as int32]=1;
+            if(id<0||id>=self.elements.Len()||seen[id as int32]!=0){return BadPixelAdmission();}seen[id as int32]=1;
             if(e.id!=i||e.canvas_id!=0||e.parent_id< -1||e.parent_id>=i||e.panel>=0||e.bar>=0||e.modelIndex>=0||e.imageIndex>=0||
                (e.kind!="group"&&e.kind!="button"&&e.kind!="panel"&&e.kind!="particles")||
-               (e.kind=="particles")!=(e.effect>=0)||e.color<0||e.color>16777215){return false;}
+               (e.kind=="particles")!=(e.effect>=0)||e.color<0||e.color>16777215){return BadPixelAdmission();}
             const t=e.rt;
             if(!PixelUnit(t.anchor_min.x)||!PixelUnit(t.anchor_min.y)||!PixelUnit(t.anchor_max.x)||!PixelUnit(t.anchor_max.y)||
-               !PixelOffset(t.offset_min.x)||!PixelOffset(t.offset_min.y)||!PixelOffset(t.offset_max.x)||!PixelOffset(t.offset_max.y)||!PixelOffset(t.z)){return false;}
-            if(e.effect>=0&&(e.effect>=self.effects.Len()||self.effects.Get(e.effect).node!=e.id)){return false;}
+               !PixelOffset(t.offset_min.x)||!PixelOffset(t.offset_min.y)||!PixelOffset(t.offset_max.x)||!PixelOffset(t.offset_max.y)||!PixelOffset(t.z)){return BadPixelAdmission();}
+            if(e.effect>=0&&(e.effect>=self.effects.Len()||self.effects.Get(e.effect).node!=e.id)){return BadPixelAdmission();}
         }
-        self.Layout();if(self.order.Len()!=self.elements.Len()){return false;}
+        self.Layout();if(self.order.Len()!=self.elements.Len()){return BadPixelAdmission();}
         const instances=CanvasSystemPixelInstances.NewPixelInstanceBuilder(maxQuads,maxScans);
+        const ranges=Bytes.New(self.elements.Len()*8);
         const w=layer.w as int32;const h=layer.h as int32;
-        if(!instances.Begin(w,h,self.batch.rebuilds+1)){return false;}
+        if(!instances.Begin(w,h,self.batch.rebuilds+1)){return BadPixelAdmission();}
         var ordinary:int32=0;
         for i in 0..self.order.Len(){
             const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
-            if(!PixelFinite(r.x)||!PixelFinite(r.y)||!PixelFinite(r.w)||!PixelFinite(r.h)){return false;}
+            if(!PixelFinite(r.x)||!PixelFinite(r.y)||!PixelFinite(r.w)||!PixelFinite(r.h)){return BadPixelAdmission();}
             if(!e.eff_visible||r.w<=0.0||r.h<=0.0||e.kind=="group"){continue;}
             if(!PixelInt(r.x,0.0,w as float64)||!PixelInt(r.y,0.0,h as float64)||
-               !PixelInt(r.w,1.0,w as float64)||!PixelInt(r.h,1.0,h as float64)){return false;}
+               !PixelInt(r.w,1.0,w as float64)||!PixelInt(r.h,1.0,h as float64)){return BadPixelAdmission();}
             const x=r.x as int32;const y=r.y as int32;const right=x+r.w as int32;const bottom=y+r.h as int32;
-            if(right>w||bottom>h){return false;}
+            if(right>w||bottom>h){return BadPixelAdmission();}
             if(e.effect<0){ordinary+=1;}else{
-                const fx=self.effects.Get(e.effect);
+                const fx=self.effects.Get(e.effect);const first=instances.StagedCount();
                 if(!PixelInt(e.rect.x,-1000000.0,1000000.0)||!PixelInt(e.rect.y,-1000000.0,1000000.0)||
-                   !instances.Append(fx.source,e.id as int32,e.rect.x as int32,e.rect.y as int32,x,y,right,bottom,fx.additive)){return false;}
+                   !instances.Append(fx.source,e.id as int32,e.rect.x as int32,e.rect.y as int32,x,y,right,bottom,fx.additive)){return BadPixelAdmission();}
+                const at=(e.id as int32)*8;Binary.write_le(ranges,at,4,first+1);Binary.write_le(ranges,at+4,4,instances.StagedCount()-first);
             }
-            if(ordinary+instances.StagedCount()>maxQuads){return false;}
+            if(ordinary+instances.StagedCount()>maxQuads){return BadPixelAdmission();}
         }
-        return true;
+        if(!instances.Finish()){return BadPixelAdmission();}
+        const packet=instances.Snapshot();const count=instances.ActiveCount();const scans=instances.ActiveScans();
+        if(!self.ValidatePixelAdmission(packet,ranges,count,ordinary,w,h,instances.ActiveGeneration())||scans<0||scans>maxScans){return BadPixelAdmission();}
+        return new PixelAdmission{Ok:true,Data:packet,Ranges:ranges,Frame:instances.ActiveGeneration(),Scans:scans,Particles:count,Ordinary:ordinary};
+    }
+    fn ValidatePixelAdmission(packet:bytes,ranges:bytes,count:int32,ordinary:int32,w:int32,h:int32,frame:int64)->bool{
+        if(count<0||ordinary<0||count+ordinary>64||packet.Len()!=32+32*count||ranges.Len()!=8*self.elements.Len()||
+           Binary.read_le(packet,0,4)!=0x31495042||Binary.read_le(packet,4,4)!=w||Binary.read_le(packet,8,4)!=h||
+           Binary.read_le(packet,12,4)!=count||Binary.read_le(packet,20,4)!=32||Binary.read_signed_le(packet,24,8)!=frame||
+           frame!=self.batch.rebuilds+1){return false;}
+        const runs=Binary.read_le(packet,16,4);if(runs<0||runs>count||(count>0&&runs==0)){return false;}
+        var cursor:int32=0;var solids:int32=0;
+        for i in 0..self.order.Len(){
+            const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
+            const at=(e.id as int32)*8;const start=Binary.read_le(ranges,at,4);const n=Binary.read_le(ranges,at+4,4);
+            if(!e.eff_visible||r.w<=0.0||r.h<=0.0||e.kind=="group"){
+                if(start!=0||n!=0){return false;}continue;
+            }
+            if(e.effect<0){if(start!=0||n!=0){return false;}solids+=1;continue;}
+            if(start!=cursor as int64+1||n<0||n>count-cursor){return false;}
+            const fx=self.effects.Get(e.effect);var blend:int64=0;if(fx.additive){blend=1;}
+            var prior:int64= -1;
+            for j in 0..n as int32{
+                const k=32+32*(cursor+j);const x=Binary.read_le(packet,k,4);const y=Binary.read_le(packet,k+4,4);
+                const right=Binary.read_le(packet,k+8,4);const bottom=Binary.read_le(packet,k+12,4);const slot=Binary.read_le(packet,k+20,4);
+                if(x>=right||y>=bottom||right>w||bottom>h||x<r.x as int64||y<r.y as int64||
+                   right>(r.x+r.w) as int64||bottom>(r.y+r.h) as int64||packet[k+19]==0||
+                   slot<=prior||slot>=fx.source.capacity||Binary.read_le(packet,k+24,4)!=e.id||Binary.read_le(packet,k+28,4)!=blend){return false;}
+                prior=slot;
+            }
+            cursor+=n as int32;
+        }
+        return cursor==count&&solids==ordinary;
+    }
+    // Only the prevalidated local packet can enter this narrow replay. No
+    // second curve or particle-slot loop. The old general painter stays intact.
+    fn FeedAdmittedPixels(e:CanvasElement,plan:PixelAdmission){
+        const at=(e.id as int32)*8;const first=Binary.read_le(plan.Ranges,at,4) as int32-1;
+        const n=Binary.read_le(plan.Ranges,at+4,4) as int32;const start=self.batch.cursor;
+        const fx=self.effects.Get(e.effect);fx.published=fx.source.sampleRevision;fx.publishedAdditive=fx.additive;
+        for i in 0..n{
+            const k=32+32*(first+i);const x=Binary.read_le(plan.Data,k,4);const y=Binary.read_le(plan.Data,k+4,4);
+            const right=Binary.read_le(plan.Data,k+8,4);const bottom=Binary.read_le(plan.Data,k+12,4);
+            const color=(plan.Data[k+16] as int64)*65536+(plan.Data[k+17] as int64)*256+plan.Data[k+18] as int64;
+            CanvasSystemBatch.BatchTintedQuad(self.batch,x as float64,y as float64,(right-x) as float64,(bottom-y) as float64,color,-1,plan.Data[k+19] as int64,fx.additive);
+            self.last_particles+=1;
+        }
+        e.Remember(plan.Frame,start,self.batch.cursor-start);
+    }
+    fn ReplayAdmittedPixels(plan:PixelAdmission)->bool{
+        // Layout was already solved and no marks/panels/focus were admitted.
+        // Preserve default painter metadata for the admitted subset.
+        self.BuildMarks();self.batch.BeginRetained();
+        self.paint_dirty=false;self.cached_elements=0;self.last_particles=0;self.renderError="";self.spine_views=0;
+        var drawn:int64=0;
+        for i in 0..self.order.Len(){
+            const e=self.elements.Get(self.order.Get(i) as int32);
+            if(e.kind=="group"||!e.eff_visible||e.draw_rect.w<=0.0||e.draw_rect.h<=0.0){continue;}
+            if(e.effect>=0){
+                const prior=self.last_particles;self.FeedAdmittedPixels(e,plan);
+                if(prior==self.last_particles){continue;}
+            }else{
+                const r=e.draw_rect;CanvasSystemBatch.BatchQuad(self.batch,r.x,r.y,r.w,r.h,e.color,-1);
+            }
+            drawn+=1;
+        }
+        self.batch.spine_views=0;
+        if(self.last_particles!=plan.Particles||self.batch.cursor!=plan.Ordinary+plan.Particles||!self.batch.FinishPixelQuads()){
+            self.paint_dirty=true;return false;
+        }
+        self.last_calls=0;self.last_drawn=drawn;
+        self.pixel_scans=plan.Scans;self.pixel_records=self.last_particles as int32;return true;
     }
     pub fn PreparePixelQuads(frame:int64,maxQuads:int32,maxScans:int64)->bool{
         if(!self.pixel_only||!self.batch.PixelQuadsOnly()||!self.batch.PixelEmptyVertices()||self.batch.retaining||
            frame!=self.batch.rebuilds||frame<0||frame==9223372036854775807||maxQuads<0||maxQuads>64||maxScans<0||maxScans>512){return false;}
-        // A failed live attempt invalidates old reference admission but does not
-        // publish a new batch/frame or alter the existing quad payload.
+        // Refused live admission invalidates old reference, not old batch or counters.
         self.paint_dirty=true;
-        if(!self.AdmitPixelQuads(maxQuads,maxScans)){return false;}
-        return self.Prepare()==0;
+        const admission=self.AdmitPixelQuads(maxQuads,maxScans);
+        if(!admission.Ok){return false;}
+        return self.ReplayAdmittedPixels(admission);
     }
     fn Prepare() -> int64 {
         self.BuildMarks();
@@ -937,7 +1019,7 @@ pub fn CanvasNewPixelQuads(w:int64,h:int64)->CanvasSystem{
 }
 fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool)->CanvasSystem {
     const sys = new CanvasSystem {
-        pixel_only:pixelOnly,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        pixel_only:pixelOnly,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:CanvasSystemProgressBar.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
         pressed_id: -1,focus_id: -1,input_root: -1,
         panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:CanvasSystemFeedback.NewMarks(),
