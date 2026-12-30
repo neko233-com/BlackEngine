@@ -1644,7 +1644,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 
 - [panel_manifest](../editor/src/PanelManifest.wang) 的 `parse(text)` 返回 Book，`index(book,id)` 未命中返回 -1。版本 BEPANEL1，限制和白名单见[清单格式](../editor/docs/panel-manifest.md)。
 - [extension_panel](../editor/src/ExtensionPanel.wang) 提供 `view()`、`active(view)`、`choose(view,id)`、`refresh(view,root)`、`draw`、`handles` 和 `event`。宿主持有每个工作区独立的 View 和 Info，激活前核对修订。事件返回命令名或空串。workspace.refresh_panels(state) 在修订变化时返回 true。F9 打开面板。blackengine.debug/1 增加 panelCount、panelsValid，面板打开时增加 activePanel。
-- `stylesheet.viewport(sheet,width)` 设置当前客户区宽度。[grid_layout](../editor/src/GridLayout.wang) 的 cards、auto_fit、card 提供自适应等宽布局，box、padding、column、row、px、fr、minmax、percent、item、place、add、clear、layout 提供[二维布局](../editor/docs/grid.md)。几何计算失败保留上次有效结果。
+- `stylesheet.viewport(sheet,width)` 设置当前客户区宽度。[grid_layout](../editor/ui-layout/src/GridLayout.wang) 的 cards、auto_fit、card 提供自适应等宽布局，box、padding、column、row、px、fr、minmax、percent、item、place、add、clear、layout 提供[二维布局](../editor/docs/grid.md)。几何计算失败保留上次有效结果。
 
 ### 4.86 多人语音和波形
 
@@ -1777,7 +1777,7 @@ Windows 更新器另派生本地 `active.bepack`：ASCII BEP2、版本/场景长
 ### 容器尺寸、网格与面板验收
 
 - `editor/src/Stylesheet.wang` 增加 `resolve_box(sheet:Sheet,out:Style,name:string,w:int64,h:int64,parentId:string,parentClasses:string,id:string,classes:string,hover:bool,active:bool,focus:bool,disabled:bool)`。空的父 ID 和类表示根控件。尺寸按外框，旧 resolve 和 resolve_in 不匹配容器。Style 新增 columns、rowGap、columnGap 三个 int64，旧 gap 返回 rowGap。见[样式范围](../editor/docs/responsive-theme.md#容器查询与网格)。
-- `editor/src/GridLayout.wang` 增加 `fit_columns(c:Cards,x:int64,y:int64,width:int64,minWidth:int64,height:int64,columnGap:int64,rowGap:int64,count:int64,columns:int64)->bool`。columns 为 0 采用自动模式，1 到 12 保留等宽轨道。auto_fit 继续使用原签名。
+- `editor/src/GridLayout.wang`（历史路径，现已移至 `editor/ui-layout/src/GridLayout.wang`）增加 `fit_columns(c:Cards,x:int64,y:int64,width:int64,minWidth:int64,height:int64,columnGap:int64,rowGap:int64,count:int64,columns:int64)->bool`。columns 为 0 采用自动模式，1 到 12 保留等宽轨道。auto_fit 继续使用原签名。
 - `editor/src/Flex.wang` 增加 `admin_layout(b:Box,x:int64,y:int64,w:int64,h:int64,columns:int64,columnGap:int64,rowGap:int64,pad:int64)->bool` 和 `adjacent_line(b:Box,index:int32,delta:int32)->int32`。布局区域不含 66 px 的标题栏。dashboard.Board 的 width、height 为完整容器尺寸，columns 为实际列数，surface 为背景色。
 - `editor/src/PanelViewport.wang` 的 `create()->Size` 创建每次设计会话独有状态。预览调用 `resolve(s:Size,maxW:int64,maxH:int64)`，预设调用 `preset(s:Size,narrow:bool)`。键入走 `edit(s:Size,axis:string)`、`input(s:Size,text:string)`、`erase(s:Size)`、`accept(s:Size)`，axis 为 w 或 h。拖动走 `start(s:Size,handle:string,x:int64,y:int64)`、`drag(s:Size,x:int64,y:int64)`、`finish(s:Size)`，handle 还允许 both，两类交互均可 `cancel(s:Size)`。panel_designer_view.View 的 size 取代 narrow，`grips(v:gui.Ui,u:View,zh:bool,metrics:int64,buttons:int64)` 在预览剪裁区域之外绘制拖动把手。
 - `editor/src/ExtensionPanel.wang` 的 `diagnostics(p:View)->json` 按需返回布局。blackengine.debug/1 和 blackengine.layout-replay/1 增加可选 panelGrid、designerGrid、dashboardGrid。工具 `be preview panels PROJECT/Editor [STEPS.tsv] [matrix]` 和 `be cui panels PROJECT/Editor [STEPS.tsv] [matrix]` 只读面板数据与样式，JSON 汇总新增 manifestSha256 与每例 manifestError。命令语法见[面板设计器](../editor/docs/panel-designer.md#agent-验收)。

@@ -1,0 +1,3 @@
+# Editor UI Layout engineering rules
+
+Use exact Wang 1.0.11 and BlackEngine minimum sidecars; preserve the immutable DrawList dependency and canonical PascalCase aliases. Keep `GridLayout.wang` the single model authority. Validate actual backing storage and bounds before slot access, never treat a public observation alias as authority; build complete private DrawList candidates before publish. Do not add raw Ptr, visible host dependencies, fallback C toolchain or duplicate layout logic. Maintain old 12 layout assertions and independent 7×5 CPU/hit/ownership tests in all supported modes. Read README for actual scope; no hardware or whole editor claims without actual proof.
