@@ -55,6 +55,14 @@ pub class Builder{
         if(!cache.StageDirtyTile(token,x,y,z,self.Payload)){return Refused("TileStageRejected",cache.PublishedRevision());}
         return new BuildReceipt{Ok:true,Error:"",CacheRevision:cache.PublishedRevision(),Triangles:result.Triangles,Samples:result.SampleBound};
     }
+    fn StageJournal(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,index:SceneBridge.SceneJournal,tile:int32,dirty:bool,maxTriangles:int32,maxSamples:int64)->BuildReceipt{
+        if(dirty){if(!cache.CanStageDirty(token,x,y,z)){return Refused("StaleOrNonDirtyTile",cache.PublishedRevision());}}
+        else{if(!cache.CanStageTile(token,x,y,z)){return Refused("StaleOrNonEnteringTile",cache.PublishedRevision());}}
+        const result=index.BakeTile(self.Stage,tile,dirty,maxTriangles,maxSamples);if(!result.Ok){return Refused(result.Error,cache.PublishedRevision());}self.CopyPayload();
+        var ok=false;if(dirty){ok=cache.StageDirtyTile(token,x,y,z,self.Payload);}else{ok=cache.StageTile(token,x,y,z,self.Payload);}
+        if(!ok){return Refused("TileStageRejected",cache.PublishedRevision());}
+        return new BuildReceipt{Ok:true,Error:"",CacheRevision:cache.PublishedRevision(),Triangles:result.Triangles,Samples:result.SampleBound};
+    }
     fn StageMode(cache:Tiles.Cache,token:int64,x:int64,y:int64,z:int64,scene:SceneData.Scene,maxTriangles:int32,maxSamples:int64,cross:bool)->BuildReceipt{
         if(!cache.CanStageTile(token,x,y,z)){return Refused("StaleOrNonEnteringTile",cache.PublishedRevision());}
         // Light authority is an independent cache snapshot. Refuse rather
@@ -189,4 +197,54 @@ pub class IndexedOwner{
 pub fn CreateIndexedOwner(side:int32)->IndexedOwner{
     var validSide:int32=0;if(side>=2&&side<=4){validSide=side;}
     return new IndexedOwner{Cache:Tiles.Create(validSide,validSide*validSide*validSide),Builder:Create(),Previous:SceneBridge.EmptyIndex(),Side:validSide,SourceRevision:0,X:0,Y:0,Z:0};
+}
+
+// Explicit alternative owner-mediated fixed lattice. No caller-provided
+// dirty list or external source revision alone can influence cache pixels.
+// Journal state and tile staging are private and synchronous; no raw handles.
+pub class JournalReceipt{readonly Ok:bool;readonly Error:string;readonly CacheRevision:int64;readonly SourceRevision:int64;readonly DirtyTiles:int32;readonly Triangles:int32;readonly SampleBound:int64;readonly EntitiesChecked:int32;readonly CopiedScalars:int32;}
+fn JournalResult(ok:bool,e:string,c:int64,s:int64,d:int32,t:int32,w:int64,entities:int32,copies:int32)->JournalReceipt{return new JournalReceipt{Ok:ok,Error:e,CacheRevision:c,SourceRevision:s,DirtyTiles:d,Triangles:t,SampleBound:w,EntitiesChecked:entities,CopiedScalars:copies};}
+pub class JournalOwner{
+    private Cache:Tiles.Cache;private Builder:Builder;private Index:SceneBridge.SceneJournal;private Side:int32;private Slots:int32;private X:int64;private Y:int64;private Z:int64;
+    pub fn Ready()->bool{return self.Cache.Ready()&&self.Slots>0;}
+    pub fn PublishedRevision()->int64{return self.Cache.PublishedRevision();}
+    pub fn PublishedSourceRevision()->int64{return self.Index.Revision();}
+    pub fn At(x:int64,y:int64,z:int64,cell:int32)->int64{return self.Cache.At(x,y,z,cell);}
+    fn Fail(e:string)->JournalReceipt{return JournalResult(false,e,self.Cache.PublishedRevision(),self.Index.Revision(),0,0,0,0,0);}
+    fn StagePlan(index:SceneBridge.SceneJournal,token:int64,plan:SceneBridge.JournalPlan,x:int64,y:int64,z:int64,dirty:bool,maxTriangles:int32,maxSamples:int64)->bool{
+        const side=self.Side;
+        for j in 0..plan.Dirty.Len(){const i=plan.Dirty.Get(j);const xx=x+((i%side) as int64);const yy=y+(((i/side)%side) as int64);const zz=z+((i/(side*side)) as int64);
+            const r=self.Builder.StageJournal(self.Cache,token,xx,yy,zz,index,i,dirty,maxTriangles,maxSamples);if(!r.Ok){return false;}
+        }return true;
+    }
+    pub fn Initialize(sc:SceneData.Scene,sourceRevision:int64,x:int64,y:int64,z:int64,maxTriangles:int32,maxReferences:int32,maxSamples:int64)->JournalReceipt{
+        if(!self.Ready()||self.Index.Ready()||self.Cache.PublishedRevision()!=0||sourceRevision<=0){return self.Fail("JournalOwnerState");}
+        const side=self.Side;const next=SceneBridge.BuildJournal(sc,sourceRevision,x,y,z,side,self.Slots,maxTriangles,maxReferences);if(!next.Ready()){return self.Fail(next.Error());}
+        const plan=next.InitialPlan(maxTriangles,maxSamples);if(!plan.Ok){return self.Fail(plan.Error);}
+        const stage=self.Cache.Begin((x+((side/2) as int64))*8,(y+((side/2) as int64))*8,(z+((side/2) as int64))*8,0,side*side*side);
+        if(!stage.Ok){return self.Fail(stage.Error);}if(stage.Token<=0||stage.Entering!=plan.Dirty.Len()){if(stage.Token>0){Assert(self.Cache.Abort(stage.Token));}return self.Fail("JournalStageMismatch");}
+        if(!self.StagePlan(next,stage.Token,plan,x,y,z,false,maxTriangles,maxSamples)){Assert(self.Cache.Abort(stage.Token));return self.Fail("JournalTileStage");}
+        if(!self.Cache.Commit(stage.Token)){Assert(self.Cache.Abort(stage.Token));return self.Fail("JournalCommit");}
+        self.Index=next;self.X=x;self.Y=y;self.Z=z;
+        return JournalResult(true,"",self.Cache.PublishedRevision(),self.Index.Revision(),plan.Dirty.Len(),plan.Triangles,plan.Samples,plan.EntitiesChecked,plan.CopiedScalars);
+    }
+    pub fn Edit(sc:SceneData.Scene,slot:int32,expectedCacheRevision:int64,expectedSourceRevision:int64,nextSourceRevision:int64,remove:bool,maxDirty:int32,maxTriangles:int32,maxSamples:int64)->JournalReceipt{
+        if(!self.Ready()||!self.Index.Ready()||expectedCacheRevision!=self.Cache.PublishedRevision()||expectedSourceRevision!=self.Index.Revision()){return self.Fail("StaleJournalOwner");}
+        const plan=self.Index.PrepareEdit(sc,slot,expectedSourceRevision,nextSourceRevision,remove,maxDirty,maxTriangles,maxSamples);if(!plan.Ok){return self.Fail(plan.Error);}
+        if(plan.Dirty.Len()>0){const stage=self.Cache.BeginDirty(expectedCacheRevision,plan.Dirty.Len());if(!stage.Ok){Assert(self.Index.AbortEdit());return self.Fail(stage.Error);}
+            if(!self.StagePlan(self.Index,stage.Token,plan,self.X,self.Y,self.Z,true,maxTriangles,maxSamples)){Assert(self.Cache.Abort(stage.Token));Assert(self.Index.AbortEdit());return self.Fail("JournalTileStage");}
+            if(!self.Cache.CommitDirty(stage.Token)){Assert(self.Cache.Abort(stage.Token));Assert(self.Index.AbortEdit());return self.Fail("JournalCommit");}
+        }
+        // Deterministic preflight-approved private metadata commit after the
+        // cache's all-or-none publication. No fallible external call remains.
+        Assert(self.Index.CommitEdit());
+        return JournalResult(true,"",self.Cache.PublishedRevision(),self.Index.Revision(),plan.Dirty.Len(),plan.Triangles,plan.Samples,plan.EntitiesChecked,plan.CopiedScalars);
+    }
+    pub fn ReplaceLights(expectedRevision:int64,lights:List<Tiles.LightSpec>,sr:int64,sg:int64,sb:int64)->bool{return self.Cache.ReplaceLights(expectedRevision,lights,sr,sg,sb);}
+    pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->Tiles.PacketReceipt{return self.Cache.PublishPacket(expectedRevision,steps,bounces,maxWork,maxBytes);}
+    pub fn CopyPacket(expectedRevision:int64,maxBytes:int32)->bytes{return self.Cache.CopyPacket(expectedRevision,maxBytes);}
+}
+pub fn CreateJournalOwner(side:int32,slots:int32)->JournalOwner{
+    var validSide:int32=0;var validSlots:int32=0;if(side>=2&&side<=4&&slots>=1&&slots<=SceneBridge.MaxJournalSlots){validSide=side;validSlots=slots;}
+    return new JournalOwner{Cache:Tiles.Create(validSide,validSide*validSide*validSide),Builder:Create(),Index:SceneBridge.EmptyJournal(),Side:validSide,Slots:validSlots,X:0,Y:0,Z:0};
 }
