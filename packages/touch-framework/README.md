@@ -65,7 +65,7 @@ wang test tests/TouchFramework.test.wang
 wang test --native tests/TouchFramework.test.wang
 ```
 
-8 test groups cover Tap/Double Tap, Long Press, 8-way Swipe, Drag, Pinch/Rotate, hit area priority/exclusivity, fixed/floating joysticks, cancel, and reset. Historical VM/native receipts each passed 8/8. The current official Wang 1.0.11 synthetic Source/WBC/native gate is pending; no physical input claim.
+8 test groups cover Tap/Double Tap, Long Press, 8-way Swipe, Drag, Pinch/Rotate, hit area priority/exclusivity, fixed/floating joysticks, cancel, and reset. Historical VM/native receipts each passed 8/8. Current independent synthetic qualification: official Wang 1.0.11 Linux x64 (scoped experimental), CWANG=0. Source commit `0531708d406f8cc05a6fc1bc2098371fce5cb783`, tree `9e21ca9f80217bde3049508612bdfe7d70b61231`; [run 52766028379](https://github.com/neko233-com/BlackEngine/actions/runs/52766028379), exact evidence archive 16,979 bytes, SHA256 `7506539fc63070ff3af65e47f9c1f32e9d9ccf2b0efd36549cb1b4a0df104d36`. Strict ownership 0 diagnostics, all 8/8 Source, WBC and native, no failures/unsupported; no physical touch or other target claim.
 
 ## Layout
 

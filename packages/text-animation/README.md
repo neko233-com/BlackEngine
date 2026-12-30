@@ -85,7 +85,7 @@ fn main(){
 
 ## 本地复验
 
-以下原有引擎脚本和 5×7 离屏示例记录均为历史验证，不能代表当前 Wang 1.0.11。当前官方 1.0.11 纯组件测试尚待独立 Source/WBC/native 实测；不重复物理窗口或字体验收。
+以下原有引擎脚本和 5×7 离屏示例记录均为历史验证，不能代表当前 Wang 1.0.11。当前独立纯组件实际验收已完成：官方 Wang 1.0.11 Linux x64（限定 experimental），CWANG=0。源码提交 `0531708d406f8cc05a6fc1bc2098371fce5cb783`，tree `9e21ca9f80217bde3049508612bdfe7d70b61231`；[run 52766028379](https://github.com/neko233-com/BlackEngine/actions/runs/52766028379)，证据归档 16,979 字节，SHA256 `7506539fc63070ff3af65e47f9c1f32e9d9ccf2b0efd36549cb1b4a0df104d36`。 Component 7 + Extended 9，严格所有权 0 诊断，Source/WBC/native 各 16/16，无失败或不支持。未重复物理窗口、字体验收或离屏示例，不代表完整 Unicode 字素/塑形。
 
 ```powershell
 . ./scripts/guard.ps1
