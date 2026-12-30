@@ -4,7 +4,7 @@
 
 Engine draw-card box (gacha) runtime for BlackEngine: weighted pools, pity threshold, ten-pull rarity guarantee, featured 50/50 with guarantee, duplicate-to-shards conversion, inventory, history, deterministic per-pool RNG, JSON config loading, and listener callbacks.
 
-Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for resource validation.
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`WangJson`) for resource validation.
 
 ## Features
 
@@ -25,7 +25,7 @@ BlackEngine-DrawCardBox/
 ├── wang.toml
 ├── src/
 │   ├── Lib.wang          # runtime API (entry)
-│   ├── Resources.wang    # resource validation (wjson)
+│   ├── Resources.wang    # resource validation (WangJson)
 │   └── resources/        # default resources shipped with the library
 │       ├── manifest.json
 └── tests/
@@ -50,19 +50,17 @@ See `src/Lib.wang` for full signatures and class fields.
 
 ## Build and Test
 
+Official Wang1.0.11 CWANG=0, BlackEngine >=0.5.0. Exact official v3 lock pins WangJson main commit773cb30 (SHA256 `3155c07b47b5c0640de7a5e69bd1ce36d844145d029ff725d820ff1d7138c5e9`), no legacy alias or lock fallback. Mac ARM64 stock strict158/4 zero diagnostics, original three files and 6 cases each Source/WBC/native (18 actual). External alias-only 110 spans and six actual E_REFACTOR_GRAPH planner refusals followed by bounded local declaration/qualifier edits; original protected strings/comments/resource bytes/assertions preserved. Actual receipt `0b4adb6708bb1968a11d3668dcdf9d24dc6d942ffed43b7e2c32b506e3bb9a6d`. Independent named install pending. Game-internal draw-state model only, no payment, real wagering, device or renderer integration.
+
+Once exact WangJson is acquired, run from this package root:
+
 ```bash
-# run VM tests
-wang test tests/DrawCard.test.wang
-wang test tests/Resources.test.wang
-wang test tests/Fixture.test.wang
-
-# run native tests
-wang test --native tests/DrawCard.test.wang
-wang test --native tests/Resources.test.wang
-wang test --native tests/Fixture.test.wang
+wang get .
+wang check . --ownership --json
+wang test . --strict -j1 --result-json
+wang test . --strict -j1 --wbc --result-json
+wang test . --strict -j1 --native
 ```
-
-Requires the Wang CLI (`wang`) and dependency fetching for `https://github.com/neko233-com/wang-json` (tag `v0.1.0`).
 
 ## License
 

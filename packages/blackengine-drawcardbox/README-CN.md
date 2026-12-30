@@ -4,7 +4,7 @@
 
 BlackEngine 抽卡盒子（gacha）运行时：加权卡池、保底计数、十连稀有度保底、UP 角色 50/50 歪了下次必中、重复转碎片、背包、历史记录、每池确定性随机数、JSON 配置加载与监听器回调。
 
-属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`wjson`）。
+属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`WangJson`）。
 
 ## 特性
 
@@ -25,7 +25,7 @@ BlackEngine-DrawCardBox/
 ├── wang.toml
 ├── src/
 │   ├── Lib.wang          # 运行时 API（入口）
-│   ├── Resources.wang    # 资源校验（wjson）
+│   ├── Resources.wang    # 资源校验（WangJson）
 │   └── resources/        # 库默认资源
 │       ├── manifest.json
 └── tests/
@@ -50,19 +50,17 @@ BlackEngine-DrawCardBox/
 
 ## 构建与测试
 
+官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0。官方 v3 锁固定 WangJson main 提交773cb30（SHA256 `3155c07b47b5c0640de7a5e69bd1ce36d844145d029ff725d820ff1d7138c5e9`），不要更新锁或兼容旧别名。Mac ARM64 stock 严格158/4 零诊断；原三个文件、6用例各 Source/WBC/native（18次实际执行），110个外部限定别名区间与6次 E_REFACTOR_GRAPH 后限定的本地导入替换；原字面量/注释/资源/断言保持不变。实际凭证 `0b4adb6708bb1968a11d3668dcdf9d24dc6d942ffed43b7e2c32b506e3bb9a6d`。尚待独立命名安装验证。本包仅游戏内抽卡状态模型，不涉及支付、真实下注、设备或渲染。
+
+安装准确 WangJson 后，在本包根目录执行：
+
 ```bash
-# VM 测试
-wang test tests/DrawCard.test.wang
-wang test tests/Resources.test.wang
-wang test tests/Fixture.test.wang
-
-# native 测试
-wang test --native tests/DrawCard.test.wang
-wang test --native tests/Resources.test.wang
-wang test --native tests/Fixture.test.wang
+wang get .
+wang check . --ownership --json
+wang test . --strict -j1 --result-json
+wang test . --strict -j1 --wbc --result-json
+wang test . --strict -j1 --native
 ```
-
-需要 Wang CLI（`wang`），并会拉取 `https://github.com/neko233-com/wang-json` 依赖（tag `v0.1.0`）。
 
 ## 许可证
 
