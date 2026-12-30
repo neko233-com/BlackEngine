@@ -50,7 +50,7 @@ BlackEngine-DrawCardBox/
 
 ## 构建与测试
 
-官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0。官方 v3 锁固定 WangJson main 提交773cb30（SHA256 `3155c07b47b5c0640de7a5e69bd1ce36d844145d029ff725d820ff1d7138c5e9`），不要更新锁或兼容旧别名。Mac ARM64 stock 严格158/4 零诊断；原三个文件、6用例各 Source/WBC/native（18次实际执行），110个外部限定别名区间与6次 E_REFACTOR_GRAPH 后限定的本地导入替换；原字面量/注释/资源/断言保持不变。实际凭证 `0b4adb6708bb1968a11d3668dcdf9d24dc6d942ffed43b7e2c32b506e3bb9a6d`。尚待独立命名安装验证。本包仅游戏内抽卡状态模型，不涉及支付、真实下注、设备或渲染。
+官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0。官方 v3 锁固定 WangJson main 提交773cb30（SHA256 `3155c07b47b5c0640de7a5e69bd1ce36d844145d029ff725d820ff1d7138c5e9`），不要更新锁或兼容旧别名。Mac ARM64 stock 严格158/4 零诊断；原三个文件、6用例各 Source/WBC/native（18次实际执行），110个外部限定别名区间与6次 E_REFACTOR_GRAPH 后限定的本地导入替换；原字面量/注释/资源/断言保持不变。实际凭证 `0b4adb6708bb1968a11d3668dcdf9d24dc6d942ffed43b7e2c32b506e3bb9a6d`。独立分支命名安装实际通过 [run52860455656](https://github.com/neko233-com/BlackEngine/actions/runs/52860455656)，strict159/5 零诊断与代表 Source marker，2行 v3 锁78f23142，凭证 `177ce8296da60b51cdc1240ff19dea3369a91d8b9af27eb0d10e1cbc490319ac`；稳定源码 [DrawCardBox0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-drawcardbox-v0.1.0) 指向同一个已验提交9abc0265，未重复执行 tag 安装。本包仅游戏内抽卡状态模型，不涉及支付、真实下注、设备或渲染。
 
 安装准确 WangJson 后，在本包根目录执行：
 
