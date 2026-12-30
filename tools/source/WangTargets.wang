@@ -1,0 +1,195 @@
+// Scoped compiler receipts authorize source work only. SDK/runtime release
+// consumers must independently prove current full or selected platform assets.
+fn Str(o:json,key:string)->string{
+    const v=Json.Get(o,key);
+    if(Json.Type(v)=="string"){return Json.AsString(v);}
+    return "";
+}
+fn Hex(s:string,n:int32)->bool{
+    if(s.Len()!=n){return false;}
+    for i in 0..n{if(!"0123456789abcdef".Contains(s.Substr(i as int32,1))){return false;}}
+    return true;
+}
+fn Num(o:json,key:string)->int64{
+    const v=Json.Get(o,key);
+    if(Json.Type(v)!="int"){return -1;}
+    return Json.AsI64(v);
+}
+fn BoolIs(o:json,key:string,expected:bool)->bool{
+    const v=Json.Get(o,key);
+    return Json.Type(v)=="bool" && Json.AsBool(v)==expected;
+}
+pub fn TargetTriple(target:string)->string{
+    if(target=="macos-arm64"){return "aarch64-apple-darwin";}
+    if(target=="linux-x64"){return "x86_64-unknown-linux-musl";}
+    return "";
+}
+// Stable ordinal components without signed narrowing or float conversion.
+// Semantics match the engine packaging requirement helper: exact, ordered
+// comparisons, caret/tilde, terminal '+', comma or single-space intersection.
+fn DigitsCmp(a:string,b:string)->int32{
+    if(a.Len()<b.Len()){return -1;}if(a.Len()>b.Len()){return 1;}
+    const aa=a.AsBytes();const bb=b.AsBytes();
+    for i in 0..aa.Len(){if(aa[i]<bb[i]){return -1;}if(aa[i]>bb[i]){return 1;}}
+    return 0;
+}
+fn Stable(v:string)->bool{
+    const parts=v.Split(".");
+    if(parts.Len()!=3){return false;}
+    for x in parts{
+        if(x.Len()<1 || x.Len()>20 || (x.Len()>1 && x.StartsWith("0"))){return false;}
+        for n in x.AsBytes(){if(n<48 || n>57){return false;}}
+        if(DigitsCmp(x,"18446744073709551615")>0){return false;}
+    }
+    return true;
+}
+fn VersionCmp(a:string,b:string)->int32{
+    const x=a.Split(".");const y=b.Split(".");
+    for i in 0..3{const c=DigitsCmp(x.Get(i as int32),y.Get(i as int32));if(c!=0){return c;}}
+    return 0;
+}
+pub fn VersionAllows(version:string,requirement:string)->bool{
+    if(!Stable(version) || requirement.Len()<1 || requirement.Len()>256){return false;}
+    var terms=requirement.Split(" ");
+    const comma=requirement.Contains(",");
+    if(comma){terms=requirement.Split(",");}
+    if(terms.Len()<1 || terms.Len()>8){return false;}
+    for i in 0..terms.Len(){
+        var term=terms.Get(i as int32);
+        if(comma && i>0 && term.StartsWith(" ")){term=term.Substr(1,term.Len()-1);}
+        if(term.Len()<1 || term.Contains(" ")){return false;}
+        var op="=";var v=term;
+        if(term.EndsWith("+")){
+            if(terms.Len()!=1){return false;}op=">=";v=term.Substr(0,term.Len()-1);
+        }else{
+            for prefix in [">=","<=",">","<","=","^","~"]{
+                if(term.StartsWith(prefix)){op=prefix;v=term.Substr(prefix.Len(),term.Len()-prefix.Len());break;}
+            }
+        }
+        if(!Stable(v)){return false;}
+        const c=VersionCmp(version,v);
+        if((op=="=" && c!=0) || (op==">=" && c<0) || (op==">" && c<=0) || (op=="<=" && c>0) || (op=="<" && c>=0)){return false;}
+        if(op=="^" || op=="~"){
+            if(c<0){return false;}
+            const a=version.Split(".");const b=v.Split(".");
+            var prefix:int32=1;
+            if(op=="~" || (b.Get(0)=="0" && b.Get(1)!="0")){prefix=2;}
+            else if(b.Get(0)=="0"){prefix=3;}
+            if(b.Get(prefix-1)=="18446744073709551615"){return false;}
+            for j in 0..prefix{if(a.Get(j as int32)!=b.Get(j as int32)){return false;}}
+        }
+    }
+    return true;
+}
+pub fn ValidDeclaration(scope:json,decl:string)->bool{
+    const prefix="schema = \"blackengine-module/1\"\n\n[blackengine]\nrequire = \"";
+    const suffix="\"\n";
+    if(Str(scope,"engineVersion")!="0.5.0" || !decl.StartsWith(prefix) || !decl.EndsWith(suffix) || decl.Len()<=prefix.Len()+suffix.Len()){return false;}
+    const req=decl.Substr(prefix.Len(),decl.Len()-prefix.Len()-suffix.Len());
+    return VersionAllows(Str(scope,"engineVersion"),req);
+}
+fn ExactKeys(value:json,expected:List<string>)->bool{
+    if(Json.Type(value)!="object"){return false;}
+    const keys=Json.Keys(value);
+    if(keys.Len()!=expected.Len()){return false;}
+    for name in expected{
+        var matches:int32=0;
+        for actual in keys{if(actual==name){matches+=1;}}
+        if(matches!=1){return false;}
+    }
+    return true;
+}
+pub fn Valid(lock:json,target:string,receiptText:string,sums:string)->bool{
+    const triple=TargetTriple(target);
+    if(triple=="" || Str(lock,"schema")!="be.wang-compiler-targets/1" || Str(lock,"version")!="1.0.11" || Str(lock,"engineVersion")!="0.5.0" || Str(lock,"tag")!="v1.0.11" ||
+       !Hex(Str(lock,"commit"),40) || !Hex(Str(lock,"tree"),40) || Num(lock,"releaseId")<=0 || !BoolIs(lock,"globalComplete",false)){return false;}
+    const assets=Json.Get(lock,"assets");
+    if(!ExactKeys(assets,["macos-arm64","linux-x64"])){return false;}
+    const row=Json.Get(assets,target);
+    const archive=Str(row,"archive");
+    const archiveHash=Str(row,"archiveSha256");
+    const compiler=Str(row,"compilerSha256");
+    const bytes=Num(row,"archiveBytes");
+    const r=Json.Get(row,"receipt");const s=Json.Get(row,"checksum");
+    const receiptName="wang-release-target-"+triple+".json";
+    const sumsName="SHA256SUMS-"+triple;
+    const host=Str(row,"hostSha256");const provider=Str(row,"provider");
+    if(Str(row,"target")!=triple || archive!="wang-1.0.11-"+triple+".tar.gz" || bytes<1 || bytes>268435456 ||
+       !Hex(archiveHash,64) || !Hex(compiler,64) || Str(r,"name")!=receiptName || Str(s,"name")!=sumsName ||
+       receiptText.Len()<1 || receiptText.Len()>16384 || sums.Len()<1 || sums.Len()>16384 ||
+       Num(r,"bytes")!=receiptText.Len() as int64 || Num(s,"bytes")!=sums.Len() as int64 ||
+       !Hex(Str(r,"sha256"),64) || !Hex(Str(s,"sha256"),64) || Crypto.Sha256(receiptText)!=Str(r,"sha256") ||
+       Crypto.Sha256(sums)!=Str(s,"sha256") || sums!=archiveHash+"  "+archive+"
+"){return false;}
+    const receipt=Json.Parse(receiptText);
+    const wasm=Json.Get(receipt,"wasm");
+    if(!Hex(Str(row,"wasmRuntimeSha256"),64) || Num(row,"wasmRuntimeBytes")<=0 || Num(row,"wasmRuntimeBytes")>16777216 ||
+       !Hex(Str(row,"wasmManifestSha256"),64) || Str(wasm,"runtime_sha256")!=Str(row,"wasmRuntimeSha256") || Num(wasm,"runtime_bytes")!=Num(row,"wasmRuntimeBytes") || Str(wasm,"manifest_sha256")!=Str(row,"wasmManifestSha256")){return false;}
+    const qual=Json.Get(receipt,"qualification");const pkg=Json.Get(receipt,"package");const checks=Json.Get(receipt,"checksums");
+    if(Str(receipt,"format")!="wang.release-target/1" || !BoolIs(receipt,"global_complete",false) || Str(receipt,"tag")!=Str(lock,"tag") ||
+       Str(receipt,"source_commit")!=Str(lock,"commit") || Str(receipt,"source_tree")!=Str(lock,"tree") || Str(receipt,"target")!=triple ||
+       Str(pkg,"name")!=archive || Num(pkg,"bytes")!=bytes || Str(pkg,"sha256")!=archiveHash ||
+       Str(receipt,"compiler_sha256")!=compiler || Str(qual,"cwang")!="0" || !BoolIs(qual,"source_clean",true) ||
+       Str(qual,"provider")!=provider || Str(checks,"name")!=sumsName || Num(checks,"bytes")!=Num(s,"bytes") ||
+       Str(checks,"sha256")!=Str(s,"sha256")){return false;}
+    if(target=="macos-arm64"){
+        return Hex(host,64) && Str(receipt,"host_sha256")==host && Str(qual,"host_os")=="Darwin" &&
+            Str(qual,"host_arch")=="arm64" && provider=="in-tree-macho-experimental";
+    }
+    return Json.Type(Json.Get(row,"hostSha256"))=="null" && Json.Type(Json.Get(receipt,"host_sha256"))=="null" &&
+        Str(qual,"host_os")=="Linux" && Str(qual,"host_arch")=="x86_64" && provider=="in-tree-elf-experimental";
+}
+pub fn CurrentFull(scope:json,full:json,engineVersion:string)->bool{
+    return Str(scope,"schema")=="be.wang-compiler-targets/1" && Str(scope,"version")=="1.0.11" && Str(scope,"engineVersion")=="0.5.0" && engineVersion=="0.5.0" &&
+        Str(full,"version")==Str(scope,"version") && Str(full,"tag")==Str(scope,"tag") &&
+        Hex(Str(scope,"commit"),40) && Str(full,"commit")==Str(scope,"commit");
+}
+
+// Web SDK and bundled gameplay VM are distinct official artifacts.
+fn SdkFilesEqual(first:json,second:json)->bool{
+    const names:List<string> = ["LICENSE","wang_embed.h","wang_embed_web.h","wang_embed.wasm"];
+    if(!ExactKeys(first,names) || !ExactKeys(second,names)){return false;}
+    const a=Json.Parse(Json.Stringify(first).Replace(".","_"));
+    const b=Json.Parse(Json.Stringify(second).Replace(".","_"));
+    for name in ["LICENSE","wang_embed_h","wang_embed_web_h","wang_embed_wasm"]{
+        const x=Json.Get(a,name);const y=Json.Get(b,name);
+        const bytes=Num(x,"bytes");
+        if(bytes<1 || bytes>16777216 || Num(y,"bytes")!=bytes || !Hex(Str(x,"sha256"),64) || Str(y,"sha256")!=Str(x,"sha256")){return false;}
+    }
+    return true;
+}
+pub fn ValidWeb(scope:json,platform:json,target:string,receiptText:string,sums:string)->bool{
+    const triple=TargetTriple(target);
+    if(triple=="" || Str(platform,"schema")!="be.wang-platform-targets/1" || Str(platform,"engineVersion")!=Str(scope,"engineVersion") ||
+       Str(platform,"version")!=Str(scope,"version") || Str(platform,"tag")!=Str(scope,"tag") || Str(platform,"commit")!=Str(scope,"commit") ||
+       Str(platform,"tree")!=Str(scope,"tree") || !BoolIs(platform,"globalComplete",false)){return false;}
+    const modules=Json.Get(platform,"modules");
+    if(!ExactKeys(modules,["web"]) || !ExactKeys(Json.Get(scope,"assets"),["macos-arm64","linux-x64"])){return false;}
+    const item=Json.Get(modules,"web");
+    const pkg=Json.Get(item,"package");const checks=Json.Get(item,"checksums");const record=Json.Get(item,"receipt");
+    const filename="wang-web-embed-sdk-1.0.11-wasm32-unknown-unknown.zip";
+    const hash=Str(pkg,"sha256");
+    if(Str(pkg,"name")!=filename || Num(pkg,"bytes")<1 || Num(pkg,"bytes")>33554432 || !Hex(hash,64) ||
+       Str(checks,"name")!="SHA256SUMS-web-embed-sdk" || Str(record,"name")!="wang-release-web-embed-sdk.json" ||
+       receiptText.Len()<1 || receiptText.Len()>16384 || sums.Len()<1 || sums.Len()>16384 ||
+       Num(record,"bytes")!=receiptText.Len() as int64 || Num(checks,"bytes")!=sums.Len() as int64 ||
+       Crypto.Sha256(receiptText)!=Str(record,"sha256") || Crypto.Sha256(sums)!=Str(checks,"sha256") ||
+       sums!=hash+"  "+filename+"\n" || Num(item,"abi")!=2 || Num(item,"scratchVersion")!=1 ||
+       Str(item,"qualification")!="node-synthetic-abi2-replay" || !Hex(Str(item,"sdkManifestSha256"),64)){return false;}
+    const selected=Json.Get(scope,"assets."+target);
+    const mac=Json.Get(scope,"assets.macos-arm64");
+    if(!Hex(Str(item,"runtimeSha256"),64) || Str(item,"runtimeSha256")!=Str(selected,"wasmRuntimeSha256") ||
+       Num(item,"runtimeBytes")!=Num(selected,"wasmRuntimeBytes") || Num(item,"runtimeBytes")<1 || Num(item,"runtimeBytes")>16777216 ||
+       !Hex(Str(item,"runtimeManifestSha256"),64) || Str(item,"runtimeManifestSha256")!=Str(selected,"wasmManifestSha256")){return false;}
+    const published=Json.Parse(receiptText);
+    const p=Json.Get(published,"package");const c=Json.Get(published,"checksums");const q=Json.Get(published,"qualification");
+    if(Str(published,"format")!="wang.release-web-sdk/1" || Str(published,"target")!="web-embed-sdk" || !BoolIs(published,"global_complete",false) ||
+       Str(published,"tag")!=Str(scope,"tag") || Str(published,"source_commit")!=Str(scope,"commit") || Str(published,"source_tree")!=Str(scope,"tree") ||
+       Str(p,"name")!=filename || Num(p,"bytes")!=Num(pkg,"bytes") || Str(p,"sha256")!=hash ||
+       Str(c,"name")!=Str(checks,"name") || Num(c,"bytes")!=Num(checks,"bytes") || Str(c,"sha256")!=Str(checks,"sha256") ||
+       Str(published,"sdk_manifest_sha256")!=Str(item,"sdkManifestSha256") ||
+       Str(q,"kind")!="hosted-web-sdk-local-abi2-replay" || Str(q,"cwang")!="0" || Num(q,"abi_version")!=2 || Num(q,"scratch_version")!=1 ||
+       Num(q,"browser_bundle_count")!=3 || Num(q,"replay_exit_code")!=0 || Str(q,"mac_target_receipt_sha256")!=Str(mac,"receipt.sha256") ||
+       Str(q,"compiler_sha256")!=Str(mac,"compilerSha256")){return false;}
+    return SdkFilesEqual(Json.Get(item,"sdkFiles"),Json.Get(published,"sdk_files"));
+}
