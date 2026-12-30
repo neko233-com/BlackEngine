@@ -1,7 +1,7 @@
 // Rebuild only after a selection/LOD change. One visible blade is a ribbon
 // of 4, 2 or 1 quads. Its tip can be displaced in the vertex shader without
 // another CPU upload. Data is 4 tightly packed vec4s, 64 bytes per vertex.
-import "Vegetation.wang" as veg;
+import "Vegetation.wang" as Vegetation;
 @Version("1")
 
 fn Blades(n:int32,lod:int32)->int32{
@@ -14,7 +14,7 @@ fn Quads(lod:int32)->int32{
     if(lod==1){return 2;}
     return 1;
 }
-pub fn Required(p:veg.Patch,budget:int32)->int32 {
+pub fn Required(p:Vegetation.Patch,budget:int32)->int32 {
     if(!p.ok || budget<0 || budget>1048576){return -1;}
     var count:int32=0;var i:int32=0;
     while(i<p.batches.Len()){
@@ -35,68 +35,60 @@ pub fn Required(p:veg.Patch,budget:int32)->int32 {
     return count;
 }
 
-fn F(p:ptr,v:float64){Ptr.StoreI32(p,Math.Float32ToBits(v as float32) as int64);}
-
-pub class Buffer {
-    data:ptr;capacity:int32;vertices:int32;used:int64;ok:bool;
-
-    fn Vertex(item:veg.Instance,angle:float64,scale:float64,edge:float64,t:float64){
-        const q=Ptr.Add(self.data,self.used);
-        F(q,item.x);F(Ptr.Add(q,4),item.y);F(Ptr.Add(q,8),item.z);F(Ptr.Add(q,12),t);
-        F(Ptr.Add(q,16),((item.rgb/65536) as float64)/255.0);
-        F(Ptr.Add(q,20),((item.rgb/256%256) as float64)/255.0);
-        F(Ptr.Add(q,24),((item.rgb%256) as float64)/255.0);
-        F(Ptr.Add(q,28),1.0);
-        F(Ptr.Add(q,32),angle);F(Ptr.Add(q,36),item.height*scale);
-        F(Ptr.Add(q,40),item.width);F(Ptr.Add(q,44),edge);
-        F(Ptr.Add(q,48),item.phase);F(Ptr.Add(q,52),item.flex);
-        F(Ptr.Add(q,56),item.species as float64);F(Ptr.Add(q,60),item.height);
-        self.vertices+=1;self.used+=64;
+// The caller owns one reusable packed byte array. Exclusive var borrowing
+// writes only its used prefix; no raw pointer, retained alias or hidden copy.
+fn F(var data:bytes,offset:int32,v:float64){
+    var n=Math.Float32ToBits(v as float32) as int64;
+    for i in 0..4{data[offset+i]=(n%256) as int32;n/=256;}
+}
+fn Vertex(var data:bytes,q:int32,item:Vegetation.Instance,angle:float64,scale:float64,edge:float64,t:float64){
+    F(data,q,item.x);F(data,q+4,item.y);F(data,q+8,item.z);F(data,q+12,t);
+    F(data,q+16,((item.rgb/65536) as float64)/255.0);
+    F(data,q+20,((item.rgb/256%256) as float64)/255.0);
+    F(data,q+24,((item.rgb%256) as float64)/255.0);F(data,q+28,1.0);
+    F(data,q+32,angle);F(data,q+36,item.height*scale);
+    F(data,q+40,item.width);F(data,q+44,edge);
+    F(data,q+48,item.phase);F(data,q+52,item.flex);
+    F(data,q+56,item.species as float64);F(data,q+60,item.height);
+}
+fn Ribbon(var data:bytes,start:int32,item:Vegetation.Instance,k:int32,count:int32,segments:int32)->int32{
+    const f=(k as float64)/(count as float64);
+    const angle=item.yaw+6.28318530718*f;
+    const scale=0.72+0.28*Math.Sin(item.phase+angle*2.3);
+    var at=start;
+    for i in 0..segments{
+        const a=(i as float64)/(segments as float64);
+        const b=((i+1) as float64)/(segments as float64);
+        Vertex(data,at,item,angle,scale,-1.0,a);at+=64;Vertex(data,at,item,angle,scale,1.0,a);at+=64;Vertex(data,at,item,angle,scale,1.0,b);at+=64;
+        Vertex(data,at,item,angle,scale,-1.0,a);at+=64;Vertex(data,at,item,angle,scale,1.0,b);at+=64;Vertex(data,at,item,angle,scale,-1.0,b);at+=64;
     }
-    fn Ribbon(item:veg.Instance,k:int32,count:int32,segments:int32){
-        const f=(k as float64)/(count as float64);
-        const angle=item.yaw+6.28318530718*f;
-        const scale=0.72+0.28*Math.Sin(item.phase+angle*2.3);
-        var i:int32=0;
-        while(i<segments){
-            const a=(i as float64)/(segments as float64);
-            const b=((i+1) as float64)/(segments as float64);
-            self.Vertex(item,angle,scale,-1.0,a);self.Vertex(item,angle,scale,1.0,a);self.Vertex(item,angle,scale,1.0,b);
-            self.Vertex(item,angle,scale,-1.0,a);self.Vertex(item,angle,scale,1.0,b);self.Vertex(item,angle,scale,-1.0,b);
-            i+=1;
+    return at;
+}
+pub class MeshReceipt { Ok:bool;Vertices:int32;Used:int64; }
+// Caller allocates directly with Bytes.New(RequiredBytes(capacity)), giving
+// the checker exact fresh exclusive owner provenance. Zero means invalid.
+pub fn RequiredBytes(capacity:int32)->int32{
+    if(capacity<1||capacity>1048576){return 0;}
+    return capacity*64;
+}
+// Official Wang 1.0.11 permits var borrows on free functions, not methods.
+// Check all capacity/selection bounds before touching caller storage; receipt
+// describes only this successful used prefix, not the unused tail.
+pub fn Fill(var data:bytes,p:Vegetation.Patch,capacity:int32)->MeshReceipt{
+    if(capacity<1||capacity>1048576||data.Len()!=capacity*64){return new MeshReceipt{Ok:false,Vertices:0,Used:0};}
+    const required=Required(p,capacity);if(required<0){return new MeshReceipt{Ok:false,Vertices:0,Used:0};}
+    var at:int32=0;
+    for i in 0..p.batches.Len(){
+        const batch=p.batches.Get(i);
+        for j in 0..batch.count{
+            const item=p.instances.Get(batch.indices.Get(j));
+            const n=Blades(item.blades,batch.lod);
+            for k in 0..n{at=Ribbon(data,at,item,k,n,Quads(batch.lod));}
         }
     }
-    pub fn Fill(p:veg.Patch)->bool {
-        if(!self.ok || Required(p,self.capacity)<0){return false;}
-        self.used=0;self.vertices=0;
-        var i:int32=0;
-        while(i<p.batches.Len()){
-            const b=p.batches.Get(i);
-            var j:int32=0;
-            while(j<b.count){
-                const item=p.instances.Get(b.indices.Get(j));
-                const n=Blades(item.blades,b.lod);
-                var k:int32=0;
-                while(k<n){self.Ribbon(item,k,n,Quads(b.lod));k+=1;}
-                j+=1;
-            }
-            i+=1;
-        }
-        return true;
-    }
-    pub fn Dispose(){
-        if(!Ptr.IsNull(self.data)){Ptr.Free(self.data);self.data=Ptr.Null();}
-        self.ok=false;self.vertices=0;self.used=0;
-    }
+    return new MeshReceipt{Ok:true,Vertices:required,Used:at as int64};
 }
-pub fn New(capacity:int32)->Buffer{
-    const stream=new Buffer{data:Ptr.Null(),capacity:capacity,vertices:0,used:0,ok:false};
-    if(capacity>0 && capacity<=1048576){
-        stream.data=Ptr.Alloc((capacity as int64)*64);
-        stream.ok= !Ptr.IsNull(stream.data);
-    }
-    return stream;
-}
+// The caller explicitly drops or replaces its own byte array after use.
 
 // Attribute layout: Position, Color, TexCoord0 and TexCoord1 (all float4).
 // This is the same gust formula as Patch.Flow. Displacement is zero at roots.
