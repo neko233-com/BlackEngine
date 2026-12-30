@@ -17,6 +17,8 @@ function Get-BeAndroidRoot {
 
 function Get-BeSdkLock {
     $pin=Get-Content -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
+    . "$PSScriptRoot/../scripts/scoped-wang.ps1"
+    Assert-BeCurrentFullWang (Split-Path $PSScriptRoot) $pin
     if($pin.schema -cne 'be.editor-wang-release/1' -or $pin.version -cnotmatch '\A\d+\.\d+\.\d+\z' -or
         $pin.tag -cne "v$($pin.version)" -or $pin.commit -cnotmatch '\A[0-9a-f]{40}\z' -or
         $pin.abi -ne 2 -or $pin.headerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or

@@ -110,8 +110,15 @@ function Initialize-BeToolchain {
 function Get-Wang {
     # A missing target capability must never switch compiler selection.
     param([string]$WangExe)
+    . "$PSScriptRoot/scoped-wang.ps1"
+    $engineRoot=Split-Path $PSScriptRoot
+    # Check target scope before any previous bundled bootstrap can run.
+    $null=Get-BeScopedWang $engineRoot (Get-BeScopedHostTarget)
     if (Get-BeInstalledBundle) {
-        return (Initialize-BeToolchain).wangExe
+        # Historical installed bundle cannot run bootstrap or select older bytes.
+        $full=Get-Content -LiteralPath (Join-Path $engineRoot 'editor/wang-release.json') -Raw | ConvertFrom-Json -AsHashtable
+        Assert-BeCurrentFullWang $engineRoot $full
+        return (Assert-BeScopedCompiler $engineRoot (Initialize-BeToolchain).wangExe)
     }
     $execute=[IO.UnixFileMode]'UserExecute,GroupExecute,OtherExecute'
     if (!$WangExe) { $WangExe=$env:WANG_EXE }
@@ -122,7 +129,7 @@ function Get-Wang {
             (!$IsWindows -and !([IO.File]::GetUnixFileMode($file.FullName) -band $execute))) {
             throw "Invalid WANG_EXE: $WangExe"
         }
-        return $file.FullName
+        return (Assert-BeScopedCompiler $engineRoot $file.FullName)
     }
     # Only absolute PATH entries qualify. Do not search the checkout or Wang build outputs.
     $name=if ($IsWindows) { 'wang.exe' } else { 'wang' }
@@ -135,9 +142,9 @@ function Get-Wang {
         if ($candidate.StartsWith($checkout,[StringComparison]::OrdinalIgnoreCase) -or
             $candidate -match '[/\\]target[/\\](debug|release)[/\\]' -or ![IO.File]::Exists($candidate)) { continue }
         if (!$IsWindows -and !([IO.File]::GetUnixFileMode($candidate) -band $execute)) { continue }
-        return $candidate
+        return (Assert-BeScopedCompiler $engineRoot $candidate)
     }
-    throw "Missing global $name. Install the latest Wang on PATH or set WANG_EXE."
+    throw "Missing global $name. Install the exact qualified Wang 1.0.11 target on PATH or set WANG_EXE."
 }
 
 function Get-BeWangLibraries {

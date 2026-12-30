@@ -1,7 +1,20 @@
 #requires -Version 7.7
-# Selection only. All compiler paths below contain inert text.
+# Exact qualified compiler readiness plus isolated routing-only probes.
+param([string]$VerifiedCompiler=$env:WANG_EXE)
 $ErrorActionPreference='Stop'
 . "$PSScriptRoot/guard.ps1"
+. "$PSScriptRoot/scoped-wang.ps1"
+$repo=Split-Path $PSScriptRoot
+$target=Get-BeScopedHostTarget
+if ($target -cnotin @('macos-arm64','linux-x64')) {
+    try { Get-BeScopedWang $repo $target; throw "Unexpected admitted target" } catch { if ($_.Exception.Message -notmatch "not yet qualified"){throw} }
+    @{resolver='unsupported';host=$target;compilerRuns=0}|ConvertTo-Json -Compress
+    return
+}
+$verified=Get-Wang -WangExe $VerifiedCompiler
+$scope=Get-BeScopedWang $repo $target
+$version=(& $verified --version | Out-String).Trim()
+if($LASTEXITCODE -ne 0 -or $version -cne "wang 1.0.11"){throw "Expected actual exact compiler version"}
 
 function Assert-CompilerRefusal([scriptblock]$Action,[string]$Reason) {
     try { $null=& $Action } catch { if ($_.Exception.Message -match $Reason) {return}; throw }
@@ -57,7 +70,7 @@ try {
     $tools=Join-Path $engine 'tools'
     $scripts=[IO.Directory]::CreateDirectory("$engine/scripts").FullName
     $null=[IO.Directory]::CreateDirectory("$tools/bootstrap")
-    foreach ($name in 'guard.ps1','platform.ps1','build-cache.ps1') {
+    foreach ($name in 'guard.ps1','platform.ps1','build-cache.ps1','scoped-wang.ps1') {
         Copy-Item -LiteralPath "$PSScriptRoot/$name" -Destination $scripts
     }
     foreach ($name in 'wang.ps1','resolve-gui.ps1','demo-repos.ps1','bootstrap/runtime.ps1','bootstrap/apps.ps1','bootstrap/overlay.ps1','package-graph.ps1','library-export.ps1','build-wanglib.ps1',
@@ -74,14 +87,18 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
 '@
     $editorTools=[IO.Directory]::CreateDirectory("$engine/editor/tools").FullName
     Copy-Item -LiteralPath "$PSScriptRoot/../editor/tools/resolve-compiler.ps1" -Destination $editorTools
-    $editorPin=Get-Content -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
-    function Set-EditorResolverFixture([string]$Compiler) {
-        $platform=Get-BeHostTriple
-        $editorPin.assets[$platform]=@{
-            archive='editor-fixture'
-            compilerSha256=(Get-FileHash -LiteralPath $Compiler).Hash.ToLowerInvariant()
+    Copy-Item -LiteralPath "$repo/editor/wang-release.json","$repo/editor/wang-compiler-targets.json" -Destination "$engine/editor"
+    Copy-Item -LiteralPath "$repo/editor/wang-target-receipts" -Destination "$engine/editor" -Recurse
+    Copy-Item -LiteralPath "$repo/tools/blackengine-version.ps1" -Destination "$engine/tools"
+    Copy-Item -LiteralPath "$repo/blackengine-module.toml","$repo/wang.toml" -Destination $engine
+    function Copy-VerifiedCompiler([string]$Destination) {
+        $dir=[IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($Destination)).FullName
+        if([IO.File]::Exists($Destination)){[IO.File]::Delete($Destination)}
+        [IO.File]::Copy($verified,$Destination,$false)
+        if(!$IsWindows){[IO.File]::SetUnixFileMode($Destination,[IO.UnixFileMode]'UserRead,UserExecute')}
+        if($scope.asset.hostSha256){
+            [IO.File]::Copy((Join-Path ([IO.Path]::GetDirectoryName($verified)) 'libwang_host.dylib'),(Join-Path $dir 'libwang_host.dylib'),$true)
         }
-        [IO.File]::WriteAllText("$engine/editor/wang-release.json",($editorPin|ConvertTo-Json -Compress -Depth 5))
     }
     $env:BLACKENGINE_BUNDLE=$null
     $env:BLACKENGINE_RUNTIME_ROOT=Join-Path $base 'runtime'
@@ -113,8 +130,17 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
             Assert-CompilerRefusal {Get-Wang} 'Missing global'
             [IO.File]::SetUnixFileMode($release,[IO.UnixFileMode]'UserRead,UserExecute')
         }
-        Set-EditorResolverFixture $release
+        Assert-CompilerRefusal {Get-Wang} "exact scoped Wang 1.0.11 compiler bytes"
+        Copy-VerifiedCompiler $release
         Assert-CompilerPath $release
+        # An unknown second key cannot hide behind the selected valid target.
+        $scopePath="$engine/editor/wang-compiler-targets.json"
+        $scopeText=[IO.File]::ReadAllText($scopePath)
+        $other=if($target -ceq 'macos-arm64'){'linux-x64'}else{'macos-arm64'}
+        try {
+            [IO.File]::WriteAllText($scopePath,$scopeText.Replace($other,'unknown-target'))
+            Assert-CompilerRefusal {Get-Wang} 'Invalid scoped compiler lock'
+        } finally {[IO.File]::WriteAllText($scopePath,$scopeText)}
         $notExecutable=Join-Path $base 'not-a-compiler.txt'
         [IO.File]::WriteAllText($notExecutable,'not executable')
         Assert-CompilerRefusal {Get-Wang -WangExe $notExecutable} 'Invalid WANG_EXE'
@@ -126,15 +152,23 @@ function Invoke-BeProcess([string]$FilePath) { throw "compiler-probe=$FilePath" 
         Assert-CompilerRefusal {Get-Wang -WangExe $base} 'Invalid WANG_EXE'
         Assert-CrossCompiler
         $env:WANG_EXE=$override
+        Assert-CompilerRefusal {Get-Wang} "exact scoped Wang 1.0.11 compiler bytes"
+        Copy-VerifiedCompiler $override
         Assert-CompilerPath $override
         Assert-AuthoringCompiler $release $release
         Assert-AuthoringCompiler "$base/missing-explicit" '' 'Invalid WANG_EXE'
         if ((Resolve-EditorCompiler $release) -cne $release) {throw 'Explicit editor path did not win'}
         if ((Resolve-EditorCompiler $override) -cne $override) {throw 'Source editor ignored the explicit compiler'}
-        if ((Resolve-PublishedEditorCompiler $release) -cne $release) {throw 'Distribution rejected matching release'}
+        Assert-CompilerRefusal {Resolve-PublishedEditorCompiler $release} 'published Wang'
         Assert-CompilerRefusal {Resolve-PublishedEditorCompiler $override} 'published Wang'
+        if($scope.asset.hostSha256){
+            $hostFile=Join-Path ([IO.Path]::GetDirectoryName($override)) 'libwang_host.dylib'
+            [IO.File]::WriteAllText($hostFile,'wrong host')
+            Assert-CompilerRefusal {Get-Wang -WangExe $override} 'host library mismatch'
+            Copy-VerifiedCompiler $override
+        }
         $env:WANG_EXE="$base/missing"
-        Assert-CompilerRefusal {Get-Wang} 'Missing global'
+        Assert-CompilerRefusal {Get-Wang} 'Invalid WANG_EXE'
 
         Assert-CompilerRefusal {& $demo -Action Check -Root $base} 'Invalid WANG_EXE'
 
@@ -159,57 +193,17 @@ if (Test-Path -LiteralPath "$Project/fail") {throw 'simulated template error'}
         [IO.File]::Delete("$project/fail")
         if ($env:WANG_EXE -cne $prior) {throw 'Failed demo override escaped this call'}
 
-        # Isolate resolver routing from the separate real bootstrap tests.
-        # Valid minimal be.desktop/1 fixture lock with bundled ModulePack.
-        Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang.toml" -Destination "$engine/editor/wang.toml"
-        Copy-Item -LiteralPath "$PSScriptRoot/../editor/wang.lock" -Destination "$engine/editor/wang.lock"
-        . "$tools/resolve-gui.ps1"
-        . "$tools/bootstrap/runtime.ps1"
-        $guiPin=Read-BeGuiPin ([IO.File]::ReadAllText("$engine/editor/wang.toml")) ([IO.File]::ReadAllText("$engine/editor/wang.lock"))
-        $target=Get-BeBootstrapTarget
+        # A previous full bundle must refuse before the bootstrap process.
         $env:BLACKENGINE_BUNDLE=[IO.Directory]::CreateDirectory("$base/bundle").FullName
-        $pinned=Join-Path $env:BLACKENGINE_BUNDLE $native
-        [IO.File]::WriteAllText($pinned,'pinned')
-        Set-EditorResolverFixture $pinned
-        $binDir=[IO.Directory]::CreateDirectory("$env:BLACKENGINE_BUNDLE/bin").FullName
-        $mpFile=if ($IsWindows) { 'ModulePack.exe' } else { 'ModulePack' }
-        $pwshBin=Join-Path $PSHOME $(if ($IsWindows) { 'pwsh.exe' } else { 'pwsh' })
-        $mpPath=Join-Path $binDir $mpFile
-        Copy-Item -LiteralPath $pwshBin -Destination $mpPath -Force
-        if (!$IsWindows) { [IO.File]::SetUnixFileMode($mpPath, [IO.File]::GetUnixFileMode($pwshBin)) }
-        $mpBytes=([IO.FileInfo]$mpPath).Length
-        $mpHash=(Get-FileHash -Algorithm SHA256 -LiteralPath $mpPath).Hash.ToLowerInvariant()
-        $manifest=@{
-            schema='be.desktop/1'; target=$target; release='0.4.0'
-            compiler=$pinned; hash=(Get-FileHash -LiteralPath $pinned).Hash
-            gui=@{git=$guiPin.Git; tag=$guiPin.Tag; commit=$guiPin.Commit; tree=('0'*64); file=(Get-BeRuntimeAsset 'gui' $target $guiPin); sha256=('b'*64); bytes=1}
-            wang=@{file=(Get-BeRuntimeAsset 'wang' $target $guiPin); sha256=('a'*64); bytes=6}
-            apps=@{'module-pack'=@{file=$mpFile; sha256=$mpHash; bytes=$mpBytes}}
-        }
-        [IO.File]::WriteAllText("$env:BLACKENGINE_BUNDLE/runtime.json",($manifest | ConvertTo-Json -Depth 5))
-        [IO.File]::WriteAllText("$tools/bootstrap.ps1",@'
-param($Bundle,$Root,$Action,$Jobs,$Mirror,[switch]$Offline)
-$record=[IO.File]::ReadAllText("$Bundle/runtime.json") | ConvertFrom-Json
-if (!$Offline -or (Get-FileHash -LiteralPath $record.compiler).Hash -cne $record.hash) { throw 'Fixture pin mismatch' }
-@{ok=$true;wangHome=$Root;wangExe=$record.compiler} | ConvertTo-Json -Compress
-'@)
+        [IO.File]::WriteAllText("$env:BLACKENGINE_BUNDLE/runtime.json",'{}')
+        [IO.File]::WriteAllText("$tools/bootstrap.ps1",'throw "Unexpected historical bootstrap execution"')
         $env:WANG_EXE=$override
-        Assert-CompilerPath $pinned
-        Assert-AuthoringCompiler $release $pinned
-        $env:WANG_EXE="$base/missing-environment"
-        Assert-AuthoringCompiler "$base/missing-explicit" $pinned
-        if ((Resolve-EditorCompiler $release) -cne $pinned -or (Resolve-EditorCompiler) -cne $pinned) {
-            throw 'Editor bypassed the installed compiler'
-        }
-        $null=& $demo -Action Check -Root $base -Repos $player -Wang $release
-        if ([IO.File]::ReadAllText("$project/compiler.txt") -cne $pinned) {throw 'Demo bypassed installed compiler'}
-        [IO.File]::WriteAllText($pinned,'broken')
-        Assert-AuthoringCompiler $release '' 'Fixture pin mismatch'
-        Assert-CompilerRefusal {Get-Wang} 'Fixture pin mismatch'
-        Assert-CompilerRefusal {Resolve-EditorCompiler $release} 'Fixture pin mismatch'
-        Assert-CompilerRefusal {& $demo -Action Check -Root $base -Wang $override} 'Fixture pin mismatch'
+        $fullRefusal='Full packaging requires exact declared BlackEngine release version|Full runtime or SDK lock has not qualified'
+        Assert-CompilerRefusal {Get-Wang} $fullRefusal
+        Assert-CompilerRefusal {Resolve-EditorCompiler $release} $fullRefusal
+
     }
-    @{resolver='ok';host=Get-BeHostTriple;demo=$true;editor=$true;authoring=$true;crossSelection=$true;installed='mock';compilerRuns=0} | ConvertTo-Json -Compress
+    @{resolver='ok';host=Get-BeHostTriple;demo=$true;editor=$true;authoring=$true;crossSelection=$true;installed='historical-before-bootstrap-refusal';compilerRuns=1} | ConvertTo-Json -Compress
 } finally {
     $env:WANG_EXE,$env:WANG_HOME,$env:PATH,$env:BLACKENGINE_BUNDLE,$env:BLACKENGINE_RUNTIME_ROOT,$env:BLACKENGINE_OFFLINE,$env:WANG_LINUX_EXE,$env:HOME=$before
     Close-BeRunCache $lease

@@ -8,14 +8,10 @@ Set-StrictMode -Version Latest
 . "$PSScriptRoot/../scripts/guard.ps1"
 . "$PSScriptRoot/bootstrap/runtime.ps1"
 . "$PSScriptRoot/bootstrap/apps.ps1"
-$target=Get-BeBootstrapTarget
-$record=Get-Content -LiteralPath "$PSScriptRoot/../editor/wang-release.json" -Raw | ConvertFrom-Json -AsHashtable
-$pin=$record.assets[$target]
-if (!$pin -or $record.schema -cne 'be.editor-wang-release/1' -or $record.version -cnotmatch '\A\d+\.\d+\.\d+\z' -or
-    $record.tag -cne "v$($record.version)" -or $pin.archive -cnotmatch '\Awang-[0-9a-zA-Z.-]+(?:_[0-9a-zA-Z.-]+)*\.(tar\.gz|msi)\z' -or
-    $pin.compilerSha256 -cnotmatch '\A[0-9a-f]{64}\z' -or $pin.archiveSha256 -cnotmatch '\A[0-9a-f]{64}\z') {
-    throw "Invalid Wang release for $target"
-}
+ . "$PSScriptRoot/../scripts/scoped-wang.ps1"
+$target=Get-BeScopedHostTarget
+$scope=Get-BeScopedWang (Split-Path $PSScriptRoot) $target
+$record=$scope.record;$pin=$scope.asset
 if (!$Root) {
     $Root=if (Get-BeInstalledBundle) {Get-BeInstalledData} else {[IO.Path]::GetFullPath("$PSScriptRoot/../../wang/target/be-toolchains")}
 }
@@ -24,11 +20,13 @@ $folder=Join-Path $Root "compilers/$target/$($pin.compilerSha256)"
 Assert-BeRuntimePath $folder
 $binary=Join-Path $folder $exe
 $payload=[ordered]@{$exe=$pin.compilerSha256}
-if ($pin.Contains('hostSha256')) {
+if ($pin.hostSha256) {
     $lib=if ($IsWindows) {'wang_host.dll'} else {'libwang_host.dylib'}
     $payload[$lib]=$pin.hostSha256
 }
 function Confirm-Compiler([string]$Directory) {
+    $items=@(Get-ChildItem -LiteralPath $Directory -Force)
+    if($items.Count -ne $payload.Count -or @($items|Where-Object {$_.Name -cnotin $payload.Keys -or $_ -isnot [IO.FileInfo]}).Count){throw 'Unexpected scoped compiler payload'}
     foreach ($name in $payload.Keys) {
         $file=Join-Path $Directory $name
         Assert-BeRuntimePath $file
@@ -38,7 +36,7 @@ function Confirm-Compiler([string]$Directory) {
     if (!$IsWindows -and !([IO.File]::GetUnixFileMode("$Directory/$exe") -band [IO.UnixFileMode]::UserExecute)) {throw 'Compiler is not executable'}
 }
 function Expand-Compiler([string]$Archive,[string]$Directory) {
-    if ((Get-BeRuntimeHash $Archive) -cne $pin.archiveSha256) {throw 'Wang release archive hash mismatch'}
+    if ([IO.FileInfo]::new($Archive).Length -ne $pin.archiveBytes -or (Get-BeRuntimeHash $Archive) -cne $pin.archiveSha256) {throw 'Wang release archive hash mismatch'}
     if ($IsWindows) {
         $msi="$work/extracted"
         $proc=Start-Process -FilePath "$env:SystemRoot/System32/msiexec.exe" -ArgumentList @('/a',"`"$Archive`"",'/qn',"TARGETDIR=`"$msi`"") -WindowStyle Hidden -PassThru -Wait
@@ -89,7 +87,7 @@ elseif ($Action -eq 'Download') {
         } else {
             $base=if (!$Mirror) {[uri]"https://github.com/neko233-com/wang-mig/releases/download/$($record.tag)/"} else {[uri]($Mirror.TrimEnd('/')+'/')}
             if (!$base.IsAbsoluteUri -or $base.Scheme -ne 'https' -or !$base.Host -or $base.UserInfo -or $base.Query -or $base.Fragment) {throw 'Expected an HTTPS or local mirror'}
-            Save-BeRuntimeAsset $base @{file=$pin.archive;bytes=0} $archive (!$Mirror)
+            Save-BeRuntimeAsset $base @{file=$pin.archive;bytes=$pin.archiveBytes} $archive (!$Mirror)
         }
         if ([IO.File]::Exists($archive)) { Expand-Compiler $archive $stage }
         if (!$IsWindows) { [IO.File]::SetUnixFileMode("$stage/$exe",[IO.UnixFileMode]'UserRead,UserWrite,UserExecute') }
