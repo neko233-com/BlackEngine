@@ -1,86 +1,76 @@
 # Particle system (CPU side)
 
-纯 Wang，无宿主 FFI、无 GPU 调用。本轮只做 CPU 模拟 + 软件单批提交；GPU compute
-与 GPU 实例化渲染为 `planned`（见末尾）。
+Wang 1.0.11 / BlackEngine >=0.5.0. Pure CPU interaction/simulation: fixed SoA
+slots, reusable typed spawn appearance, deterministic emission. This source
+checkpoint does not qualify GPU drawing, Canvas compositing or visible output.
 
-## 模块布局
+## API and ownership
 
-| 文件 | 职责 |
-|---|---|
-| `src/particles/Pool.wang` | SoA 对象池：定长容量、复用槽位、每帧零分配 |
-| `src/particles/Sim.wang` | 重力 / 线性阻力 / 点吸引子 / 平面碰撞（反弹系数）/ 寿命与大小、颜色曲线 |
-| `src/particles/Emit.wang` | 发射器：速率、锥形/球形方向、burst；确定性种子 LCG |
-| `src/particles/Render.wang` | 存活粒子压成 billboard 四边形，走 `src/ui/Batch.wang` 同一批次，一次提交 |
-| `benchmarks/ParticlesBench.wang` | 10 万粒子 native AOT 基准（P50/P99、分配数、draw call、内存） |
-| `tests/Particles.test.wang` | 6 用例：确定性、零分配、池复用、碰撞、曲线回收、单批 |
+| API | Contract |
+| --- | --- |
+| `ParticlePool.PoolNew(capacity)` | 0..131072 logical slots; 0 remains the valid empty sentinel; rejected capacity returns an empty non-ready pool. |
+| `ParticlePool.StyleNew(size0,size1,r0,g0,b0,a0,r1,g1,b1,a1)` | reusable appearance, nonnegative sizes ≤1e9 and RGBA channels 0..255; create outside emission loops. |
+| `ParticlePool.PoolSpawn(pool,x,y,z,vx,vy,vz,life,lifeMax,style)` | 10 arguments, existing slot or -1; invalid style/motion/lifetime or full pool refuses before touching slot state. |
+| `Emission.EmitterNew(x,y,z,rate,speed,spread,dirX,dirY,dirZ,lifeMin,lifeMax,style,seed)` | 13 arguments; copies style once at construction; seed in 0..2^31-1, spread 0..1, axis components within -1..1; finite bounded scalars. |
+| `Emission.EmitterUpdate(e,p,dt)` / `EmitterBurst(e,p,count)` | detached `EmissionReceipt`: `Ok`, `Attempted`, `Spawned`, `Dropped`; 0..131072 attempts per call, dt 0..3600s; invalid input returns an empty refusal before phase, RNG, or pool changes. |
+| `Simulation.SimStep(p,cfg,dt)` | existing in-place forces, collision and curves; invalid pool/config/dt returns -1 before stepping. |
 
-## 数据布局（SoA）
+Each admitted attempt consumes exactly four LCG draws (lifetime and XYZ),
+including attempts dropped by a full pool; the same admitted input sequence
+keeps deterministic RNG progression. Fractional phase survives admitted
+updates, and refusals preserve it. No new object per particle, no SoA list
+growth after initialization; one detached receipt object per emission call.
+This is not zero total allocation per frame or allocator/RSS qualification.
+No hostile mutation guarantee for the existing public SoA columns; numerical
+long-running simulation overflow is not part of this bounded admission proof.
 
-每粒子一条属性一列 `List`，初始化时按容量预填，模拟/发射器/渲染循环只 `set`
-已有槽位，不再 `push` 或新建对象。
+Style and emission are intentionally typed, not a compatibility wrapper for
+the former 19-/22-argument signatures. Mechanical changes cover the existing
+CanvasEmitter/CanvasGlCheck/CanvasGl/CanvasParticles and historical benchmark
+callers. CanvasEmitter and CanvasGlCheck create their reused styles outside
+loops. No renderer or CanvasSystem behavior change is included.
 
-| 属性 | 类型 | 列 |
-|---|---|---|
-| 位置 | float64 ×3 | `px, py, pz` |
-| 速度 | float64 ×3 | `vx, vy, vz` |
-| 寿命 | float64 ×2 | `life`（剩余）, `life_max`（初始） |
-| 归一化年龄 | float64 ×1 | `tnorm`（0..1） |
-| 大小曲线 | float64 ×2 | `size0, size1` |
-| 颜色曲线 | float64 ×8 | `cr0,cg0,cb0,ca0` → `cr1,cg1,cb1,ca1` |
-| 存活标记 | int64 ×1 | `state`（1 活 / 0 空槽） |
+## Storage and behavior
 
-**每粒子 20 个 8 字节槽 = 160 B**（native AOT 打包口径，不含解释器装箱开销）。
+There are 19 float64 attributes (position3, velocity3, lifetime2, age1, size2,
+RGBA8) plus the alive marker. That is 160 logical B/slot, plus the separate
+8-byte free-stack entry = 168 B per logical slot (not allocator/boxing/RSS).
+At 100000 logical slots this is 16,800,000 B (~16.02 MiB) before overhead.
+The previous 100k benchmark source is retained with only the typed API call
+migration. Its historical results are not a current Wang1.0.11 qualification;
+it was deliberately not run here.
 
-## 内存计算（10 万粒子）
+Gravity, drag, point attraction, ground restitution, normalized lifetime and
+size/RGBA interpolation retain the earlier CPU semantics. The free stack
+reuses slots without replacing their attribute lists.
 
-```
-160 B/particle × 100000 / 1048576 = 15.26 MB
-```
+## Actual direct qualification
 
-基准程序实测输出 `160 B/particle, 15.25 MB total`（截断口径）。
+Official Wang 1.0.11 Mac ARM64 compiler SHA-256
+`da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`,
+`CWANG=0`, private empty PATH/home/sandbox. Strict ownership 44 functions /
+4 modules for new admission fixture, 46 / 4 for original leaf. Actual 3
+new + 5 original direct tests each Source VM, WBC, native = 24 passing
+executions, 0 failed/skipped/unsupported. Original 1000-frame pool-length
+fixture, same-seed, overflow reuse, ground bounce and curve/death preserve
+assertion behavior. The original sixth FlockSubmitsToASingleBatch is unchanged
+in `tests/ParticlesRender.test.wang` with its required setup; it remains
+unqualified because of the separate linked render graph. No existing test
+case removed or duplicated.
 
-## 性能实测（native AOT，640×360，30 帧采样）
+Independent integer recurrence for seed99 after 12 draws (3 attempts incl
+one drop) = 1433954231; after a freed-slot fourth attempt (16 draws) =
+1327614035. Its lifetime = 1.5188020635396242 and velocity =
+(-17.752339404076338, 9.187959976494314, 8.511729162186384). The test checks these
+against the actual slot and validates detached prior receipt, copied style,
+wrong capacity/work, negative/NaN values and no state mutation on refusal.
+Original pre-correction Source run had 2/3 pass and E_TRAP_NAN_ORDER; corrected
+self-equality guards precede all ordered admission comparisons and the
+unchanged negative case plus public bounds negatives pass in all modes.
 
-| 项 | 目标 | 实测 |
-|---|---:|---:|
-| 单帧 P50 | 给数 | **103.0 ms** |
-| 单帧 P99 | 给数 | **115.0 ms** |
-| 每帧池分配 | 0 | **0**（SoA 槽位长度全程不增长） |
-| draw call | 1 | **1**（全部 billboard 共用默认图集，顶点色走曲线） |
-| 内存 | 给数 | **15.26 MB**（160 B × 100k） |
+Exact raw corrected receipt SHA-256 `8407423faddadfa876532e1dd861875033ccbf3bfeb56aaea6cde2938a9f557b`; retained initial failing
+Source JSON SHA-256 `38d113cbd2c7c0e3b3afa67fa20f5fd2737363187775f58927732aeaad95a4ee`.
 
-复跑：
-
-```powershell
-wang build-bin benchmarks\ParticlesBench.wang --backend native --no-plugins -o build\part-bench
-.\build\part-bench\blackengine.exe --frames 30
-# RESULT: PASS  active=100000 draw_calls=1 pool_allocations=0
-```
-
-> 口径说明：10 万粒子仍走软件 billboard 路径，顶点/四边形经现有 UI 批次提交；
-> 耗时主要在逐粒子 SoA 读写与批次顶点装填，未做 GPU 实例化。P50/P99 随机器
-> 与 debug/release 工具链波动，以上为本机 release 工具链构建实测。
-
-## 行为约定
-
-- **确定性**：发射器用种子 LCG（`state = (state*1103515245 + 12345) mod 2^31`）；
-  同种子 + 同更新序列，双跑位置逐位一致（测试 `same_seed_two_runs_are_bit_identical`）。
-- **碰撞**：落到 `ground_y` 平面后钳制高度，法向速度按 `bounce` 反弹；切向速度保留。
-- **曲线**：`tnorm = 1 - life/life_max`；大小与 RGBA 在起点/终点间线性插值；
-  寿命到 0 立即回收槽位。
-- **池复用**：容量满时新 spawn 返回 -1；回收槽位进空闲栈，后续 spawn 复用，不扩容。
-
-## `planned`（本轮不做）
-
-- **GPU compute 模拟**：位置/速度/寿命迁移到 Vulkan 计算管线并行推进；当前为
-  纯 CPU 单线程。依赖真 GPU 管线车道，无 compute 管线前不落地。
-- **GPU 实例化渲染**：billboard 用实例化绘制一次提交，替代软件逐四边形装填；
-  当前批次产出已是 1 个 draw call，但顶点数据仍在 CPU 侧经软件路径落帧缓冲。
-- **贴图粒子 / 图集 UV**：当前 billboard 为纯色顶点色，无纹理采样。
-- **三角形/带拖尾粒子、力场体积、噪声扰动**：未实现。
-
-## 边界
-
-- 只改 `src/particles/`、`tests/Particles.test.wang`、`benchmarks/ParticlesBench.wang`、
-  本文档与 `docs/unity-parity.md` 粒子格；未碰 `src/graphics/`、`src/ui/`、`src/platform/`。
-- 未 commit / push / tag。
+Renderer, CanvasSystem linked tests, 100k benchmark, real UI/GPU device
+instancing, draw call, performance and allocation measurement remain separate
+qualification. No screen or GPU claim.
