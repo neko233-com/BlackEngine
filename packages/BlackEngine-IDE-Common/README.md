@@ -13,19 +13,17 @@
 
 宿主须确认工程标记、文档和工具来自受信位置，重新检查真实路径、链接、文件类型及执行权限。词法校验无法识别文件别名和并发替换。只将已授权的计划交给宿主进程 API，项目文件不能选择工具。
 
-## 定向复验
+## 定向复验 / Focused verification
 
-从 BlackEngine 根目录执行。每个包可以独立执行检查。版本、平台及 RED 记录见 验收记录。
+本包使用相邻 `wang-toolchain.toml` 明确声明 Wang 1.0.11。使用官方已验证平台发布包中的编译器，禁止旧版本回退；从本包根目录运行：
 
-```powershell
-. ./scripts/guard.ps1
-$compiler=(Resolve-Path ../wang/target/debug/wang).Path
-foreach($name in 'Common','OpenIdea','VSCode'){
-    $root="packages/BlackEngine-IDE-$name"
-    $test="$root/tests/$name.test.wang"
-    Invoke-BeProcess $compiler @('package-graph',"$root/src/$name.wang",'--json') 30
-    Invoke-BeProcess $compiler @('check',$test,'--ownership') 30
-    Invoke-BeProcess $compiler @('test',$test,'--strict','-j','1') 75
-    Invoke-BeProcess $compiler @('test',$test,'--strict','--native','-j','1') 75
-}
+```sh
+CWANG=0 "$WANG" check . --ownership
+CWANG=0 "$WANG" test tests/Common.test.wang --strict -j1
+CWANG=0 "$WANG" test tests/Common.test.wang --wbc --strict -j1
+CWANG=0 "$WANG" test tests/Common.test.wang --native --strict -j1
 ```
+
+实际官方 Wang 1.0.11 Mac ARM64 CWANG=0 独立验收：严格所有权检查通过，Source、WBC、Native 各 5/5。只验证 Common 无依赖的纯 IDE 规划逻辑，不代表 OpenIDEA、VS Code、IDE 宿主执行或整个 BlackEngine 已验收。
+
+Official Wang 1.0.11 Mac ARM64 scoped qualification: strict ownership and five passing cases in each of Source, WBC and Native. The sibling IDE packages and actual IDE host execution remain separate verification.
