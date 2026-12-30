@@ -59,6 +59,10 @@ pub fn Environment(v:RealtimeGrid.Volume,sc:EngineScene.Scene) {
     v.Sky(sc.ambient,sc.ambient,sc.ambient);
 }
 
+fn EntityMaterial(e:EngineScene.Entity)->int64{
+    if(e.material.emissive>0){return RealtimeGrid.Material(e.material.emissive,1.0);}
+    return RealtimeGrid.Material(e.material.albedo,0.0);
+}
 pub fn Entity(v:RealtimeGrid.Volume,e:EngineScene.Entity,moving:bool) {
     if (!e.visible || e.material.alpha<255) { return; }
     const t=e.transform;
@@ -66,8 +70,7 @@ pub fn Entity(v:RealtimeGrid.Volume,e:EngineScene.Entity,moving:bool) {
     const mesh=e.mesh;
     const ids=mesh.indices;
     Assert(ids.Len()%3==0 && mesh.positions.Len()%3==0);
-    var material=RealtimeGrid.Material(e.material.albedo,0.0);
-    if (e.material.emissive>0) { material=RealtimeGrid.Material(e.material.emissive,1.0); }
+    const material=EntityMaterial(e);
     var i:int32=0;
     while (i<ids.Len()) {
         const p=Point(m,mesh,ids.Get(i));
@@ -202,4 +205,131 @@ fn PrepareMode(v:RealtimeGrid.Volume,sc:EngineScene.Scene,maxTriangles:int32,max
     }
     Rebuild(v,sc);
     return StageResult(true,"",v.staticRevision,count,work);
+}
+
+// Certified Q8 owner-local scene snapshot. Input Scene is expressed in a
+// lattice relative to the supplied absolute tile anchor; no large world
+// float conversion. One bounded O(triangles + references + tiles) build,
+// direct CSR lookup thereafter. Original ordered triangle/material writes
+// are delegated to the existing Volume.Triangle, never a second voxelizer.
+pub const MaxIndexTiles:int32=4096;
+pub const MaxIndexReferences:int32=65536;
+fn IndexAnchor(v:int64)->bool{return v>= -18014398509481984&&v<=18014398509481984;}
+fn FloorTile(q:int64)->int32{if(q<0&&q%2048!=0){return (q/2048-1) as int32;}return (q/2048) as int32;}
+fn Q8(v:float64)->int64{return (v*256.0) as int64;}
+fn IndexDelta(v:int64,anchor:int64,size:int32)->int32{if(v<anchor||v>=anchor+(size as int64)){return -1;}return (v-anchor) as int32;}
+fn TriangleMin(a:int64,b:int64,c:int64)->int64{return Math.Imin(a,Math.Imin(b,c));}
+fn TriangleMax(a:int64,b:int64,c:int64)->int64{return Math.Imax(a,Math.Imax(b,c));}
+class IndexRange{readonly Ok:bool;readonly X0:int32;readonly Y0:int32;readonly Z0:int32;readonly X1:int32;readonly Y1:int32;readonly Z1:int32;}
+fn ClosedRange(q:List<int64>,at:int32,nx:int32,ny:int32,nz:int32)->IndexRange{
+    const minX=TriangleMin(q.Get(at),q.Get(at+3),q.Get(at+6));const maxX=TriangleMax(q.Get(at),q.Get(at+3),q.Get(at+6));
+    const minY=TriangleMin(q.Get(at+1),q.Get(at+4),q.Get(at+7));const maxY=TriangleMax(q.Get(at+1),q.Get(at+4),q.Get(at+7));
+    const minZ=TriangleMin(q.Get(at+2),q.Get(at+5),q.Get(at+8));const maxZ=TriangleMax(q.Get(at+2),q.Get(at+5),q.Get(at+8));
+    // Closed AABB touching a tile plane includes both neighbors. This may
+    // conservatively flag extra dirty tiles; it cannot omit a sampled cell.
+    const x0=Math.Imax(0,FloorTile(minX-1)) as int32;const x1=Math.Imin(nx-1,FloorTile(maxX)) as int32;
+    const y0=Math.Imax(0,FloorTile(minY-1)) as int32;const y1=Math.Imin(ny-1,FloorTile(maxY)) as int32;
+    const z0=Math.Imax(0,FloorTile(minZ-1)) as int32;const z1=Math.Imin(nz-1,FloorTile(maxZ)) as int32;
+    var ok=true;
+    if(x0<=x1&&y0<=y1&&z0<=z1){
+        // Every listed triangle remains within the proven Q8 local domain
+        // after translation by any touched tile. Extrema suffice.
+        ok=minX-(x1 as int64)*2048>= -2097152&&maxX-(x0 as int64)*2048<=2097152&&minY-(y1 as int64)*2048>= -2097152&&maxY-(y0 as int64)*2048<=2097152&&minZ-(z1 as int64)*2048>= -2097152&&maxZ-(z0 as int64)*2048<=2097152;
+    }
+    return new IndexRange{Ok:ok,X0:x0,Y0:y0,Z0:z0,X1:x1,Y1:y1,Z1:z1};
+}
+fn TileLinear(x:int32,y:int32,z:int32,nx:int32,ny:int32)->int32{return x+nx*(y+ny*z);}
+pub class SceneIndex{
+    private Valid:bool;private Failure:string;private Revision:int64;private X:int64;private Y:int64;private Z:int64;private Nx:int32;private Ny:int32;private Nz:int32;
+    // Per triangle 9 exact vertex Q8 scalars, material, and conservative
+    // sample bound. CSR per tile stores ascending original triangle IDs.
+    private Q:List<int64>;private Offset:List<int32>;private Ref:List<int32>;
+    pub fn Ready()->bool{return self.Valid;}
+    pub fn Error()->string{return self.Failure;}
+    pub fn PublishedRevision()->int64{return self.Revision;}
+    pub fn TriangleCount()->int32{return self.Q.Len()/11;}
+    pub fn ReferenceCount()->int32{return self.Ref.Len();}
+    fn Slot(x:int64,y:int64,z:int64)->int32{
+        if(!self.Valid){return -1;}const xx=IndexDelta(x,self.X,self.Nx);const yy=IndexDelta(y,self.Y,self.Ny);const zz=IndexDelta(z,self.Z,self.Nz);
+        if(xx<0||yy<0||zz<0){return -1;}return TileLinear(xx,yy,zz,self.Nx,self.Ny);
+    }
+    pub fn TileCount(revision:int64,x:int64,y:int64,z:int64)->int32{
+        const k=self.Slot(x,y,z);if(k<0||revision!=self.Revision){return -1;}return self.Offset.Get(k+1)-self.Offset.Get(k);
+    }
+    // Compare ordered exact local triangle/material scalars, not source IDs,
+    // hash or revision alone; translated snapshot anchors are accounted for.
+    // Unknown/outside/stale is not interchangeable with an empty tile.
+    pub fn SameTile(previous:SceneIndex,revision:int64,previousRevision:int64,x:int64,y:int64,z:int64)->bool{
+        if(revision!=self.Revision||previousRevision!=previous.Revision){return false;}
+        const a=self.Slot(x,y,z);const b=previous.Slot(x,y,z);if(a<0||b<0){return false;}
+        const start=self.Offset.Get(a);const end=self.Offset.Get(a+1);const oldStart=previous.Offset.Get(b);
+        if(end-start!=previous.Offset.Get(b+1)-oldStart){return false;}
+        // Both anchors bounded ±2^54; equal covered tile implies anchor
+        // difference ≤63 on each axis, so translation is exact I64.
+        const dx=(self.X-previous.X)*2048;const dy=(self.Y-previous.Y)*2048;const dz=(self.Z-previous.Z)*2048;
+        for j in 0..(end-start){const u=self.Ref.Get(start+j)*11;const v=previous.Ref.Get(oldStart+j)*11;
+            for i in 0..3{if(self.Q.Get(u+3*i)+dx!=previous.Q.Get(v+3*i)||self.Q.Get(u+3*i+1)+dy!=previous.Q.Get(v+3*i+1)||self.Q.Get(u+3*i+2)+dz!=previous.Q.Get(v+3*i+2)){return false;}}
+            if(self.Q.Get(u+9)!=previous.Q.Get(v+9)){return false;}
+        }return true;
+    }
+    pub fn BakeTile(v:RealtimeGrid.Volume,revision:int64,x:int64,y:int64,z:int64,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+        const prior=v.staticRevision;const slot=self.Slot(x,y,z);
+        if(slot<0||revision!=self.Revision){return StageResult(false,"StaleIndexOrTile",prior,0,0);}
+        if(maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return StageResult(false,"InvalidBudget",prior,0,0);}
+        if(v.x!=0.0||v.y!=0.0||v.z!=0.0||v.cell!=1.0||v.nx!=8||v.ny!=8||v.nz!=8||!StageShape(v,maxTriangles)){return StageResult(false,"InvalidTileStage",prior,0,0);}
+        const start=self.Offset.Get(slot);const end=self.Offset.Get(slot+1);const count=end-start;
+        if(count>maxTriangles){return StageResult(false,"TriangleBudget",prior,0,0);}
+        var work:int64=0;for i in start..end{const add=self.Q.Get(self.Ref.Get(i)*11+10);if(add>maxSamples-work){return StageResult(false,"SampleBudget",prior,0,0);}work+=add;}
+        const dx=(x-self.X)*2048;const dy=(y-self.Y)*2048;const dz=(z-self.Z)*2048;
+        v.Clear();v.Sun(0.0,1.0,0.0,0.0,0.0,0.0,false);v.Sky(0.0,0.0,0.0);
+        for i in start..end{const at=self.Ref.Get(i)*11;
+            v.Triangle((self.Q.Get(at)-dx) as float64/256.0,(self.Q.Get(at+1)-dy) as float64/256.0,(self.Q.Get(at+2)-dz) as float64/256.0,
+            (self.Q.Get(at+3)-dx) as float64/256.0,(self.Q.Get(at+4)-dy) as float64/256.0,(self.Q.Get(at+5)-dz) as float64/256.0,
+            (self.Q.Get(at+6)-dx) as float64/256.0,(self.Q.Get(at+7)-dy) as float64/256.0,(self.Q.Get(at+8)-dz) as float64/256.0,self.Q.Get(at+9),false);
+        }
+        return StageResult(true,"",v.staticRevision,count,work);
+    }
+}
+fn IndexBad(e:string)->SceneIndex{return new SceneIndex{Valid:false,Failure:e,Revision:0,X:0,Y:0,Z:0,Nx:0,Ny:0,Nz:0,Q:List.New(),Offset:List.New(),Ref:List.New()};}
+// Fresh immutable snapshot; caller may retain the previous on any failure.
+// All input geometry is validated, including triangles outside index coverage.
+pub fn BuildIndex(sc:EngineScene.Scene,revision:int64,x:int64,y:int64,z:int64,nx:int32,ny:int32,nz:int32,maxTriangles:int32,maxReferences:int32)->SceneIndex{
+    if(revision<=0||!IndexAnchor(x)||!IndexAnchor(y)||!IndexAnchor(z)||nx<1||ny<1||nz<1||nx>64||ny>64||nz>64||maxTriangles<1||maxTriangles>MaxStageTriangles||maxReferences<0||maxReferences>MaxIndexReferences){return IndexBad("IndexLimit");}
+    const tiles=nx*ny*nz;if(tiles>MaxIndexTiles||sc.entities.Len()>MaxStageEntities){return IndexBad("IndexLimit");}
+    if(!ValidEnvironment(sc)||sc.ambient!=0.0||sc.light.intensity!=0.0){return IndexBad("SeparateLightSnapshotRequired");}
+    const q:List<int64> = List.New();const counts:List<int32> = List.New();for i in 0..tiles{counts.Push(0);}
+    var triangles:int32=0;var total:int32=0;
+    for i in 0..sc.entities.Len(){const e=sc.entities.Get(i);if(!e.visible){continue;}
+        if(e.material.alpha<0||e.material.alpha>255){return IndexBad("InvalidMaterial");}if(e.material.alpha!=255){continue;}
+        if(!Color(e.material.albedo)||!Color(e.material.emissive)){return IndexBad("InvalidMaterial");}
+        const t=e.transform;if(!WorldVector(t.position)||!WorldVector(t.rotation)||!WorldVector(t.scale)){return IndexBad("InvalidTransform");}
+        const mesh=e.mesh;const ids=mesh.indices;const verts=mesh.positions.Len();if(verts%3!=0||verts/3>MaxStageVertices||ids.Len()%3!=0){return IndexBad("InvalidMesh");}
+        if(ids.Len()/3>maxTriangles-triangles){return IndexBad("TriangleBudget");}
+        const m=SceneMath.Mat4Trs(t.position,t.rotation,t.scale);const material=EntityMaterial(e);var j:int32=0;
+        while(j<ids.Len()){
+            const a=ids.Get(j);const b=ids.Get(j+1);const c=ids.Get(j+2);if(a<0||a>=verts/3||b<0||b>=verts/3||c<0||c>=verts/3){return IndexBad("InvalidIndex");}
+            const p=PointValue(m,mesh,a);const u=PointValue(m,mesh,b);const v=PointValue(m,mesh,c);
+            if(!CertifiedTileTriangle(p,u,v)){return IndexBad("UncertifiedTileLattice");}
+            const at=q.Len();q.Push(Q8(p.x));q.Push(Q8(p.y));q.Push(Q8(p.z));q.Push(Q8(u.x));q.Push(Q8(u.y));q.Push(Q8(u.z));q.Push(Q8(v.x));q.Push(Q8(v.y));q.Push(Q8(v.z));q.Push(material);
+            const dx=TriangleMax(q.Get(at),q.Get(at+3),q.Get(at+6))-TriangleMin(q.Get(at),q.Get(at+3),q.Get(at+6));
+            const dy=TriangleMax(q.Get(at+1),q.Get(at+4),q.Get(at+7))-TriangleMin(q.Get(at+1),q.Get(at+4),q.Get(at+7));
+            const dz=TriangleMax(q.Get(at+2),q.Get(at+5),q.Get(at+8))-TriangleMin(q.Get(at+2),q.Get(at+5),q.Get(at+8));
+            const n=(Math.Imax(dx,Math.Imax(dy,dz))+127)/128;q.Push((n+1)*(n+2)/2);
+            const r=ClosedRange(q,at,nx,ny,nz);if(!r.Ok){return IndexBad("UncertifiedLocalTile");}
+            if(r.X0<=r.X1&&r.Y0<=r.Y1&&r.Z0<=r.Z1){
+                const add=(r.X1-r.X0+1)*(r.Y1-r.Y0+1)*(r.Z1-r.Z0+1);if(add>maxReferences-total){return IndexBad("ReferenceBudget");}total+=add;
+                for zz in r.Z0..(r.Z1+1){for yy in r.Y0..(r.Y1+1){for xx in r.X0..(r.X1+1){const k=TileLinear(xx,yy,zz,nx,ny);counts.Set(k,counts.Get(k)+1);}}}
+            }
+            triangles+=1;j+=3;
+        }
+    }
+    // Allocate references only after exact total preflight. Reusing counts
+    // as the cursor list avoids a second per-tile scratch allocation.
+    const offset:List<int32> = List.New();const refs:List<int32> = List.New();var sum:int32=0;
+    for i in 0..tiles{offset.Push(sum);const count=counts.Get(i);counts.Set(i,sum);sum+=count;}offset.Push(sum);Assert(sum==total);
+    for i in 0..total{refs.Push(0);}
+    for i in 0..triangles{const r=ClosedRange(q,i*11,nx,ny,nz);
+        if(r.X0<=r.X1&&r.Y0<=r.Y1&&r.Z0<=r.Z1){for zz in r.Z0..(r.Z1+1){for yy in r.Y0..(r.Y1+1){for xx in r.X0..(r.X1+1){const k=TileLinear(xx,yy,zz,nx,ny);const at=counts.Get(k);refs.Set(at,i);counts.Set(k,at+1);}}}}
+    }
+    return new SceneIndex{Valid:true,Failure:"",Revision:revision,X:x,Y:y,Z:z,Nx:nx,Ny:ny,Nz:nz,Q:q,Offset:offset,Ref:refs};
 }
