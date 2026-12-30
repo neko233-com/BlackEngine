@@ -1,3 +1,85 @@
+# BlackEngine 0.5.x: production capability and verification plan
+
+Current target: **BlackEngine >=0.5.0, official Wang 1.0.11**. Existing
+released source tags are immutable. Module package versions remain
+independent. Current source declarations and exact Git lock selection are
+distinct from actual backend and target qualification.
+
+## What is currently released
+
+- [v0.5.0](https://github.com/neko233-com/BlackEngine/releases/tag/v0.5.0)
+  exact source bbf0a044d79efae27a9ee8a3a1170c95be8c83d3, tree
+  483e54468593ace5162c961ed196d99e7ddd2b07. Actual Mac ARM64/Linux x64
+  Headless and Web Dungeon NodeProof, target-scoped receipts and hashes.
+  No Full editor, browser presentation, Windows/mobile or physical
+  device qualification. Prior Full Latest v0.4.13 is historical.
+- [Production roadmap](docs/production-roadmap.md): previous source and
+  platform receipts remain historical evidence against their exact
+  earlier toolchain/source. Do not carry them forward as current Full
+  1.0.11 qualification.
+- Each package declares its Wang version and engine requirement in
+  adjacent validated sidecars. Real module dependency versions and
+  immutable source selections remain in wang.toml/wang.lock. No ignored
+  metadata field, legacy compiler fallback or silent raw-path substitute.
+
+## Capability inventory and next actual acceptance
+
+| Domain | Existing source authority / verified scope | Next necessary acceptance (not yet implied) |
+|---|---|---|
+| Scene, world, entity/component lifecycle | src/core/Scene, SceneFormat; packages/wang-ecs; scene-flow and save-system packages. Historical BEM3 and editor receipts. | Current exact scene hierarchy, component add/remove, serialization/GUID, prefab instancing, change tracking and deterministic lifecycle; bounded streaming chunks and rollback after invalid data. |
+| Rendering 2D/3D | src/render, src/graphics, RenderGraph, ShaderGraph, PostFX, APV, SRP, PBR, shader2d. Actual qualified pure RenderGraph8, PostFX9, ShaderGraph11 cases in three modes; independent source package scopes released. | Typed frame/resource/texture authority, actual D3D12/Metal/Vulkan/WebGPU/WebGL2 backend parity, color/sRGB/HDR/alpha, material and GPU resource retirement, headless software reference and physical presentation separately. |
+| Lighting/GI/shadows | RealtimeGi, RealtimeGiTransport/Scene/Wire/Clipmap/TileCache; VirtualShadowMap; current bounded CPU transport, exact wire, progressive tiles, and separate real headless M4 compute proof. | Integrate certified source into typed renderer/provider, multiple levels/streaming, dynamic lights and containment, numerical/pixel parity, frame/memory budget. No GPU or Full provider inference from CPU or dev harness. |
+| Physics, collisions, navigation | src/physics, src/scene, wang-spatial, wang-pathfinding, fixed/ecs. Current pathfinding and behavior tree small pure scopes qualified. | Deterministic fixed-step 2D/3D broadphase/narrowphase, triggers, rigidbody/contact, ray/shape query, character/controller, nav rebuild/obstacles, regression/replay exact results, no huge real test data. |
+| Animation and particles | src/animation, skinned-mesh, spine43, stable Spine2D v1.1.0, action-timing, damage-motion, vfx/player-emitter/VFXGraph. Selected Spine43 and PlayerEmitter source cases actual, package entry authority still separate. | Pose/skinning, shared pose texture, CPU interaction/GPU visualization, UI particle clipping/batches, stable resource formats and fail-closed unsupported features; actual device/backend/readback and high-density workload metrics. |
+| UI, text, input | src/ui, src/input, GridLayout, touch-framework, TextAnimation v0.2.0 Unicode17, typed DrawList stable source; GUI provider migration ongoing. | Typed visible window/control/resource ownership, keyboard/IME/clipboard/pointer routing, accessibility, Unicode shaping and strong CJK/Latin quality at DPI/zoom, actual native/CPU/GPU parity and long-frame memory. Raw legacy GUI is not current qualification. |
+| Audio and devices | src/audio, wang-audio, typed MediaDevices/AudioInput/AudioOutput/MotionCapture/CameraCapture/TeamVoice independent source scopes; synthetic fixtures, no hardware permission. | Real mixer/render clock, bounded queues/latency, voice/resampling, callback/driver ownership, permission/hotplug/device selection and per-platform physical tests separate. |
+| Gameplay, networking, state | src/game, wang-replay, action-timing, damage/Stat/Buff/Timer/FSM/Loot/Inventory, NetSync and templates. Independent source and deterministic headless demo scopes qualified. | Replay/rollback with exact tick/seed, interpolation and network backpressure, authenticated transport/session limits, snapshot integrity and save migration policy. Real connected clients separate from loopback or Node proof. |
+| Assets, import and packages | src/assets, asset-library, WangImage/AV, Fbx/Gzip/SimdPolicy, Tiled/Gltf/Mmd/Aseprite. SimdPolicy sole source plus Gzip8 actual; Fbx cohort Source/native26, WBC23 with three FbxStream file-handle methods unsupported. | Sole source reusable package graph with actual Wang get/locks, large-file streaming checked offsets, GUID incremental import, compiler-driven canonical names, reject unsafe paths/unknown dependencies; no copied nominal module implementations. |
+| Editor, tooling, profiling | editor/src, src/editor, src/agent, tools/be.wang, IDE integrations, DCC/asset tools. Current headless command/IDE pure scopes, prior historical Full. | Current typed editor graph, scene/game view, Inspector/Undo, asset browser, fonts, Dev/Release debug authority, profiler budgets and reproducible CLI/agent workflows. Native real visible editor verification independent. |
+| Build, deployment, hot update, security | root wang.toml and exact lock, target compiler receipt lock, headless release, Web SDK/NodeProof; historical platform scripts retained fail-closed on stale authority. | Exact candidate/toolchain/module/source custody, atomic package/signature, import/link/runtime isolation, verified SDK and staged hot-update rollback; Windows x64/ARM64/mobile/actual browser and all installers only on actual target receipts. |
+| Game capture, distribution and automation | [BlackEngine-extension-ScreenRecording](https://github.com/neko233-com/BlackEngine-extension-ScreenRecording) own-game bounded ring, detached crop screenshot, clip pre/post-roll and explicit sink ack; [wang-screen-recorder](https://github.com/neko233-com/wang-screen-recorder) separate desktop source-session model. Initial real synthetic tests each in all three modes, no OS capture. | Typed RenderGraph capture before slot reuse, game audio sample clock, captions/clean/HUD/camera overlays, portrait/landscape assets, atomic local encoding/export, bounded opt-in live transport, explicit no automatic external sharing/private screen/mic capture. Actual capture, provider and encoder proofs before distribution claim. |
+
+## Prioritized 0.5.x execution
+
+1. **Authority and targets**: complete current scoped module/toolchain pins;
+   first-class package dependencies and exact locks; preserve stable
+   released artifacts. Resolve true Wang platform and WBC ownership/runtime
+   gaps, then actual platform-specific gate. Do not require unsupported
+   targets for already-qualified source scopes.
+2. **Reusable runtime DAG**: assets/codecs and scene authority, physics,
+   animation/particles, input/audio, network/rollback. Relocate single
+   sources with compiler-semantic import plans and all resolved reverse
+   edges, then exact installed consumer proof. Do not make package entries
+   that silently escape roots or pretend siblings are exports.
+3. **Typed visible editor and rendering**: move current raw consumers to
+   typed graph/provider, high-quality text, deterministic graphics/capture
+   ownership, UI and actual target parity. Existing headless and source
+   module proofs remain intact; raw legacy path is not a fallback.
+4. **Distribution and game capture**: independent desktop source consent
+   and own-game capture boundaries. Bounded screenshot/replay/highlight
+   buffers, real encoder/mux/local export, opt-in live sink, agent-friendly
+   Dev/Release control, no implicit posting or permissions.
+5. **Production acceptance**: build actual target, strict and affected
+   Source/WBC/native contracts; separate physical/device/visible/scalability
+   tests and signed release. Record counts and source/target receipts, not
+   estimated percentages. Small mathematical or bounded fixtures for large
+   extent semantics; no artificial large data or paid private CI for
+   routine work.
+
+## Maintainer evidence rules
+
+Use current exact official compiler/asset receipt, source commit/tree,
+manifest/lock and sidecar checks. Test only affected graphs; when a platform
+or backend fails, retain raw diagnostics and no skip/zero-test/old compiler
+fallback. Document previous passing cases and separately rerun only genuine
+affected corrections. A desktop, mobile, browser, physical device,
+production throughput or global package claim requires its own actual
+evidence. Never move immutable tags or rewrite old signed artifacts.
+
+---
+
+## Historical pre-v0.5.0 checklist (preserved verbatim; superseded current-status wording)
+
 # BlackEngine v0.5.0 release plan
 
 Target: stable **v0.5.0** on exact officially released Wang **v1.0.11**, then 0.5.x patch maintenance. Current public stable remains v0.4.13; root preview version remains 0.4.14-preview.1 until final coherent source freeze. No old Wang compatibility or false target qualification.
