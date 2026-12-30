@@ -185,6 +185,80 @@ pub fn CreateBoundary(nx:int32,ny:int32,nz:int32,level:int32,x:int64,y:int64,z:i
     if(ok){for i in 0..faces{b.Values.Push(BoundaryUnset);}}return b;
 }
 
+fn GridInside(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32)->bool{return x>=0&&x<v.nx&&y>=0&&y<v.ny&&z>=0&&z<v.nz;}
+// Integer supercover rays from a probe centre. Distances to the next
+// boundary are fractions num/abs(delta); exact equal crossings inspect
+// every nonempty subset of tied neighbours before advancing.
+fn VisibleGrid(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dx:int32,dy:int32,dz:int32,tx:int32,ty:int32,tz:int32,point:bool,steps:int32)->bool{
+    const ax=Abs(dx);const ay=Abs(dy);const az=Abs(dz);
+    const sx=Sign(dx);const sy=Sign(dy);const sz=Sign(dz);
+    var xx=x;var yy=y;var zz=z;
+    var nx:int64=128;var ny:int64=128;var nz:int64=128;
+    for i in 0..(steps+1){
+        var num:int64=0;var den:int64=0;
+        if(ax>0){num=nx;den=ax as int64;}
+        if(ay>0&&(den==0||ny*den<num*(ay as int64))){num=ny;den=ay as int64;}
+        if(az>0&&(den==0||nz*den<num*(az as int64))){num=nz;den=az as int64;}
+        if(den==0){return point&&xx==tx&&yy==ty&&zz==tz;}
+        // A point endpoint on a grid plane may be exactly t=1;
+        // never walk past that snapped endpoint.
+        if(point&&num>den){return xx==tx&&yy==ty&&zz==tz;}
+        // A crossing at t=1 must still inspect all tied neighbours,
+        // even when floor(endpoint) is the current cell (negative ray).
+        // Query the next fraction once beyond the budget, but never
+        // inspect/advance another crossing without remaining work.
+        if(i==steps){return false;}
+        const hx=ax>0&&nx*den==num*(ax as int64);
+        const hy=ay>0&&ny*den==num*(ay as int64);
+        const hz=az>0&&nz*den==num*(az as int64);
+        for mask in 1..8{
+            const bx=mask%2==1;const by=mask/2%2==1;const bz=mask/4%2==1;
+            if((!bx||hx)&&(!by||hy)&&(!bz||hz)){
+                var px=xx;var py=yy;var pz=zz;
+                if(bx){px+=sx;}if(by){py+=sy;}if(bz){pz+=sz;}
+                if(GridInside(v,px,py,pz)&&v.At(px,py,pz)!=0){return false;}
+            }
+        }
+        if(point&&num==den){return true;}
+        if(hx){xx+=sx;nx+=256;}if(hy){yy+=sy;ny+=256;}if(hz){zz+=sz;nz+=256;}
+        if(!GridInside(v,xx,yy,zz)){return !point;}
+    }
+    return false;
+}
+
+pub class VisibilityReceipt{readonly Ok:bool;readonly Error:string;readonly Visible:bool;readonly RayWorkBound:int32;}
+fn VisibilityResult(ok:bool,e:string,visible:bool,work:int32)->VisibilityReceipt{return new VisibilityReceipt{Ok:ok,Error:e,Visible:visible,RayWorkBound:work};}
+// O(1) atlas admission for a synchronous borrowed volume. Occupancy is
+// sampled only along the bounded path; every nonzero cell blocks, even an
+// externally malformed nonzero material. No whole geometry scan per query.
+fn VisibilityShape(v:RealtimeGrid.Volume)->bool{
+    if(!RealtimeGrid.Supported(v.nx,v.ny,v.nz,v.cell,v.bounces)||(v.nx as int64)*(v.ny as int64)*(v.nz as int64)>MaxReferenceCells as int64){return false;}
+    const tiles=Math.Ceil(Math.Sqrt((v.ny as float64)*(v.nz as float64)/(v.nx as float64))) as int32;
+    const width=v.nx*tiles;const height=v.nz*((v.ny+tiles-1)/tiles);
+    return v.tiles==tiles&&v.width==width&&v.height==height&&v.cells.Len()==width*height;
+}
+// Coordinates are local lattice cells (start at centre) and exact snapped
+// Q8 endpoint. False visibility is conservatively blocked OR budget exhausted.
+// RayWorkBound counts at most seven visited neighbour subsets per crossing.
+pub fn PointVisibility(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,steps:int32)->VisibilityReceipt{
+    if(!VisibilityShape(v)){return VisibilityResult(false,"InvalidAtlas",false,0);}
+    if(steps<1||steps>64){return VisibilityResult(false,"InvalidBudget",false,0);}
+    if(!GridInside(v,x,y,z)||px<0||py<0||pz<0||px>=v.nx*256||py>=v.ny*256||pz>=v.nz*256){return VisibilityResult(false,"VisibilityOutside",false,0);}
+    const tx=px/256;const ty=py/256;const tz=pz/256;
+    if(v.At(x,y,z)!=0||v.At(tx,ty,tz)!=0){return VisibilityResult(false,"VisibilitySolid",false,0);}
+    const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
+    return VisibilityResult(true,"",VisibleGrid(v,x,y,z,dx,dy,dz,tx,ty,tz,true,steps),steps*7);
+}
+// Sky direction is already snapped Q8 in [-256,256] per axis, nonzero;
+// success requires actual escape, not budget exhaustion within the grid.
+pub fn SkyVisibility(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dx:int32,dy:int32,dz:int32,steps:int32)->VisibilityReceipt{
+    if(!VisibilityShape(v)){return VisibilityResult(false,"InvalidAtlas",false,0);}
+    if(steps<1||steps>64){return VisibilityResult(false,"InvalidBudget",false,0);}
+    if(!GridInside(v,x,y,z)){return VisibilityResult(false,"VisibilityOutside",false,0);}
+    if(dx< -256||dx>256||dy< -256||dy>256||dz< -256||dz>256||(dx==0&&dy==0&&dz==0)){return VisibilityResult(false,"VisibilityDirection",false,0);}
+    if(v.At(x,y,z)!=0){return VisibilityResult(false,"VisibilitySolid",false,0);}
+    return VisibilityResult(true,"",VisibleGrid(v,x,y,z,dx,dy,dz,0,0,0,false,steps),steps*7);
+}
 pub class Transport {
     private Valid:bool; private Nx:int32; private Ny:int32; private Nz:int32; private Cells:int32;
     private A:List<int64>; private B:List<int64>; private C:List<int64>; private Direct:List<int64>;
@@ -252,41 +326,6 @@ pub class Transport {
         const lights=self.ValidateLights(v);if(lights!=""){return lights;}
         return "";
     }
-    // Integer supercover rays from a probe centre. Distances to the next
-    // boundary are fractions num/abs(delta); exact equal crossings inspect
-    // every nonempty subset of tied neighbours before advancing.
-    fn Visible(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,dx:int32,dy:int32,dz:int32,tx:int32,ty:int32,tz:int32,point:bool,steps:int32)->bool{
-        const ax=Abs(dx);const ay=Abs(dy);const az=Abs(dz);
-        const sx=Sign(dx);const sy=Sign(dy);const sz=Sign(dz);
-        var xx=x;var yy=y;var zz=z;
-        var nx:int64=128;var ny:int64=128;var nz:int64=128;
-        for i in 0..steps{
-            if(point&&xx==tx&&yy==ty&&zz==tz){return true;}
-            var num:int64=0;var den:int64=0;
-            if(ax>0){num=nx;den=ax as int64;}
-            if(ay>0&&(den==0||ny*den<num*(ay as int64))){num=ny;den=ay as int64;}
-            if(az>0&&(den==0||nz*den<num*(az as int64))){num=nz;den=az as int64;}
-            if(den==0){return false;}
-            // A point endpoint on a grid plane may be exactly t=1;
-            // never walk past that snapped endpoint.
-            if(point&&num>den){return false;}
-            const hx=ax>0&&nx*den==num*(ax as int64);
-            const hy=ay>0&&ny*den==num*(ay as int64);
-            const hz=az>0&&nz*den==num*(az as int64);
-            for mask in 1..8{
-                const bx=mask%2==1;const by=mask/2%2==1;const bz=mask/4%2==1;
-                if((!bx||hx)&&(!by||hy)&&(!bz||hz)){
-                    var px=xx;var py=yy;var pz=zz;
-                    if(bx){px+=sx;}if(by){py+=sy;}if(bz){pz+=sz;}
-                    if(self.Inside(px,py,pz)&&v.At(px,py,pz)!=0){return false;}
-                }
-            }
-            if(point&&num==den){return true;}
-            if(hx){xx+=sx;nx+=256;}if(hy){yy+=sy;ny+=256;}if(hz){zz+=sz;nz+=256;}
-            if(!self.Inside(xx,yy,zz)){return !point;}
-        }
-        return point&&xx==tx&&yy==ty&&zz==tz;
-    }
     // Separate preallocated direct field. It is scratch, never an exposed
     // revision. Point energy is linear in squared-distance remainder,
     // with Q8 coordinates/radius; shadowed sun needs actual grid escape.
@@ -301,7 +340,7 @@ pub class Transport {
                 if(v.At(x,y,z)==0){
                     const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
                     const dist2=(dx as int64)*(dx as int64)+(dy as int64)*(dy as int64)+(dz as int64)*(dz as int64);
-                    if(dist2<radius2&&self.Visible(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps)){
+                    if(dist2<radius2&&VisibleGrid(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps)){
                         const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),Attenuate(energy,radius2-dist2,radius2)));
                     }
                 }
@@ -311,7 +350,7 @@ pub class Transport {
             const dx=DirectionQ(v.sunX);const dy=DirectionQ(v.sunY);const dz=DirectionQ(v.sunZ);
             const energy=Pack(SkyQ(v.sunR),SkyQ(v.sunG),SkyQ(v.sunB));
             for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
-                if(v.At(x,y,z)==0&&(!v.sunShadow||self.Visible(v,x,y,z,dx,dy,dz,0,0,0,false,steps))){
+                if(v.At(x,y,z)==0&&(!v.sunShadow||VisibleGrid(v,x,y,z,dx,dy,dz,0,0,0,false,steps))){
                     const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),energy));
                 }
             }}}

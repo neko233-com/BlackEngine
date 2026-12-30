@@ -16,6 +16,9 @@ fn Within(x:int64,y:int64,z:int64,a:int64,b:int64,c:int64,s:int64)->bool{return 
 
 pub class StageReceipt{readonly Ok:bool;readonly Error:string;readonly Token:int64;readonly Entering:int32;readonly Revision:int64;}
 fn StageBad(e:string,r:int64)->StageReceipt{return new StageReceipt{Ok:false,Error:e,Token:0,Entering:0,Revision:r};}
+pub class VisibilityPrepareReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly Reused:bool;readonly CellsBuilt:int32;}
+fn VisibilityPrepareBad(e:string,r:int64)->VisibilityPrepareReceipt{return new VisibilityPrepareReceipt{Ok:false,Error:e,Revision:r,Reused:false,CellsBuilt:0};}
+fn VisibilityStale()->Transport.VisibilityReceipt{return new Transport.VisibilityReceipt{Ok:false,Error:"StaleVisibilitySource",Visible:false,RayWorkBound:0};}
 pub class CameraPreview{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly Changed:bool;readonly X:int64;readonly Y:int64;readonly Z:int64;readonly Retained:int32;readonly Entering:int32;}
 fn PreviewBad(e:string,r:int64)->CameraPreview{return new CameraPreview{Ok:false,Error:e,Revision:r,Changed:false,X:0,Y:0,Z:0,Retained:0,Entering:0};}
 pub class LightSpec{
@@ -50,6 +53,7 @@ pub class Cache{
     private Sr:int64;private Sg:int64;private Sb:int64;
     private DirRevision:int64;private DirLevel:int32;private DirGeneration:int64;private DirGeometry:int64;private DirLighting:int64;
     private DirSteps:int32;private DirBounces:int32;private DirTransport:Transport.Transport;private DirVolume:Grid.Volume;
+    private VisRevision:int64;private VisVolume:Grid.Volume;
     private PacketRevision:int64;private PacketSteps:int32;private PacketBounces:int32;private PacketWork:int64;private Cached:bytes;
     pub fn Ready()->bool{return self.Valid;}
     pub fn PublishedRevision()->int64{return self.Revision;}
@@ -60,7 +64,7 @@ pub class Cache{
     }
     fn Current(x:int64,y:int64,z:int64)->bool{return self.Initialized&&Within(x,y,z,self.X,self.Y,self.Z,self.Side as int64);}
     fn Future(x:int64,y:int64,z:int64)->bool{return Within(x,y,z,self.Nx,self.Ny,self.Nz,self.Side as int64);}
-    fn Invalidate(){self.LightRevision=0;self.PacketRevision=0;self.DirRevision=0;}
+    fn Invalidate(){self.LightRevision=0;self.PacketRevision=0;self.DirRevision=0;self.VisRevision=0;}
     // Exact read-only preview from the current private planner. No authority
     // is conveyed by the receipt: Begin/Commit recheck private state.
     pub fn PreviewCamera(cameraX:int64,cameraY:int64,cameraZ:int64,expectedRevision:int64,maxEntering:int32)->CameraPreview{
@@ -179,14 +183,18 @@ pub class Cache{
             self.Lights.Set(at+3,p.Qx as int64);self.Lights.Set(at+4,p.Qy as int64);self.Lights.Set(at+5,p.Qz as int64);self.Lights.Set(at+6,p.Radius as int64);
             self.Lights.Set(at+7,p.R);self.Lights.Set(at+8,p.G);self.Lights.Set(at+9,p.B);
         }
-        self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;self.DirRevision=0;return true;
+        self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;self.DirRevision=0;self.VisRevision=0;return true;
     }
-    fn BuildVolume(bounces:int32)->Grid.Volume{
+    fn BuildGeometry(bounces:int32)->Grid.Volume{
         const n=self.Side*8;const volume=Grid.New(0.0,0.0,0.0,n,n,n,1.0,bounces);
         for z in 0..n{for y in 0..n{for x in 0..n{
             const material=self.At(self.X+((x/8) as int64),self.Y+((y/8) as int64),self.Z+((z/8) as int64),x%8+8*(y%8+8*(z%8)));
             Assert(Material(material));volume.cells.Set(volume.Index(x,y,z),material);
         }}}
+        return volume;
+    }
+    fn BuildVolume(bounces:int32)->Grid.Volume{
+        const volume=self.BuildGeometry(bounces);
         volume.Sky((self.Sr as float64)/256.0,(self.Sg as float64)/256.0,(self.Sb as float64)/256.0);
         for i in 0..self.LightCount{
             const at=i*10;
@@ -196,6 +204,24 @@ pub class Cache{
             Assert(volume.Light(x,y,z,(self.Lights.Get(at+7) as float64)/256.0,(self.Lights.Get(at+8) as float64)/256.0,(self.Lights.Get(at+9) as float64)/256.0,(self.Lights.Get(at+6) as float64)/256.0));
         }
         return volume;
+    }
+    // Snapshot geometry only (no light rebuild or light-reseal dependency).
+    // The exact current cache revision owns one bounded retained snapshot;
+    // repeated ray queries do not copy or scan the complete material grid.
+    pub fn PrepareVisibility(expectedRevision:int64,maxCells:int32)->VisibilityPrepareReceipt{
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision){return VisibilityPrepareBad("StaleVisibilitySource",self.Revision);}
+        const cells=self.Side*self.Side*self.Side*512;
+        if(maxCells<cells||maxCells>Transport.MaxReferenceCells){return VisibilityPrepareBad("VisibilityBudget",self.Revision);}
+        if(self.VisRevision==self.Revision){return new VisibilityPrepareReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:true,CellsBuilt:0};}
+        const volume=self.BuildGeometry(1);self.VisVolume=volume;self.VisRevision=self.Revision;
+        return new VisibilityPrepareReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:false,CellsBuilt:cells};
+    }
+    fn VisibilityCurrent(expectedRevision:int64)->bool{return self.Token==0&&self.Initialized&&expectedRevision==self.Revision&&self.VisRevision==self.Revision;}
+    pub fn PointVisibility(expectedRevision:int64,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,steps:int32)->Transport.VisibilityReceipt{
+        if(!self.VisibilityCurrent(expectedRevision)){return VisibilityStale();}return Transport.PointVisibility(self.VisVolume,x,y,z,px,py,pz,steps);
+    }
+    pub fn SkyVisibility(expectedRevision:int64,x:int32,y:int32,z:int32,dx:int32,dy:int32,dz:int32,steps:int32)->Transport.VisibilityReceipt{
+        if(!self.VisibilityCurrent(expectedRevision)){return VisibilityStale();}return Transport.SkyVisibility(self.VisVolume,x,y,z,dx,dy,dz,steps);
     }
     pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->PacketReceipt{
         if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision){return PacketBad("StaleSceneOrLights",self.Revision);}
@@ -290,5 +316,6 @@ pub fn Create(side:int32,maxEntering:int32)->Cache{
     return new Cache{Valid:valid,Side:side,Budget:scratch,Planner:Clip.Create(1,side,slots),Active:Bytes.New(slots*TileBytes),Scratch:Bytes.New(scratch*TileBytes),Mark:marks,
         X:0,Y:0,Z:0,Initialized:false,Revision:0,Token:0,Serial:0,Entering:0,Staged:0,StageKind:0,Cx:0,Cy:0,Cz:0,Nx:0,Ny:0,Nz:0,LightRevision:0,Lights:lights,LightCount:0,Sr:0,Sg:0,Sb:0,
         DirRevision:0,DirLevel:0,DirGeneration:0,DirGeometry:0,DirLighting:0,DirSteps:0,DirBounces:0,DirTransport:Transport.Create(0,0,0,0),DirVolume:Grid.New(0.0,0.0,0.0,3,3,3,1.0,1),
+        VisRevision:0,VisVolume:Grid.New(0.0,0.0,0.0,3,3,3,1.0,1),
         PacketRevision:0,PacketSteps:0,PacketBounces:0,PacketWork:0,Cached:Bytes.New(0)};
 }
