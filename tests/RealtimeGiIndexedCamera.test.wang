@@ -1,0 +1,39 @@
+import "../src/render/RealtimeGiSceneTile.wang" as Builder;
+import "../src/render/RealtimeGiTileCache.wang" as Tiles;
+import "../src/render/RealtimeGi.wang" as Grid;
+import "../src/core/Scene.wang" as SceneData;
+import "../src/core/Bmath.wang" as Math3;
+@Version("1")
+fn Scene()->SceneData.Scene{const s=SceneData.SceneNew();s.ambient=0.0;s.light.intensity=0.0;return s;}
+fn Lamp(id:int64,x:float64,color:int64)->SceneData.Entity{const e=SceneData.EntityNew(id,"indexed-camera",SceneData.MeshCube(),SceneData.MatSolid(0));e.material.emissive=color;e.transform.position=Math3.V3(x,4.0,4.0);e.transform.scale=Math3.V3(4.0,2.0,2.0);return e;}
+fn Shell(x:int32,y:int32,z:int32,center:int32)->bool{return x>=center-2&&x<=center+2&&y>=3&&y<=5&&z>=3&&z<=5&&(x==center-2||x==center+2||y==3||y==5||z==3||z==5);}
+fn CheckTile(o:Builder.IndexedOwner,tx:int32,center:int32,mat:int64){for z in 0..8{for y in 0..8{for x in 0..8{var want:int64=0;if(Shell(x+tx*8,y,z,center)){want=mat;}AssertEq(o.At(tx as int64,0,0,x+8*(y+8*z)),want);}}}}
+@Test
+fn PreviewCameraReadOnlyExactPlannerAndTokenSeparation(){
+    const c=Tiles.Create(2,8);const p=c.PreviewCamera(8,8,8,0,8);Assert(p.Ok&&p.Changed&&p.X==0&&p.Y==0&&p.Z==0&&p.Entering==8&&p.Retained==0);AssertEq(c.PublishedRevision(),0);AssertEq(c.TileCount(),0);
+    const again=c.PreviewCamera(8,8,8,0,8);Assert(again.Ok&&again.Entering==p.Entering);AssertEq(c.PreviewCamera(8,8,8,1,8).Error,"StaleRevision");
+    const initial=c.Begin(8,8,8,0,8);Assert(initial.Ok);AssertEq(c.PreviewCamera(8,8,8,0,8).Error,"BusyOrInvalid");const air=Bytes.New(Tiles.TileBytes);
+    for z in 0..2{for y in 0..2{for x in 0..2{Assert(c.StageTile(initial.Token,x as int64,y as int64,z as int64,air));}}}Assert(c.Commit(initial.Token));
+    const move=c.PreviewCamera(16,8,8,1,4);Assert(move.Ok&&move.Changed&&move.X==1&&move.Entering==4&&move.Retained==4);AssertEq(c.PublishedRevision(),1);AssertEq(c.At(2,0,0,0), -1);AssertEq(c.PreviewCamera(16,8,8,1,3).Error,"EnteringBudget");
+    const same=c.PreviewCamera(9,8,8,1,0);Assert(same.Ok&&!same.Changed&&same.X==0&&same.Retained==8&&same.Entering==0);
+    const dirty=c.BeginDirty(1,1);Assert(dirty.Ok);AssertEq(c.PreviewCamera(16,8,8,1,4).Error,"BusyOrInvalid");Assert(c.Abort(dirty.Token));Assert(c.PreviewCamera(16,8,8,1,4).Ok);
+}
+@Test
+fn OwnerCameraEnteringOnlyRetainedProofAndNoop(){
+    const sc=Scene();const first=Lamp(1,8.0,0xff3300);SceneData.SceneAdd(sc,first);const red=Grid.Material(0xff3300,1.0);const blue=Grid.Material(0x00aaff,1.0);const green=Grid.Material(0x00ff00,1.0);
+    const o=Builder.CreateIndexedOwner(2);Assert(o.Initialize(sc,1,0,0,0,64,64,2000).Ok);CheckTile(o,0,8,red);CheckTile(o,1,8,red);
+    const lights:List<Tiles.LightSpec> = List.New();Assert(o.ReplaceLights(1,lights,0,0,0));Assert(o.PublishPacket(2,1,1,24576,100000).Ok);const old=o.CopyPacket(2,100000);
+    // Rebase source to proposed anchor1, and place a new object only in
+    // entering tile2. A changed retained material must refuse atomically.
+    first.transform.position.x=0.0;const next=Lamp(2,12.0,0x00aaff);SceneData.SceneAdd(sc,next);first.material.emissive=0x00ff00;
+    AssertEq(o.MoveCamera(sc,2,2,16,8,8,64,64,2000,4).Error,"RetainedDirty");AssertEq(o.PublishedRevision(),2);AssertEq(o.PublishedSourceRevision(),1);CheckTile(o,0,8,red);CheckTile(o,1,8,red);AssertEq(o.At(2,0,0,0), -1);AssertEq(Crypto.HexEncode(o.CopyPacket(2,100000)),Crypto.HexEncode(old));
+    first.material.emissive=0xff3300;AssertEq(o.MoveCamera(sc,2,2,16,8,8,64,64,2000,3).Error,"EnteringBudget");AssertEq(o.MoveCamera(sc,2,2,16,8,8,64,64,1,4).Error,"EnteringWorkBudget");AssertEq(o.MoveCamera(sc,1,2,16,8,8,64,64,2000,4).Error,"StaleIndexedOwner");AssertEq(o.MoveCamera(sc,2,1,16,8,8,64,64,2000,4).Error,"StaleIndexedOwner");
+    const move=o.MoveCamera(sc,2,2,16,8,8,64,64,2000,4);Assert(move.Ok&&move.DirtyTiles==4&&move.Triangles==12&&move.SampleBound==420&&move.CacheRevision==3&&move.SourceRevision==2);AssertEq(o.At(0,0,0,0), -1);CheckTile(o,1,8,red);CheckTile(o,2,20,blue);AssertEq(o.CopyPacket(3,100000).Len(),0);
+    Assert(o.ReplaceLights(3,lights,0,0,0));Assert(o.PublishPacket(4,1,1,24576,100000).Ok);const current=o.CopyPacket(4,100000);
+    const same=o.MoveCamera(sc,4,3,17,8,8,64,64,2000,0);Assert(same.Ok&&same.DirtyTiles==0&&same.SampleBound==0&&same.CacheRevision==4&&same.SourceRevision==3);Assert(o.PublishPacket(4,1,1,24576,100000).Reused);AssertEq(Crypto.HexEncode(o.CopyPacket(4,100000)),Crypto.HexEncode(current));
+    // Change retained tile2 while camera is unmoved. Explicit Refresh is
+    // required; after that a new candidate relative anchor2 may enter.
+    next.material.emissive=0x00ff00;AssertEq(o.MoveCamera(sc,4,4,17,8,8,64,64,2000,0).Error,"RetainedDirty");AssertEq(o.PublishedSourceRevision(),3);CheckTile(o,2,20,blue);
+    const repaired=o.Refresh(sc,4,4,64,64,2000,1);Assert(repaired.Ok&&repaired.DirtyTiles==1&&repaired.CacheRevision==5);CheckTile(o,2,20,green);
+    first.transform.position.x= -8.0;next.transform.position.x=4.0;const later=o.MoveCamera(sc,5,5,24,8,8,64,64,2000,4);Assert(later.Ok&&later.DirtyTiles==4&&later.Triangles==0&&later.SampleBound==0&&later.CacheRevision==6);AssertEq(o.At(1,0,0,0), -1);CheckTile(o,2,20,green);CheckTile(o,3,20,green);AssertEq(o.PublishedSourceRevision(),5);
+}

@@ -4,7 +4,7 @@
 
 Engine inventory runtime for BlackEngine: item definitions, stacked slots, weight limits, locked slots, container transfers, crafting recipes with transactional rollback, JSON config.
 
-Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`WangJson`) for JSON parsing and resource validation.
 
 ## Features
 
@@ -28,7 +28,7 @@ BlackEngine-Inventory/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # runtime API (entry)
-│   ├── Resources.wang    # manifest/config validators (wjson)
+│   ├── Resources.wang    # manifest/config validators (WangJson)
 │   └── resources/        # default resources shipped with the library
 │       ├── manifest.json
 │       └── default-*.json / default-*.md
@@ -61,3 +61,7 @@ wang test --native tests/<Suite>.test.wang
 ## License
 
 See `LICENSE`.
+
+## Wang / BlackEngine compatibility
+
+Requires Wang **1.0.11**, declares BlackEngine **>=0.5.0**; exact v3 lock pins `WangJson` public commit `773cb30ac82968053c8108b3193bffce6f522b84`. Original three test files: actual official Mac ARM64 `CWANG=0` strict ownership zero and Source VM/WBC each **5/5**; exact same source independently Linux x64 native **5/5** in [run52811314612](https://github.com/neko233-com/BlackEngine/actions/runs/52811314612) (artifact summary SHA256 `9276bb9759acaf4ba6a6b61d3259f55c8e20d0ecd3e66c38975a2d589ba802f2`). This is focused mono source qualification, not standalone installation or full engine/platform claim.

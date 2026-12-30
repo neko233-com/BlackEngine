@@ -84,7 +84,8 @@ pub fn Create()->Builder{return new Builder{Stage:Grid.New(0.0,0.0,0.0,8,8,8,1.0
 
 // Fixed currently covered lattice owner. It never exposes the mutable cache,
 // builder or previous SceneIndex; callers cannot substitute a forged prior
-// snapshot. A future camera-moving coordinator can use the same cache planner.
+// snapshot. Camera moves use the same private planner and admit only exact
+// unchanged retained tiles.
 pub class IndexedReceipt{readonly Ok:bool;readonly Error:string;readonly CacheRevision:int64;readonly SourceRevision:int64;readonly DirtyTiles:int32;readonly Triangles:int32;readonly SampleBound:int64;}
 fn IndexedResult(ok:bool,e:string,c:int64,s:int64,d:int32,t:int32,w:int64)->IndexedReceipt{return new IndexedReceipt{Ok:ok,Error:e,CacheRevision:c,SourceRevision:s,DirtyTiles:d,Triangles:t,SampleBound:w};}
 class DirtyPlan{readonly Ok:bool;readonly Error:string;readonly Tiles:List<int32>;readonly Triangles:int32;readonly Samples:int64;}
@@ -136,6 +137,44 @@ pub class IndexedOwner{
         // unchanged; the exact new source snapshot/revision still becomes
         // the next dirty comparison authority. No source alias is retained.
         self.Previous=next;self.SourceRevision=sourceRevision;
+        return IndexedResult(true,"",self.Cache.PublishedRevision(),self.SourceRevision,plan.Tiles.Len(),plan.Triangles,plan.Samples);
+    }
+    fn PlanCamera(next:SceneBridge.SceneIndex,revision:int64,p:Tiles.CameraPreview,maxTriangles:int32,maxSamples:int64)->DirtyPlan{
+        const side=self.Side;const n=side as int64;const count=side*side*side;const entering:List<int32> = List.New();var work:int64=0;var triangles:int32=0;
+        if(maxTriangles<1||maxTriangles>SceneBridge.MaxStageTriangles||maxSamples<1||maxSamples>SceneBridge.MaxStageSamples){return PlanBad("InvalidBudget");}
+        for i in 0..count{
+            const xx=p.X+((i%side) as int64);const yy=p.Y+(((i/side)%side) as int64);const zz=p.Z+((i/(side*side)) as int64);
+            const t=next.TileCount(revision,xx,yy,zz);if(t<0){return PlanBad("IndexCoverage");}
+            const retained=xx>=self.X&&xx<self.X+n&&yy>=self.Y&&yy<self.Y+n&&zz>=self.Z&&zz<self.Z+n;
+            if(retained){
+                if(self.Previous.TileCount(self.SourceRevision,xx,yy,zz)<0){return PlanBad("IndexCoverage");}
+                if(!next.SameTile(self.Previous,revision,self.SourceRevision,xx,yy,zz)){return PlanBad("RetainedDirty");}
+            }else{
+                if(entering.Len()>=p.Entering){return PlanBad("IndexStageMismatch");}
+                const w=next.TileSamples(revision,xx,yy,zz);if(w<0||w>maxSamples-work||t>maxTriangles-triangles){return PlanBad("EnteringWorkBudget");}
+                entering.Push(i);triangles+=t;work+=w;
+            }
+        }
+        if(entering.Len()!=p.Entering||p.Retained+p.Entering!=count){return PlanBad("IndexStageMismatch");}
+        return new DirtyPlan{Ok:true,Error:"",Tiles:entering,Triangles:triangles,Samples:work};
+    }
+    // The supplied Scene coordinates are relative to the new anchor derived
+    // by PreviewCamera. Changes confined to entering tiles are allowed; a
+    // changed retained triangle list must first use fixed-lattice Refresh.
+    pub fn MoveCamera(sc:SceneData.Scene,expectedCacheRevision:int64,sourceRevision:int64,cameraX:int64,cameraY:int64,cameraZ:int64,maxTriangles:int32,maxReferences:int32,maxSamples:int64,maxEntering:int32)->IndexedReceipt{
+        if(!self.Ready()||self.SourceRevision<=0||sourceRevision<=self.SourceRevision||expectedCacheRevision!=self.Cache.PublishedRevision()){return self.Fail("StaleIndexedOwner");}
+        const p=self.Cache.PreviewCamera(cameraX,cameraY,cameraZ,expectedCacheRevision,maxEntering);if(!p.Ok){return self.Fail(p.Error);}
+        const side=self.Side;const next=SceneBridge.BuildIndex(sc,sourceRevision,p.X,p.Y,p.Z,side,side,side,maxTriangles,maxReferences);if(!next.Ready()){return self.Fail(next.Error());}
+        const plan=self.PlanCamera(next,sourceRevision,p,maxTriangles,maxSamples);if(!plan.Ok){return self.Fail(plan.Error);}
+        if(p.Changed){
+            const stage=self.Cache.Begin(cameraX,cameraY,cameraZ,expectedCacheRevision,maxEntering);if(!stage.Ok){return self.Fail(stage.Error);}
+            if(stage.Token<=0||stage.Entering!=plan.Tiles.Len()){if(stage.Token>0){Assert(self.Cache.Abort(stage.Token));}return self.Fail("IndexStageMismatch");}
+            for j in 0..plan.Tiles.Len(){const i=plan.Tiles.Get(j);const xx=p.X+((i%side) as int64);const yy=p.Y+(((i/side)%side) as int64);const zz=p.Z+((i/(side*side)) as int64);
+                const r=self.Builder.StageEnteringIndexed(self.Cache,stage.Token,xx,yy,zz,next,sourceRevision,maxTriangles,maxSamples);if(!r.Ok){Assert(self.Cache.Abort(stage.Token));return self.Fail(r.Error);}
+            }
+            if(!self.Cache.Commit(stage.Token)){Assert(self.Cache.Abort(stage.Token));return self.Fail("IndexCommit");}
+        }
+        self.Previous=next;self.SourceRevision=sourceRevision;self.X=p.X;self.Y=p.Y;self.Z=p.Z;
         return IndexedResult(true,"",self.Cache.PublishedRevision(),self.SourceRevision,plan.Tiles.Len(),plan.Triangles,plan.Samples);
     }
     pub fn ReplaceLights(expectedRevision:int64,lights:List<Tiles.LightSpec>,sr:int64,sg:int64,sb:int64)->bool{return self.Cache.ReplaceLights(expectedRevision,lights,sr,sg,sb);}

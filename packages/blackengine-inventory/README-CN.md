@@ -4,7 +4,7 @@
 
 BlackEngine 背包运行时：物品定义、堆叠槽位、负重上限、锁定槽位、容器转移、带回滚的合成配方与 JSON 配置。
 
-属于 `BlackEngine-*` 游戏引擎专属库家族。JSON 解析与资源校验依赖 `wang-json`（`wjson`）。
+属于 `BlackEngine-*` 游戏引擎专属库家族。JSON 解析与资源校验依赖 `wang-json`（`WangJson`）。
 
 ## 特性
 
@@ -28,7 +28,7 @@ BlackEngine-Inventory/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # 运行时 API（入口）
-│   ├── Resources.wang    # manifest/config 校验（wjson）
+│   ├── Resources.wang    # manifest/config 校验（WangJson）
 │   └── resources/        # 库自带的默认资源
 │       ├── manifest.json
 │       └── default-*.json / default-*.md
@@ -61,3 +61,7 @@ wang test --native tests/<Suite>.test.wang
 ## 许可
 
 见 `LICENSE`。
+
+## Wang / BlackEngine 兼容
+
+要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定 WangJson 公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。原3测试文件实际官方Mac ARM64 CWANG=0严格所有权零诊断，Source VM/WBC 各 **5/5**；同一源码独立 Linux x64 native **5/5**（[run52811314612](https://github.com/neko233-com/BlackEngine/actions/runs/52811314612)）。仅此单仓源码范围，不声明独立安装、完整引擎或其他平台。
