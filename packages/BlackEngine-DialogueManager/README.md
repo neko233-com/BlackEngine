@@ -20,7 +20,7 @@ Add it only to games that need a dialogue manager. `src/Lib.wang` has **zero git
 
 ```toml
 [dependencies]
-dm = { path = "../../packages/BlackEngine-DialogueManager" }
+GameDialogueManager = { path = "../../packages/BlackEngine-DialogueManager" }
 ```
 
 When consuming a tagged release, replace `path` with the published Git tag dependency. Do **not** add this dependency to `src/wang.toml`, templates, or player builds.
@@ -72,27 +72,27 @@ Validation enforces: exact `format`, non-empty `id`/`start`, unique line ids, no
 ## API overview
 
 ```wang
-import dm;
+import GameDialogueManager;
 @Version("1")
 
 pub fn Example(scriptText: string) {
-    const mgr = dm.New(scriptText);
-    if (dm.LastError(mgr) != "") { return; }
-    dm.SetLocale(mgr, "zh");
-    dm.Start(mgr, "");
-    dm.Step(mgr, 0.25);              // typewriter using dt_seconds, no wall clock or RNG
-    const shown: string = dm.VisibleText(mgr);
-    const speaker: string = dm.SpeakerName(mgr, dm.CurrentLine(mgr).Speaker);
-    dm.CompleteTyping(mgr);
-    if (dm.CurrentChoicesCount(mgr) > 0) {
-        dm.Choose(mgr, 0);
+    const mgr = GameDialogueManager.New(scriptText);
+    if (GameDialogueManager.LastError(mgr) != "") { return; }
+    GameDialogueManager.SetLocale(mgr, "zh");
+    GameDialogueManager.Start(mgr, "");
+    GameDialogueManager.Step(mgr, 0.25);              // typewriter using dt_seconds, no wall clock or RNG
+    const shown: string = GameDialogueManager.VisibleText(mgr);
+    const speaker: string = GameDialogueManager.SpeakerName(mgr, GameDialogueManager.CurrentLine(mgr).Speaker);
+    GameDialogueManager.CompleteTyping(mgr);
+    if (GameDialogueManager.CurrentChoicesCount(mgr) > 0) {
+        GameDialogueManager.Choose(mgr, 0);
     } else {
-        dm.Advance(mgr);
+        GameDialogueManager.Advance(mgr);
     }
-    const events = dm.DrainEvents(mgr);
-    const commands: List<string> = dm.DrainCommands(mgr);
-    const save: string = dm.Snapshot(mgr);
-    dm.Restore(mgr, save);
+    const events = GameDialogueManager.DrainEvents(mgr);
+    const commands: List<string> = GameDialogueManager.DrainCommands(mgr);
+    const save: string = GameDialogueManager.Snapshot(mgr);
+    GameDialogueManager.Restore(mgr, save);
 }
 ```
 
@@ -106,12 +106,18 @@ Optional bridge (`src/StoryBridge.wang`, not imported by `Lib.wang`):
 
 ## Verification
 
-Run from the BlackEngine repo root with the current Wang release compiler:
+Historical linked fixture script (not a current Wang1.0.11 qualification command):
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
 ```
 
-Latest headless evidence (macOS, `../wang/target/release/wang`): strict ownership 4/4 owned files clean (0 owned violations; 184 upstream violations in imported `blackengine-story` and `blackengine-dialog` recorded separately), VM 15 passed / 0 failed (`Lib.test.wang` 11, `StoryBridge.test.wang` 4), native 15 passed / 0 failed / 0 unsupported.
+Historical pre-1.0.11 headless evidence (macOS, `../wang/target/release/wang`): strict ownership 4/4 owned files clean (0 owned violations; 184 upstream violations in imported `blackengine-story` and `blackengine-dialog` recorded separately), VM 15 passed / 0 failed (`Lib.test.wang` 11, `StoryBridge.test.wang` 4), native 15 passed / 0 failed / 0 unsupported.
 
 A later targeted check on Wang Release `D8DD0DF14D20` passed snapshot restore and ended-state cases in VM and native. A separate game imported the package through a local manifest dependency and produced the same branch, event order and single command in VM and native AOT. It also confirmed that a malformed snapshot leaves the current state and queued command intact.
+
+## Current Wang1.0.11 core-only qualification
+
+Official stock Wang1.0.11 CWANG=0 on Mac ARM64, strict100 functions/1 module, zero diagnostics. Original `Lib.test.wang` 11 each Source/WBC/native, no failures/skips/unsupported. Official semantic preview/apply only `dm`→`DialogueManager` in the core test (173 exact spans, checked164 calls and172 qualifiers); original business source, test bodies, protected strings/comments and resources remain unchanged. Actual receipt `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`. Named installed Lib proof pending. `StoryBridge.wang` and four linked tests remain unchanged, not current qualification: they need the exact named Dialog/Story graph. Old local path/linked evidence above is historical; no GUI/renderer/device or broad bridge claim.
+
+Current scoped core commands, from this package root: `wang check . --ownership --json`; `wang test tests/Lib.test.wang --strict -j1 --result-json` (repeat selected mode with `--wbc` or `--native`). Linked fixtures are excluded.

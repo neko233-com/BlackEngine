@@ -20,7 +20,7 @@ BlackEngine 可选对话表现与剧情分支框架，纯 Wang、零依赖、确
 
 ```toml
 [dependencies]
-dm = { path = "../../packages/BlackEngine-DialogueManager" }
+GameDialogueManager = { path = "../../packages/BlackEngine-DialogueManager" }
 ```
 
 使用已发布标签时改用 Git tag 依赖；不要写入 `src/wang.toml`、模板或 Player 构建。
@@ -72,27 +72,27 @@ dm = { path = "../../packages/BlackEngine-DialogueManager" }
 ## API 概览
 
 ```wang
-import dm;
+import GameDialogueManager;
 @Version("1")
 
 pub fn Example(scriptText: string) {
-    const mgr = dm.New(scriptText);
-    if (dm.LastError(mgr) != "") { return; }
-    dm.SetLocale(mgr, "zh");
-    dm.Start(mgr, "");
-    dm.Step(mgr, 0.25);              // dt_seconds 打字机，无墙钟与随机数
-    const shown: string = dm.VisibleText(mgr);
-    const speaker: string = dm.SpeakerName(mgr, dm.CurrentLine(mgr).Speaker);
-    dm.CompleteTyping(mgr);
-    if (dm.CurrentChoicesCount(mgr) > 0) {
-        dm.Choose(mgr, 0);
+    const mgr = GameDialogueManager.New(scriptText);
+    if (GameDialogueManager.LastError(mgr) != "") { return; }
+    GameDialogueManager.SetLocale(mgr, "zh");
+    GameDialogueManager.Start(mgr, "");
+    GameDialogueManager.Step(mgr, 0.25);              // dt_seconds 打字机，无墙钟与随机数
+    const shown: string = GameDialogueManager.VisibleText(mgr);
+    const speaker: string = GameDialogueManager.SpeakerName(mgr, GameDialogueManager.CurrentLine(mgr).Speaker);
+    GameDialogueManager.CompleteTyping(mgr);
+    if (GameDialogueManager.CurrentChoicesCount(mgr) > 0) {
+        GameDialogueManager.Choose(mgr, 0);
     } else {
-        dm.Advance(mgr);
+        GameDialogueManager.Advance(mgr);
     }
-    const events = dm.DrainEvents(mgr);
-    const commands: List<string> = dm.DrainCommands(mgr);
-    const save: string = dm.Snapshot(mgr);
-    dm.Restore(mgr, save);
+    const events = GameDialogueManager.DrainEvents(mgr);
+    const commands: List<string> = GameDialogueManager.DrainCommands(mgr);
+    const save: string = GameDialogueManager.Snapshot(mgr);
+    GameDialogueManager.Restore(mgr, save);
 }
 ```
 
@@ -102,12 +102,18 @@ pub fn Example(scriptText: string) {
 
 ## 验证
 
-在 BlackEngine 仓库根目录使用当前 Wang Release 编译器执行：
+历史链接用例脚本（不是当前 Wang1.0.11 验收命令）：
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
 ```
 
-最新 Headless 证据（macOS，`../wang/target/release/wang`）：4/4 自有文件严格所有权通过（自有违规 0；上游 `blackengine-story`、`blackengine-dialog` 184 项单独记录）；VM 15 通过 / 0 失败（`Lib.test.wang` 11，`StoryBridge.test.wang` 4）；native 15 通过 / 0 失败 / 0 不支持。
+历史 Wang1.0.11 之前 Headless 证据（macOS，`../wang/target/release/wang`）：4/4 自有文件严格所有权通过（自有违规 0；上游 `blackengine-story`、`blackengine-dialog` 184 项单独记录）；VM 15 通过 / 0 失败（`Lib.test.wang` 11，`StoryBridge.test.wang` 4）；native 15 通过 / 0 失败 / 0 不支持。
 
 Wang Release `D8DD0DF14D20` 的增量复验中，快照恢复和已结束状态用例在 VM 与 native 均通过。独立游戏通过本地清单依赖导入本包，在 VM 和原生 AOT 得到一致的分支、事件顺序与单次命令。无效快照保留当前状态及原有命令队列。
+
+## 当前 Wang1.0.11 纯核心源码验证
+
+官方 Wang1.0.11 CWANG=0，Mac ARM64，strict100/1 无诊断，`Lib.test.wang` 原有11用例分别通过 Source/WBC/native。官方语义导入迁移仅将核心测试 `dm`→`DialogueManager`（173 个准确区间，检查164调用与172限定引用）；业务源码、原用例、字面量/注释和资源不变。实际凭证 `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`。独立命名 Lib 安装待验证。`StoryBridge.wang` 及四个链接测试未改动、未运行，需独立准确的 Dialog/Story 依赖图；上述旧本地路径与桥接记录仅历史证据。不代表 GUI、渲染器、设备或桥接验收。
+
+当前仅核心验证命令（包根目录）：`wang check . --ownership --json`；`wang test tests/Lib.test.wang --strict -j1 --result-json`，按需单独使用 `--wbc` 或 `--native`；不运行链接用例。
