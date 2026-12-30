@@ -1,7 +1,6 @@
 // A single HTTP/1.1 exchange. No redirects, persistent sockets or chunking.
-import os;
-import jsonwire;
-import "Tcp.wang" as tcp;
+import JsonWire;
+import "Tcp.wang" as CloudTcp;
 @Version("1")
 
 pub const MAX_BODY:int32=262144;
@@ -134,7 +133,7 @@ fn NumberFits(raw:bytes,start:int32,end:int32)->bool{
 
 pub fn DecodeJson(body:bytes,status:int64)->json{
     if(status<200 || status>599){return Error("invalid_response","Invalid HTTP status code");}
-    const scan=jsonwire.scan_window(body,0,body.Len(),MAX_BODY,32,32768);
+    const scan=JsonWire.scan_window(body,0,body.Len(),MAX_BODY,32,32768);
     if(!scan.ok){return Error("invalid_json","The server returned malformed or oversized JSON");}
     const fields:Map<string,bool> = Map.New();
     var depth:int32=0;
@@ -145,7 +144,7 @@ pub fn DecodeJson(body:bytes,status:int64)->json{
         else if(t.kind=="number" && !NumberFits(scan.data,t.start,t.end)){
             return Error("invalid_json","A response number is out of range");
         }else if(t.kind=="key" && depth==1){
-            const name=jsonwire.decode_string_window(scan.data,t.start,t.end-t.start,256,64);
+            const name=JsonWire.decode_string_window(scan.data,t.start,t.end-t.start,256,64);
             if(!name.ok){return Error("invalid_response","Invalid response field name");}
             const field=name.data.AsString();
             if(fields.Has(field)){return Error("invalid_response","Duplicate response field");}
@@ -165,43 +164,36 @@ pub fn DecodeJson(body:bytes,status:int64)->json{
     return result;
 }
 
-fn Span(p:ptr,count:int32)->bytes{
-    const out=Bytes.New(count);
-    for i in 0..count{out[i]=Ptr.LoadU8(Ptr.Add(p,i)) as int32;}
-    return out;
-}
-
-fn End(p:ptr,first:int32,used:int32)->int32{
+fn End(p:bytes,first:int32,used:int32)->int32{
     var i=Math.Imax(0,first) as int32;
     while(i+3<used){
-        if(Ptr.LoadU8(Ptr.Add(p,i))==13 && Ptr.LoadU8(Ptr.Add(p,i+1))==10 &&
-            Ptr.LoadU8(Ptr.Add(p,i+2))==13 && Ptr.LoadU8(Ptr.Add(p,i+3))==10){return i;}
+        if(p[i]==13 && p[i+1]==10 && p[i+2]==13 && p[i+3]==10){return i;}
         i+=1;
     }
     return -1;
 }
 
-fn Receive(socket:tcp.Socket,raw:ptr,deadline:int64,expected:string)->Payload{
+fn Receive(socket:CloudTcp.Socket,raw:bytes,deadline:int64,expected:string)->Payload{
     var used:int32=0;
     while(used<MAX_HEADER+4){
-        const n=tcp.ReadUntil(socket,Ptr.Add(raw,used),MAX_HEADER+4-used,deadline);
+        const n=CloudTcp.ReadUntil(socket,raw,used,MAX_HEADER+4-used,deadline);
         if(n<0){return BadPayload("receive_failed","HTTP response read failed or timed out");}
         if(n==0){return BadPayload("malformed_http","The server closed before sending complete headers");}
         const old=used;used+=n as int32;
         const cut=End(raw,old-3,used);
         if(cut>=0){
-            const head=Header(Span(raw,cut),expected);
+            const head=Header(raw.Slice(0,cut),expected);
             if(head.error!=""){return BadPayload("malformed_http",head.error);}
             const start=cut+4;
             const target=start+head.length;
             if(used>target){return BadPayload("malformed_http","Received bytes beyond Content-Length");}
             while(used<target){
-                const got=tcp.ReadUntil(socket,Ptr.Add(raw,used),target-used,deadline);
+                const got=CloudTcp.ReadUntil(socket,raw,used,target-used,deadline);
                 if(got<0){return BadPayload("receive_failed","HTTP response read failed or timed out");}
                 if(got==0){return BadPayload("malformed_http","HTTP response body was truncated");}
                 used+=got as int32;
             }
-            return new Payload{status:head.status,mediaType:head.mediaType,body:Span(Ptr.Add(raw,start),head.length),code:"",error:""};
+            return new Payload{status:head.status,mediaType:head.mediaType,body:raw.Slice(start,target),code:"",error:""};
         }
     }
     return BadPayload("malformed_http","The response header exceeds 8192 bytes");
@@ -209,21 +201,22 @@ fn Receive(socket:tcp.Socket,raw:ptr,deadline:int64,expected:string)->Payload{
 
 fn ExchangeBounded(endpoint:string,token:string,body:bytes,contentType:string,timeout:int64,expected:string)->Payload{
     if(!ValidBearer(token)){return BadPayload("invalid_client","Invalid bearer token");}
+    if(token!=""&&!CloudTcp.IsLoopback(endpoint)){return BadPayload("invalid_client","Bearer credentials require loopback or a verified TLS transport");}
     if(!MediaType(contentType)){return BadPayload("invalid_request","Invalid request Content-Type");}
     if(body.Len()>MAX_BODY){return BadPayload("request_limit","Invalid or oversized request");}
-    const socket=tcp.Connect(endpoint,timeout);
-    if(!tcp.Valid(socket)){return BadPayload("connection_failed",socket.error);}
-    const deadline=os.monotonic_ms()+timeout;
+    if(timeout<1||timeout>120000){return BadPayload("invalid_client","Invalid timeout");}
+    const deadline=CloudTcp.MonotonicMs()+timeout;
+    const socket=CloudTcp.ConnectUntil(endpoint,timeout,deadline);
+    if(!CloudTcp.Valid(socket)){return BadPayload("connection_failed",socket.error);}
     var header="POST /v1/request HTTP/1.1\r\nHost: "+endpoint+"\r\nConnection: close\r\n";
     header+="Accept: "+contentType+"\r\nContent-Type: "+contentType+"\r\nContent-Length: "+ToString(body.Len())+"\r\n";
     if(token!=""){header+="Authorization: Bearer "+token+"\r\n";}
-    if(!tcp.WriteUntil(socket,(header+"\r\n").AsBytes(),deadline) || !tcp.WriteUntil(socket,body,deadline)){
-        tcp.Close(socket);return BadPayload("send_failed","HTTP request write failed or timed out");
+    if(!CloudTcp.WriteUntil(socket,(header+"\r\n").AsBytes(),deadline) || !CloudTcp.WriteUntil(socket,body,deadline)){
+        CloudTcp.Close(socket);return BadPayload("send_failed","HTTP request write failed or timed out");
     }
-    const raw=Ptr.Alloc(MAX_HEADER+4+MAX_BODY);
-    if(Ptr.IsNull(raw)){tcp.Close(socket);return BadPayload("receive_failed","Cannot allocate the response buffer");}
+    const raw=Bytes.New(MAX_HEADER+4+MAX_BODY);
     const answer=Receive(socket,raw,deadline,expected);
-    Ptr.Free(raw);tcp.Close(socket);
+    CloudTcp.Close(socket);
     return answer;
 }
 

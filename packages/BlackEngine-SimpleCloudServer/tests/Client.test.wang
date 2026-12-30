@@ -1,19 +1,17 @@
-import "../src/Lib.wang" as cloud;
-import "../src/Tcp.wang" as tcp;
-import os;
+import "../src/Lib.wang" as CloudClient;
+import "../src/Tcp.wang" as CloudTcp;
 @Version("1")
 
-fn RequestText(peer:tcp.Socket)->string{
-    const raw=Ptr.Alloc(8192);
-    const deadline=os.monotonic_ms()+2000;
+fn RequestText(peer:CloudTcp.Socket)->string{
+    const raw=Bytes.New(8192);
+    const deadline=CloudTcp.MonotonicMs()+2000;
     var used:int32=0;
     var target:int32=0;
     while(used<8192){
-        const n=tcp.ReadUntil(peer,Ptr.Add(raw,used),8192-used,deadline);
+        const n=CloudTcp.ReadUntil(peer,raw,used,8192-used,deadline);
         if(n<=0){break;}
         used+=n as int32;
-        const contents=Bytes.New(used);
-        for i in 0..used{contents[i]=Ptr.LoadU8(Ptr.Add(raw,i)) as int32;}
+        const contents=raw.Slice(0,used);
         if(target==0){
             const text=contents.AsString();
             const cut=text.IndexOf("\r\n\r\n") as int32;
@@ -25,16 +23,16 @@ fn RequestText(peer:tcp.Socket)->string{
                 }
             }
         }
-        if(target>0 && used>=target){Ptr.Free(raw);return contents.AsString();}
+        if(target>0 && used>=target){return contents.AsString();}
     }
-    Ptr.Free(raw);return "";
+    return "";
 }
 
 fn Fixture(ready:Channel<int64>,seen:Channel<string>,response:string){
-    const listener=tcp.Listen("127.0.0.1:0",2000);
-    ready.Send(tcp.LocalPort(listener));
-    const peer=tcp.Accept(listener);
-    if(!tcp.Valid(peer)){seen.Send("");tcp.Close(listener);return;}
+    const listener=CloudTcp.Listen("127.0.0.1:0",2000);
+    ready.Send(CloudTcp.LocalPort(listener));
+    const peer=CloudTcp.Accept(listener);
+    if(!CloudTcp.Valid(peer)){seen.Send("");CloudTcp.Close(listener);return;}
     seen.Send(RequestText(peer));
     const data=response.AsBytes();
     // Send a fragment crossing the header boundary and cap each write.
@@ -43,10 +41,10 @@ fn Fixture(ready:Channel<int64>,seen:Channel<string>,response:string){
         var n:int32=4093;
         if(off==0){n=17;}
         const next=Math.Imin(data.Len(),off+n) as int32;
-        if(!tcp.Write(peer,data.Slice(off,next))){break;}
+        if(!CloudTcp.Write(peer,data.Slice(off,next))){break;}
         off=next;
     }
-    tcp.Close(peer);tcp.Close(listener);
+    CloudTcp.Close(peer);CloudTcp.Close(listener);
 }
 
 fn Response(code:int64,body:string)->string{
@@ -59,8 +57,8 @@ fn RejectResponse(response:string,code:string){
     const seen:Channel<string> = Channel.Create(1);
     const server=Task.Launch(Fixture,ready,seen,response);
     const port=ready.Receive();Assert(port>0);
-    const client=cloud.Connect("127.0.0.1",port,"arena","");
-    const result=cloud.Get(client,"hello");
+    const client=CloudClient.Connect("127.0.0.1",port,"arena","");
+    const result=CloudClient.Get(client,"hello");
     server.Join();Assert(seen.Receive()!="");
     Assert(!Json.AsBool(Json.Get(result,"ok")));
     AssertEq(Json.AsI64(Json.Get(result,"status")),0);
@@ -78,8 +76,8 @@ fn CloudRequestAndLargeResponse(){
     const seen:Channel<string> = Channel.Create(1);
     const server=Task.Launch(Fixture,ready,seen,Response(201,Json.Stringify(body)));
     const port=ready.Receive();Assert(port>0);
-    const client=cloud.Connect("localhost",port,"arena","secret-test-bearer");
-    const result=cloud.Put(client,"profile",Json.FromString("青龍"),3);
+    const client=CloudClient.Connect("localhost",port,"arena","secret-test-bearer");
+    const result=CloudClient.Put(client,"profile",Json.FromString("青龍"),3);
     server.Join();
     const request=seen.Receive();const marker=request.IndexOf("\r\n\r\n") as int32;
     Assert(request.StartsWith("POST /v1/request HTTP/1.1\r\nHost: localhost:"));
@@ -112,14 +110,22 @@ fn CarriesServerErrorsAndRecoversFromInvalidEndpoint(){
     const body=r#"{"ok":false,"status":409,"code":"version_conflict","error":"stale"}"#;
     const server=Task.Launch(Fixture,ready,seen,Response(409,body));
     const port=ready.Receive();Assert(port>0);
-    const client=cloud.Connect("127.0.0.1",port,"arena","");
-    const result=cloud.Delete(client,"profile",3);
+    const client=CloudClient.Connect("127.0.0.1",port,"arena","");
+    const result=CloudClient.Delete(client,"profile",3);
     server.Join();
     const request=seen.Receive();
     Assert(!request.Contains("Authorization:") && request.Contains("\"expectedVersion\":3") && request.Contains("kv.delete"));
     AssertEq(Json.AsI64(Json.Get(result,"status")),409);
     AssertEq(Json.AsString(Json.Get(result,"code")),"version_conflict");
-    AssertEq(Json.AsString(Json.Get(cloud.History(client,"profile"),"code")),"connection_failed");
-    const invalid=cloud.Connect("localhost",port,"arena","secret\r\nInjected: test");
-    AssertEq(Json.AsString(Json.Get(cloud.GetVersion(invalid,"profile",1),"code")),"invalid_client");
+    AssertEq(Json.AsString(Json.Get(CloudClient.History(client,"profile"),"code")),"connection_failed");
+    const invalid=CloudClient.Connect("localhost",port,"arena","secret\r\nInjected: test");
+    AssertEq(Json.AsString(Json.Get(CloudClient.GetVersion(invalid,"profile",1),"code")),"invalid_client");
+}
+
+@Test("nonloopback plaintext bearer is refused before any transport")
+fn NoRemotePlaintextBearer(){
+    const remote=CloudClient.Connect("192.0.2.1",443,"arena","synthetic-token");
+    Assert(remote.error.Contains("Bearer credentials require loopback"));
+    const denied=CloudClient.Get(remote,"hello");AssertEq(Json.AsString(Json.Get(denied,"code")),"invalid_client");
+    const noPort=CloudClient.Connect("192.0.2.1",0,"arena","");Assert(noPort.error!="");
 }

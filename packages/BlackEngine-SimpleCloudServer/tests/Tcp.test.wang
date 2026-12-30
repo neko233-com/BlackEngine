@@ -1,50 +1,73 @@
-import "../src/Tcp.wang" as tcp;
-import os;
+import "../src/Tcp.wang" as CloudTcp;
 @Version("1")
 
 @Test("loopback exchanges complete UTF-8 and recovers after peer close")
 fn TcpLoopback(){
-    const listener=tcp.Listen("127.0.0.1:0",500);
-    if(!tcp.Valid(listener)){Panic(listener.error);}
-    const port=tcp.LocalPort(listener);
+    const listener=CloudTcp.Listen("127.0.0.1:0",500);
+    if(!CloudTcp.Valid(listener)){Panic(listener.error);}
+    const port=CloudTcp.LocalPort(listener);
     Assert(port>0);
-    const client=tcp.Connect("localhost:"+ToString(port),500);
-    if(!tcp.Valid(client)){Panic(client.error);}
-    const peer=tcp.Accept(listener);
-    if(!tcp.Valid(peer)){Panic(peer.error);}
+    const client=CloudTcp.Connect("localhost:"+ToString(port),500);
+    if(!CloudTcp.Valid(client)){Panic(client.error);}
+    const peer=CloudTcp.Accept(listener);
+    if(!CloudTcp.Valid(peer)){Panic(peer.error);}
     const transfer="王-𠮷".AsBytes();
-    Assert(tcp.Write(client,transfer));
-    const out=Ptr.Alloc(32);
+    Assert(CloudTcp.Write(client,transfer));
+    const out=Bytes.New(32);
     var got:int64=0;
     while(got<transfer.Len()){
-        const n=tcp.Read(peer,Ptr.Add(out,got),transfer.Len()-got);
+        const n=CloudTcp.Read(peer,out,got,transfer.Len()-got);
         Assert(n>0);got+=n;
     }
-    for i in 0..transfer.Len(){AssertEq(Ptr.LoadU8(Ptr.Add(out,i)),transfer[i]);}
-    tcp.Close(peer);
-    AssertEq(tcp.Read(client,out,32),0);
-    tcp.Close(client);tcp.Close(client);
-    AssertEq(tcp.Read(client,out,32),-1);
-    Ptr.Free(out);
-    tcp.Close(listener);
-    Assert(!tcp.Valid(tcp.Connect("127.0.0.1:"+ToString(port),100)));
+    for i in 0..transfer.Len(){AssertEq(out[i],transfer[i]);}
+    CloudTcp.Close(peer);
+    AssertEq(CloudTcp.Read(client,out,0,32),0);
+    CloudTcp.Close(client);CloudTcp.Close(client);
+    AssertEq(CloudTcp.Read(client,out,0,32),-1);
+    
+    CloudTcp.Close(listener);
+    const refused=CloudTcp.Connect("127.0.0.1:"+ToString(port),100);Assert(!CloudTcp.Valid(refused));Assert(refused.error!="");CloudTcp.Close(refused);CloudTcp.Close(refused);
 }
 
 @Test("listener and socket reads honor deadlines and reject unsafe endpoints")
 fn TcpTimeoutAndValidation(){
-    Assert(!tcp.Valid(tcp.Connect("example.com:443",100)));
-    Assert(!tcp.Valid(tcp.Connect("127.0.0.1:0",100)));
-    Assert(!tcp.Valid(tcp.Connect("-1.0.0.1:1",100)));
-    const listener=tcp.Listen("127.0.0.1:0",35);
-    if(!tcp.Valid(listener)){Panic(listener.error);}
-    const client=tcp.Connect("127.0.0.1:"+ToString(tcp.LocalPort(listener)),100);
-    Assert(tcp.Valid(client));
-    const peer=tcp.Accept(listener);
-    Assert(tcp.Valid(peer));
-    const out=Ptr.Alloc(8);
-    const started=os.monotonic_ms();
-    AssertEq(tcp.Read(peer,out,8),-1);
-    Assert(os.monotonic_ms()-started<500);
-    Assert(!tcp.Valid(tcp.Accept(listener)));
-    Ptr.Free(out);tcp.Close(peer);tcp.Close(client);tcp.Close(listener);
+    Assert(!CloudTcp.Valid(CloudTcp.Connect("example.com:443",100)));
+    Assert(!CloudTcp.Valid(CloudTcp.Connect("127.0.0.1:0",100)));
+    Assert(!CloudTcp.Valid(CloudTcp.Connect("-1.0.0.1:1",100)));
+    const listener=CloudTcp.Listen("127.0.0.1:0",35);
+    if(!CloudTcp.Valid(listener)){Panic(listener.error);}
+    const client=CloudTcp.Connect("127.0.0.1:"+ToString(CloudTcp.LocalPort(listener)),100);
+    Assert(CloudTcp.Valid(client));
+    const peer=CloudTcp.Accept(listener);
+    Assert(CloudTcp.Valid(peer));
+    const out=Bytes.New(8);
+    const started=CloudTcp.MonotonicMs();
+    AssertEq(CloudTcp.Read(peer,out,0,8),-1);
+    Assert(CloudTcp.MonotonicMs()-started<500);
+    Assert(!CloudTcp.Valid(CloudTcp.Accept(listener)));
+    CloudTcp.Close(peer);CloudTcp.Close(client);CloudTcp.Close(listener);
+    // Exact stock pending-handle contract: expiry does not release ownership.
+    // Use a separate synthetic listener so a queued expired peer cannot alter
+    // the ordinary protocol connection above.
+    const pendingListener=CloudTcp.Listen("127.0.0.1:0",500);Assert(CloudTcp.Valid(pendingListener));
+    const pending=Net.TryTcpOpenStart("127.0.0.1:"+ToString(CloudTcp.LocalPort(pendingListener)),1);Assert(pending>0);
+    Time.SleepMs(30);AssertEq(Net.TryTcpOpenFinish(pending),-2);Assert(Result.IsOk(Net.TryClose(pending)));AssertEq(Net.TryTcpOpenFinish(pending),-2);
+    CloudTcp.Close(pendingListener);
+}
+
+@Test("recoverable exact bind conflict and byte window refusal")
+fn TypedBindConflictAndWindow(){
+    const listener=CloudTcp.Listen("127.0.0.1:0",500);Assert(CloudTcp.Valid(listener));const port=CloudTcp.LocalPort(listener);Assert(port>0);
+    const conflict=CloudTcp.Listen("127.0.0.1:"+ToString(port),500);Assert(!CloudTcp.Valid(conflict));Assert(conflict.error!="");
+    const address="127.0.0.1:"+ToString(port);const past=CloudTcp.MonotonicMs();
+    const expiredClient=CloudTcp.ConnectUntil(address,500,past);Assert(!CloudTcp.Valid(expiredClient));CloudTcp.Close(expiredClient);
+    const excessive=CloudTcp.ConnectUntil(address,500,9223372036854775807);Assert(!CloudTcp.Valid(excessive));CloudTcp.Close(excessive);
+    const client=CloudTcp.Connect(address,500);Assert(CloudTcp.Valid(client));const peer=CloudTcp.Accept(listener);Assert(CloudTcp.Valid(peer));
+    const out=Crypto.HexDecodeBytes("aabbccdd");AssertEq(CloudTcp.Read(peer,out,-1,1),-1);AssertEq(CloudTcp.Read(peer,out,2,3),-1);AssertEq(Crypto.HexEncode(out),"aabbccdd");
+    // Reject arbitrary future, expired, and negative deadlines before I/O.
+    const far:int64=9223372036854775807;const expired=CloudTcp.MonotonicMs();
+    Assert(!CloudTcp.WriteUntil(client,b"BAD",far));Assert(!CloudTcp.WriteUntil(client,b"BAD",expired));Assert(!CloudTcp.WriteUntil(client,b"BAD",-1));
+    AssertEq(CloudTcp.ReadUntil(peer,out,1,1,far),-1);AssertEq(CloudTcp.ReadUntil(peer,out,1,1,expired),-1);AssertEq(CloudTcp.ReadUntil(peer,out,1,1,-1),-1);AssertEq(Crypto.HexEncode(out),"aabbccdd");
+    Assert(CloudTcp.Write(client,b"Z"));AssertEq(CloudTcp.Read(peer,out,1,1),1);AssertEq(Crypto.HexEncode(out),"aa5accdd");
+    CloudTcp.Close(peer);CloudTcp.Close(client);CloudTcp.Close(conflict);CloudTcp.Close(listener);
 }
