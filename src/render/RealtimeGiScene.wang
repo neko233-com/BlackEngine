@@ -369,6 +369,8 @@ pub class SceneJournal{
     private TriangleCap:int32;private ReferenceCap:int32;private TotalTriangles:int32;private TotalReferences:int32;
     private Rows:List<SceneIndex>;private Member:List<int32>;private Counts:List<int32>;private Work:List<int64>;
     private PendingSlot:int32;private PendingRev:int64;private Pending:SceneIndex;private Dirty:List<int32>;
+    // Separate bounded batch scratch, never exposed as active source.
+    private BatchCount:int32;private BatchRev:int64;private BatchRows:List<SceneIndex>;private BatchSlots:List<int32>;private BatchMap:List<int32>;private BatchDirty:List<int32>;
     pub fn Ready()->bool{return self.Valid;}
     pub fn Error()->string{return self.Failure;}
     pub fn Revision()->int64{return self.Rev;}
@@ -379,14 +381,14 @@ pub class SceneJournal{
     fn CountAt(row:SceneIndex,i:int32)->int32{if(!row.Ready()){return 0;}return row.TileCount(row.PublishedRevision(),self.Xat(i),self.Yat(i),self.Zat(i));}
     fn WorkAt(row:SceneIndex,i:int32)->int64{if(!row.Ready()){return 0;}return row.TileSamples(row.PublishedRevision(),self.Xat(i),self.Yat(i),self.Zat(i));}
     pub fn InitialPlan(maxTriangles:int32,maxSamples:int64)->JournalPlan{
-        if(!self.Valid||self.PendingSlot>=0||maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return JournalBad("InvalidBudget");}
+        if(!self.Valid||self.PendingSlot>=0||self.BatchCount>0||maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return JournalBad("InvalidBudget");}
         const d:List<int32> = List.New();var t:int32=0;var w:int64=0;
         for i in 0..self.Length(){const n=self.Counts.Get(i);const c=self.Work.Get(i);if(n>maxTriangles-t||c>maxSamples-w){return JournalBad("JournalWorkBudget");}t+=n;w+=c;d.Push(i);}
         var entities:int32=0;for s in 0..self.Cap{if(self.Rows.Get(s).Ready()){entities+=1;}}
         return new JournalPlan{Ok:true,Error:"",Dirty:d,Triangles:t,Samples:w,EntitiesChecked:entities,CopiedScalars:0};
     }
     pub fn PrepareEdit(sc:EngineScene.Scene,slot:int32,expectedRev:int64,nextRev:int64,remove:bool,maxDirty:int32,maxTriangles:int32,maxSamples:int64)->JournalPlan{
-        if(!self.Valid||self.PendingSlot>=0||expectedRev!=self.Rev||nextRev<=expectedRev||slot<0||slot>=self.Cap){return JournalBad("StaleJournalEdit");}
+        if(!self.Valid||self.PendingSlot>=0||self.BatchCount>0||expectedRev!=self.Rev||nextRev<=expectedRev||slot<0||slot>=self.Cap){return JournalBad("StaleJournalEdit");}
         if(maxDirty<0||maxDirty>self.Length()||maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return JournalBad("InvalidBudget");}
         const old=self.Rows.Get(slot);
         if(remove){if(!old.Ready()||sc.entities.Len()!=0||!ValidEnvironment(sc)||sc.ambient!=0.0||sc.light.intensity!=0.0){return JournalBad("InvalidRemove");}}
@@ -415,22 +417,87 @@ pub class SceneJournal{
     }
     fn PlannedTile(tile:int32)->bool{for i in 0..self.Dirty.Len(){if(self.Dirty.Get(i)==tile){return true;}}return false;}
     pub fn BakeTile(v:RealtimeGrid.Volume,tile:int32,pending:bool,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+        var mode:int32=0;if(pending){mode=1;}return self.BakeMode(v,tile,mode,maxTriangles,maxSamples);
+    }
+    pub fn BakeJournalTile(v:RealtimeGrid.Volume,tile:int32,dirty:bool,batch:bool,maxTriangles:int32,maxSamples:int64)->StageReceipt{
+        if(batch){if(!dirty){return StageResult(false,"JournalStageState",v.staticRevision,0,0);}return self.BakeMode(v,tile,2,maxTriangles,maxSamples);}return self.BakeTile(v,tile,dirty,maxTriangles,maxSamples);
+    }
+    fn BatchPlannedTile(tile:int32)->bool{for i in 0..self.BatchDirty.Len(){if(self.BatchDirty.Get(i)==tile){return true;}}return false;}
+    fn BakeMode(v:RealtimeGrid.Volume,tile:int32,mode:int32,maxTriangles:int32,maxSamples:int64)->StageReceipt{
         const prior=v.staticRevision;
-        if(!self.Valid||tile<0||tile>=self.Length()||pending!=(self.PendingSlot>=0)){return StageResult(false,"JournalStageState",prior,0,0);}
-        if(pending&&!self.PlannedTile(tile)){return StageResult(false,"NotDirtyTile",prior,0,0);}
+        if(!self.Valid||tile<0||tile>=self.Length()||(mode==1)!=(self.PendingSlot>=0)||(mode==2)!=(self.BatchCount>0)){return StageResult(false,"JournalStageState",prior,0,0);}
+        if((mode==1&&!self.PlannedTile(tile))||(mode==2&&!self.BatchPlannedTile(tile))){return StageResult(false,"NotDirtyTile",prior,0,0);}
         if(maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples||v.x!=0.0||v.y!=0.0||v.z!=0.0||v.cell!=1.0||v.nx!=8||v.ny!=8||v.nz!=8||!StageShape(v,maxTriangles)){return StageResult(false,"InvalidTileStage",prior,0,0);}
         var t=self.Counts.Get(tile);var work=self.Work.Get(tile);
-        if(pending){const old=self.Rows.Get(self.PendingSlot);t=t-self.CountAt(old,tile)+self.CountAt(self.Pending,tile);work=work-self.WorkAt(old,tile)+self.WorkAt(self.Pending,tile);}
+        if(mode==1){const old=self.Rows.Get(self.PendingSlot);t=t-self.CountAt(old,tile)+self.CountAt(self.Pending,tile);work=work-self.WorkAt(old,tile)+self.WorkAt(self.Pending,tile);}
+        if(mode==2){for i in 0..self.BatchCount{const old=self.Rows.Get(self.BatchSlots.Get(i));const next=self.BatchRows.Get(i);t=t-self.CountAt(old,tile)+self.CountAt(next,tile);work=work-self.WorkAt(old,tile)+self.WorkAt(next,tile);}}
         if(t>maxTriangles||work>maxSamples){return StageResult(false,"JournalWorkBudget",prior,0,0);}
         const x=self.Xat(tile);const y=self.Yat(tile);const z=self.Zat(tile);
         ResetIndexedStage(v);
         // Membership metadata only for absent slots. Existing source triangle
         // geometry is visited only when actually emitted in this dirty tile.
         for slot in 0..self.Cap{
-            if(pending&&slot==self.PendingSlot){if(self.CountAt(self.Pending,tile)>0){self.Pending.EmitTile(v,tile,x,y,z);}}
-            else{if(self.Member.Get(tile*self.Cap+slot)>0){self.Rows.Get(slot).EmitTile(v,tile,x,y,z);}}
+            if(mode==1&&slot==self.PendingSlot){if(self.CountAt(self.Pending,tile)>0){self.Pending.EmitTile(v,tile,x,y,z);}continue;}
+            if(mode==2){const at=self.BatchMap.Get(slot);if(at>=0){const next=self.BatchRows.Get(at);if(self.CountAt(next,tile)>0){next.EmitTile(v,tile,x,y,z);}continue;}}
+            if(self.Member.Get(tile*self.Cap+slot)>0){self.Rows.Get(slot).EmitTile(v,tile,x,y,z);}
         }
         return StageResult(true,"",v.staticRevision,t,work);
+    }
+    // Batch input carries only explicit replacement entities in slot-list
+    // order; removal flags are 0/1 and do not consume a replacement entity.
+    // Validate all slot identities/duplicates before candidate geometry.
+    pub fn PrepareBatch(sc:EngineScene.Scene,slots:List<int32>,remove:List<int32>,expectedRev:int64,nextRev:int64,maxDirty:int32,maxTriangles:int32,maxSamples:int64)->JournalPlan{
+        if(!self.Valid||self.PendingSlot>=0||self.BatchCount>0||expectedRev!=self.Rev||nextRev<=expectedRev){return JournalBad("StaleJournalEdit");}
+        const length=slots.Len();if(length<1||length>16||remove.Len()!=length||maxDirty<0||maxDirty>self.Length()||maxTriangles<1||maxTriangles>MaxStageTriangles||maxSamples<1||maxSamples>MaxStageSamples){return JournalBad("InvalidBudget");}
+        if(!ValidEnvironment(sc)||sc.ambient!=0.0||sc.light.intensity!=0.0){return JournalBad("SeparateLightSnapshotRequired");}
+        var totalT=self.TotalTriangles;var totalR=self.TotalReferences;var source:int32=0;
+        for i in 0..length{
+            const slot=slots.Get(i);const flag=remove.Get(i);if(slot<0||slot>=self.Cap||flag<0||flag>1){return JournalBad("InvalidEntitySlot");}
+            for j in 0..i{if(slots.Get(j)==slot){return JournalBad("DuplicateEntitySlot");}}
+            const old=self.Rows.Get(slot);if(flag==1){if(!old.Ready()){return JournalBad("InvalidRemove");}}
+            else{if(source>=sc.entities.Len()||sc.entities.Get(source).id!=(slot as int64)+1){return JournalBad("InvalidEntitySlot");}source+=1;}
+            totalT-=old.TriangleCount();totalR-=old.ReferenceCount();
+        }
+        if(source!=sc.entities.Len()){return JournalBad("InvalidEntitySlot");}
+        // Candidate source rows detached. Aggregate remaining bounds checked
+        // before each extraction, allowing a removal to fund an insertion.
+        const nextRows:List<SceneIndex> = List.New();source=0;var copies:int32=0;
+        for i in 0..length{
+            if(remove.Get(i)==1){nextRows.Push(EmptyIndex());continue;}
+            if(totalT>=self.TriangleCap){return JournalBad("JournalCapacity");}
+            const next=BuildIndexRange(sc,source,source+1,nextRev,self.X,self.Y,self.Z,self.Side,self.Side,self.Side,Math.Imin(self.TriangleCap-totalT,1024) as int32,Math.Imin(self.ReferenceCap-totalR,8192) as int32);
+            if(!next.Ready()){return JournalBad(next.Error());}totalT+=next.TriangleCount();totalR+=next.ReferenceCount();copies+=2*next.EncodedScalarCount();source+=1;nextRows.Push(next);
+        }
+        const dirty:List<int32> = List.New();var refs:int32=0;var samples:int64=0;
+        for tile in 0..self.Length(){var changed=false;var t=self.Counts.Get(tile);var work=self.Work.Get(tile);
+            for i in 0..length{const old=self.Rows.Get(slots.Get(i));const next=nextRows.Get(i);const a=self.CountAt(old,tile);const b=self.CountAt(next,tile);
+                t=t-a+b;work=work-self.WorkAt(old,tile)+self.WorkAt(next,tile);
+                if(a==0&&b==0){continue;}
+                if(old.Ready()&&next.Ready()&&next.SameTile(old,next.PublishedRevision(),old.PublishedRevision(),self.Xat(tile),self.Yat(tile),self.Zat(tile))){continue;}
+                changed=true;
+            }
+            if(changed){if(dirty.Len()>=maxDirty){return JournalBad("DirtyBudget");}if(t>maxTriangles-refs||work>maxSamples-samples){return JournalBad("JournalWorkBudget");}dirty.Push(tile);refs+=t;samples+=work;}
+        }
+        const receipt:List<int32> = List.New();for i in 0..dirty.Len(){receipt.Push(dirty.Get(i));}
+        // No active row or cache has changed. Copy only the explicitly
+        // edited immutable candidate rows into fixed private batch scratch.
+        for i in 0..length{const slot=slots.Get(i);self.BatchRows.Get(i).CopyFrom(nextRows.Get(i));self.BatchSlots.Set(i,slot);self.BatchMap.Set(slot,i);}
+        self.BatchCount=length;self.BatchRev=nextRev;self.BatchDirty=dirty;
+        return new JournalPlan{Ok:true,Error:"",Dirty:receipt,Triangles:refs,Samples:samples,EntitiesChecked:source,CopiedScalars:copies};
+    }
+    pub fn AbortBatch()->bool{
+        if(self.BatchCount<=0){return false;}for i in 0..self.BatchCount{self.BatchMap.Set(self.BatchSlots.Get(i),-1);self.BatchRows.Get(i).ResetRow();self.BatchSlots.Set(i,-1);}
+        self.BatchCount=0;self.BatchRev=0;self.BatchDirty.Clear();return true;
+    }
+    pub fn CommitBatch()->bool{
+        if(self.BatchCount<=0){return false;}
+        // Every slot is unique and every aggregate preflight approved;
+        // no fallible caller input or second cache transaction here.
+        for j in 0..self.BatchCount{const slot=self.BatchSlots.Get(j);const old=self.Rows.Get(slot);const next=self.BatchRows.Get(j);
+            for i in 0..self.Length(){const a=self.CountAt(old,i);const b=self.CountAt(next,i);self.Counts.Set(i,self.Counts.Get(i)-a+b);self.Work.Set(i,self.Work.Get(i)-self.WorkAt(old,i)+self.WorkAt(next,i));self.Member.Set(i*self.Cap+slot,b);}
+            self.TotalTriangles=self.TotalTriangles-old.TriangleCount()+next.TriangleCount();self.TotalReferences=self.TotalReferences-old.ReferenceCount()+next.ReferenceCount();self.Rows.Get(slot).CopyFrom(next);
+        }
+        self.Rev=self.BatchRev;return self.AbortBatch();
     }
     pub fn AbortEdit()->bool{if(self.PendingSlot<0){return false;}self.PendingSlot= -1;self.PendingRev=0;self.Pending.ResetRow();self.Dirty.Clear();return true;}
     pub fn CommitEdit()->bool{
@@ -441,7 +508,7 @@ pub class SceneJournal{
         self.Rows.Get(slot).CopyFrom(self.Pending);self.Rev=self.PendingRev;return self.AbortEdit();
     }
 }
-fn JournalEmpty(e:string)->SceneJournal{return new SceneJournal{Valid:false,Failure:e,Rev:0,X:0,Y:0,Z:0,Side:0,Cap:0,TriangleCap:0,ReferenceCap:0,TotalTriangles:0,TotalReferences:0,Rows:List.New(),Member:List.New(),Counts:List.New(),Work:List.New(),PendingSlot: -1,PendingRev:0,Pending:EmptyIndex(),Dirty:List.New()};}
+fn JournalEmpty(e:string)->SceneJournal{return new SceneJournal{Valid:false,Failure:e,Rev:0,X:0,Y:0,Z:0,Side:0,Cap:0,TriangleCap:0,ReferenceCap:0,TotalTriangles:0,TotalReferences:0,Rows:List.New(),Member:List.New(),Counts:List.New(),Work:List.New(),PendingSlot: -1,PendingRev:0,Pending:EmptyIndex(),Dirty:List.New(),BatchCount:0,BatchRev:0,BatchRows:List.New(),BatchSlots:List.New(),BatchMap:List.New(),BatchDirty:List.New()};}
 pub fn EmptyJournal()->SceneJournal{return JournalEmpty("UninitializedJournal");}
 pub fn BuildJournal(sc:EngineScene.Scene,revision:int64,x:int64,y:int64,z:int64,side:int32,slots:int32,maxTriangles:int32,maxReferences:int32)->SceneJournal{
     if(revision<=0||!IndexAnchor(x)||!IndexAnchor(y)||!IndexAnchor(z)||side<2||side>4||slots<1||slots>MaxJournalSlots||sc.entities.Len()>slots||maxTriangles<1||maxTriangles>MaxStageTriangles||maxReferences<0||maxReferences>MaxIndexReferences){return JournalEmpty("JournalLimit");}
@@ -459,5 +526,6 @@ pub fn BuildJournal(sc:EngineScene.Scene,revision:int64,x:int64,y:int64,z:int64,
         for i in 0..n{const xx=x+((i%side) as int64);const yy=y+(((i/side)%side) as int64);const zz=z+((i/(side*side)) as int64);const c=row.TileCount(revision,xx,yy,zz);const w=row.TileSamples(revision,xx,yy,zz);members.Set(i*slots+slot,c);counts.Set(i,counts.Get(i)+c);work.Set(i,work.Get(i)+w);}
         rows.Push(row);
     }
-    return new SceneJournal{Valid:true,Failure:"",Rev:revision,X:x,Y:y,Z:z,Side:side,Cap:slots,TriangleCap:maxTriangles,ReferenceCap:maxReferences,TotalTriangles:totalT,TotalReferences:totalR,Rows:rows,Member:members,Counts:counts,Work:work,PendingSlot: -1,PendingRev:0,Pending:EmptyIndex(),Dirty:List.New()};
+    const batchRows:List<SceneIndex> = List.New();const batchSlots:List<int32> = List.New();const batchMap:List<int32> = List.New();for i in 0..16{batchRows.Push(EmptyIndex());batchSlots.Push(-1);}for i in 0..slots{batchMap.Push(-1);}
+    return new SceneJournal{Valid:true,Failure:"",Rev:revision,X:x,Y:y,Z:z,Side:side,Cap:slots,TriangleCap:maxTriangles,ReferenceCap:maxReferences,TotalTriangles:totalT,TotalReferences:totalR,Rows:rows,Member:members,Counts:counts,Work:work,PendingSlot: -1,PendingRev:0,Pending:EmptyIndex(),Dirty:List.New(),BatchCount:0,BatchRev:0,BatchRows:batchRows,BatchSlots:batchSlots,BatchMap:batchMap,BatchDirty:List.New()};
 }
