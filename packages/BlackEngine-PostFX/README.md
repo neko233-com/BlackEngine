@@ -61,3 +61,16 @@ try {
 macOS Apple M4 早期 CPU 参考验收通过 VM 与 native 各 5 项，覆盖历史状态、空间边缘、关闭、位移方向、邻域限制、逐点深度拒绝和无效采样。独立边缘测试另通过 VM 和 native 各 2 项。
 
 在 [Tidal Garden](../../examples/TidalGarden/README.md) 的 1920×1080 离屏运行中，实际编译并执行 `Fragment()`，用校准块对照 CPU 的运动、深度拒绝、切镜头与空间滤波结果。色调映射前红、蓝通道分别读回 1.5 和 2.5。相同历史条件下关闭运动场的速度和上一姿态深度后，366406 个像素发生变化。重置历史后与原结果相比，781342 个像素发生变化。尚未验证持续帧时间和物理显示输出。
+
+## Wang 1.0.11 scoped renderer qualification
+
+Actual official Wang 1.0.11 Apple ARM64, `CWANG=0`, empty PATH. Compiler SHA256
+`da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`.
+Canonical semantic import-only migration; tests retain their original assertions.
+Strict ownership checks zero diagnostics on all admitted graphs. `PostFX, EdgeAA`:
+Source VM 9/9, WBC 9/9, native 9/9; no failures, skips or unsupported cases.
+CPU reference effects/history and shader-source text only; no actual GPU execution or frame-time claim. Earlier receipts above are historical, not current full renderer qualification.
+
+WBC raw receipt SHA256:
+- `PostFX-EdgeAA.wbc.json`: `ccb6e4807766e0787438de6957690fc9aece89474e67dea0a5ad5a591191af8a`
+- `PostFX-PostFX.wbc.json`: `a606f951a0cb1954da3fa943c3d6097e7f457250c7760d98a433d81a846a9515`

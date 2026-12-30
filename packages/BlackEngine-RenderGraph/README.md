@@ -61,3 +61,16 @@ try {
 ```
 
 macOS M4，Wang Release `DDB5D058…E77829F`。四个文件严格所有权检查通过。VM 和 native 各通过 13 项，调度 3、执行 5、颜色附件 3、最终表面 2。附件用例显式检查后端缺失。真实 OpenGL 绘制和资源计数来自另一次 Tidal Garden 离屏验收。
+
+## Wang 1.0.11 scoped renderer qualification
+
+Actual official Wang 1.0.11 Apple ARM64, `CWANG=0`, empty PATH. Compiler SHA256
+`da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`.
+Canonical semantic import-only migration; tests retain their original assertions.
+Strict ownership checks zero diagnostics on all admitted graphs. `Schedule, Execute`:
+Source VM 8/8, WBC 8/8, native 8/8; no failures, skips or unsupported cases.
+Headless pass scheduling and execution only; BackBuffer/Presentation raw GL and visible window execution remain outside this gate. Earlier receipts above are historical, not current full renderer qualification.
+
+WBC raw receipt SHA256:
+- `RenderGraph-Execute.wbc.json`: `66657cd07a2f1112e5522b0e3d8924cb6f6d0736152738dd70d7625135185235`
+- `RenderGraph-Schedule.wbc.json`: `ef693cbe616a5d7d45a2b2b1fa4141047456c001a6f8c5e4f933c3dd0ffc42d7`

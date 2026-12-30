@@ -155,3 +155,17 @@ try {
 ```
 
 十一个测试覆盖：三目标确定性输出、拓扑顺序与死节点裁剪、全部节点类型、重复键/坏引用/环/越界拒绝、事务编辑、301 节点链与 65535 节点 ID / 4097 节点拒绝、PBR 节点与 CPU 预览、编辑布局文档往返与拒绝、以及 PBR 顶点/G-buffer 图 3 项。VM 与 native 各 14/14。严格所有权检查为 3 个模块、95 个函数、17 个结构体，0 条诊断；`package-graph` 含内嵌 `jsonwire` 与 `utf8`，无诊断。真实 GPU 编译是一次独立的本机验收，不包含在无窗口脚本里；未在 Windows、Linux 或其他 GPU 上复跑。
+
+## Wang 1.0.11 scoped renderer qualification
+
+Actual official Wang 1.0.11 Apple ARM64, `CWANG=0`, empty PATH. Compiler SHA256
+`da1e03b7ec26f5a51114ba8cb23aaad987791f16a361fcdc2c4cd2a0422f9f9b`.
+Canonical semantic import-only migration; tests retain their original assertions.
+Strict ownership checks zero diagnostics on all admitted graphs. `ShaderGraph, PbrGraph, ShaderGraphEditor`:
+Source VM 11/11, WBC 11/11, native 11/11; no failures, skips or unsupported cases.
+Headless shader graph, PBR lowering, document and CPU preview only. CLI Main/Pbr/Preview pass strict source check only; GuiEditor linked engine Image graph and actual GPU shader execution remain outside this gate. Earlier receipts above are historical, not current full renderer qualification.
+
+WBC raw receipt SHA256:
+- `ShaderGraph-PbrGraph.wbc.json`: `0a3c2f6bb255f7e1514ed05e20f9329c6140d47a310e25594f17cdde4346d757`
+- `ShaderGraph-ShaderGraph.wbc.json`: `f2cd8aeff099ff98099571938ca92c9801d979840025949066f8523848addfce`
+- `ShaderGraph-ShaderGraphEditor.wbc.json`: `cb058e4b5761018d5463a54a373b5ab1913b050d7327b156aaa88007aea1d53c`
