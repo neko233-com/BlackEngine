@@ -82,3 +82,20 @@ Invoke-BeProcess $w @('test',$shape,'--strict','--native','-j','1') 60
 采集包含一次同步 PNG 编码，不能据此测帧率。CRC 记录单次动画取样。AppKit 读回一个工作区、无边框、浮动级别 3、非不透明窗口和 `ignoresMouseEvents` 开关两种值。CGLSetParameter 返回 0，CGLGetParameter 返回 10005（无有效 drawable），另在层托管视图上核验 CALayer 的 opaque 为 false。最终桌面合成、真实点击穿透、实体拖拽与双屏热拔未验证。
 
 追加的轮廓入口在 macOS 只运行无窗验收。测试与 demo 共用当前锁，demo 22 模块通过所有权检查。[窗口形状用例](tests/WindowShape.test.wang) 在 VM 与 native 各通过 3 项。原生 `--status` 和 `--smoke` 均成功，后者核对已知区间的 RGNDATA、XRectangle 字段顺序，以及待机、挥手、行走三种姿态，最多 540 个矩形。此批未打开任何窗口，未验证 Win32 或 X11 实际调用、窗口管理器行为、渲染结果和输入。
+
+## 当前 Wang1.0.11 纯模型验收 / Current pure model scope
+
+官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0。根包 `src/DesktopPet.wang` 是无依赖的逻辑工作区/位移/时钟/缩放/状态模型；`src/WindowShape.wang` 计算调用者提供的合成轮廓与指针坐标数据，不连接真实桌面。只对这两个纯模型及原5+3用例进行验证。AppKit、Win32、X11 原适配器、旧 GUI demo/旧锁未迁移、未运行，以上早期窗口案例仅作历史记录。
+
+实际 Mac ARM64 官方严格检查：核心25函数/1模块、形状39/2，零诊断；原8用例各通过 Source/WBC/native（24次实际执行，无跳过/失败/不支持）。仅四次官方语义导入重命名34区间；第三次预览因链接图中已存在 DesktopPet 标识符被 E_REFACTOR_NAME 拒绝（保留原始凭证），后续改用本地 PetModel/WindowShape 精确别名并全部成功。Manifest 恢复原字节，其余源码、注释/字符串和原断言保持不变。实际凭证 `bc347890139072dcd5ec92e7f20303a018ba621ed8857448be03b50f736aaeda`。独立命名核心安装尚待验证。无真实桌面、窗口、截图、设备、GUI/渲染或外部宠物操作。
+
+Current exact official Wang1.0.11 CPU-only model qualification covers existing core5 and WindowShape3 cases, each Source/WBC/native. Strict core25/1 and shape39/2 zero. Only official semantic import aliases changed; exact initial name collision retained, then unique local alias accepted. Linked historical provider/demo graph remains held, not a claim of actual desktop capture, window, pet, physical input or renderer support.
+
+```bash
+# From packages/DesktopPetFramework, exact official Wang1.0.11
+wang check . --ownership --json
+wang check src/WindowShape.wang --ownership --json
+wang test tests/DesktopPet.test.wang --strict -j1 --result-json
+wang test tests/WindowShape.test.wang --strict -j1 --result-json
+# For each test file, select --wbc --result-json or --native as needed.
+```
