@@ -1,85 +1,48 @@
-#requires -Version 7.5
-# Headless gate for the optional BlackEngine-DialogueManager framework package.
+#requires -Version 7.7
+# Strict headless gates for the independent core and optional StoryBridge package.
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot '../scripts/guard.ps1')
-
 $wang = Get-Wang
+if ((@(Invoke-BeProcess $wang @('--version') -TimeoutSeconds 30) -join "`n").Trim() -cne 'wang 1.0.11') { throw 'Expected Wang 1.0.11' }
 $pkg = (Resolve-Path (Join-Path $PSScriptRoot '../packages/BlackEngine-DialogueManager')).Path
-$pkgMarker = $pkg.Replace('\', '/') + '/'
-$files = @('src/Lib.wang', 'src/StoryBridge.wang', 'tests/Lib.test.wang', 'tests/StoryBridge.test.wang')
-$ownedViolations = 0
-$upstreamViolations = 0
-
-foreach ($rel in $files) {
-    $path = Join-Path $pkg $rel
-    if ($rel -eq 'src/Lib.wang' -or $rel -eq 'tests/Lib.test.wang') {
-        # Dependency-free modules must pass strict ownership with a clean exit.
-        $null = @(Invoke-BeProcess $wang @('check', '--ownership', $path) -TimeoutSeconds 120)
-        continue
+$summary = [ordered]@{ package='BlackEngine-DialogueManager'; core=$null; bridge=$null; ok=$false }
+$beforeCwang = $env:CWANG
+try {
+    $env:CWANG = '0'
+    foreach ($gate in @(
+        @{ id='core'; root=$pkg; test='tests/Lib.test.wang'; count=11 },
+        @{ id='bridge'; root=(Join-Path $pkg 'bridge'); test='tests/StoryBridge.test.wang'; count=4 }
+    )) {
+        Push-Location -LiteralPath $gate.root
+        try {
+            $lock = $null
+            if ($gate.id -eq 'bridge') {
+                $lock = (Get-FileHash -Algorithm SHA256 -LiteralPath 'wang.lock').Hash.ToLowerInvariant()
+                if ($lock -cne '8d945a4f6944b16f3bb29d798bffc46281fb8c58178e093daa08b125bb5f8db7') { throw 'Unexpected bridge lock' }
+                $null = @(Invoke-BeProcess $wang @('get','.') -TimeoutSeconds 120)
+                if ((Get-FileHash -Algorithm SHA256 -LiteralPath 'wang.lock').Hash.ToLowerInvariant() -cne $lock) { throw 'Bridge lock changed' }
+            }
+            $strict = ((@(Invoke-BeProcess $wang @('check','.','--ownership','--json') -TimeoutSeconds 120) -join "`n") | ConvertFrom-Json)
+            if (!$strict.ok -or $strict.ownership -cne 'strict' -or $null -eq $strict.diagnostics -or $strict.diagnostics.Count -ne 0) { throw "Strict ownership refused: $($gate.id)" }
+            $result = [ordered]@{ strict=$strict; source=$null; wbc=$null; native=$null }
+            foreach ($mode in @('source','wbc')) {
+                $argsList = @('test',$gate.test,'--strict','-j1','--result-json')
+                if ($mode -eq 'wbc') { $argsList += '--wbc' }
+                $r = ((@(Invoke-BeProcess $wang $argsList -TimeoutSeconds 180) -join "`n") | ConvertFrom-Json)
+                $c = $r.counts
+                foreach ($key in @('failed','skipped','unsupported','files','passed','total')) {
+                    if ($null -eq $c.PSObject.Properties[$key]) { throw "Missing $mode count $key" }
+                }
+                if ($c.failed -ne 0 -or $c.skipped -ne 0 -or $c.unsupported -ne 0 -or $c.files -ne 1 -or $c.passed -ne $gate.count -or $c.total -ne $gate.count) { throw "$mode scope mismatch: $($gate.id)" }
+                $result[$mode] = $c
+            }
+            $native = (@(Invoke-BeProcess $wang @('test',$gate.test,'--strict','-j1','--native') -TimeoutSeconds 300) -join "`n").Trim()
+            if ($native -cne "native: $($gate.count) passed, 0 failed, 0 unsupported, 1 file(s)") { throw "Native scope mismatch: $($gate.id)" }
+            $result.native = $native
+            if ($lock -and (Get-FileHash -Algorithm SHA256 -LiteralPath 'wang.lock').Hash.ToLowerInvariant() -cne $lock) { throw 'Bridge lock changed' }
+            $summary[$gate.id] = $result
+        } finally { Pop-Location }
     }
-    # Bridge modules import upstream packages that still carry ownership violations.
-    # Gate on zero diagnostics in our own files and record upstream separately.
-    $raw = @(& $wang check --ownership --error-format json $path 2>&1)
-    foreach ($line in $raw) {
-        $text = if ($line -is [string]) { $line } else { [string]$line }
-        if (!$text.StartsWith('{"code"')) { continue }
-        $diag = $text | ConvertFrom-Json
-        if ($diag.severity -ne 'error') { continue }
-        $file = [string]$diag.file
-        if ($file.Replace('\', '/').Contains($pkgMarker)) {
-            $ownedViolations += 1
-            [Console]::Error.WriteLine("OWNED_OWNERSHIP: $($file):$($diag.line): $($diag.message)")
-        } else {
-            $upstreamViolations += 1
-        }
-    }
-}
-if ($ownedViolations -ne 0) { throw "Owned ownership violations: $ownedViolations" }
-
-$vmPassed = 0
-$vmSkipped = 0
-$vmFailed = 0
-$vmTotal = 0
-$vmExpected = @{ 'tests/Lib.test.wang' = 11; 'tests/StoryBridge.test.wang' = 4 }
-$nativePassed = 0
-$nativeFailed = 0
-$nativeUnsupported = 0
-$nativeFiles = 0
-
-foreach ($rel in @('tests/Lib.test.wang', 'tests/StoryBridge.test.wang')) {
-    $path = Join-Path $pkg $rel
-    $vmLines = @(Invoke-BeProcess $wang @('test', $path) -TimeoutSeconds 180)
-    $vmLine = ($vmLines | Where-Object { $_ -match '^result: (\d+) passed, (\d+) skipped, (\d+) failed, (\d+) total$' } | Select-Object -Last 1)
-    if (!$vmLine) { throw "Missing VM summary for $rel" }
-    $m = [regex]::Match($vmLine, '^result: (\d+) passed, (\d+) skipped, (\d+) failed, (\d+) total$')
-    $p = [int]$m.Groups[1].Value
-    $s = [int]$m.Groups[2].Value
-    $f = [int]$m.Groups[3].Value
-    $t = [int]$m.Groups[4].Value
-    if ($f -ne 0 -or $p -ne $vmExpected[$rel] -or $t -ne $p + $s + $f) {
-        throw "VM test mismatch for $rel`: $vmLine"
-    }
-    $vmPassed += $p; $vmSkipped += $s; $vmFailed += $f; $vmTotal += $t
-
-    $nativeLines = @(Invoke-BeProcess $wang @('test', '--native', $path) -TimeoutSeconds 300)
-    $nativeLine = ($nativeLines | Where-Object { $_ -match '^native: (\d+) passed, (\d+) failed, (\d+) unsupported, (\d+) file\(s\)$' } | Select-Object -Last 1)
-    if (!$nativeLine) { throw "Missing native summary for $rel" }
-    $n = [regex]::Match($nativeLine, '^native: (\d+) passed, (\d+) failed, (\d+) unsupported, (\d+) file\(s\)$')
-    $np = [int]$n.Groups[1].Value
-    $nf = [int]$n.Groups[2].Value
-    $nu = [int]$n.Groups[3].Value
-    $nk = [int]$n.Groups[4].Value
-    if ($nf -ne 0 -or $nu -ne 0 -or $np -ne $vmExpected[$rel] -or $nk -ne 1) {
-        throw "Native test mismatch for $rel`: $nativeLine"
-    }
-    $nativePassed += $np; $nativeFailed += $nf; $nativeUnsupported += $nu; $nativeFiles += $nk
-}
-
-$summary = [ordered]@{
-    package = 'BlackEngine-DialogueManager'
-    ownership = [ordered]@{ files = $files.Count; ownedViolations = $ownedViolations; upstreamViolations = $upstreamViolations }
-    vm = [ordered]@{ passed = $vmPassed; skipped = $vmSkipped; failed = $vmFailed; total = $vmTotal }
-    native = [ordered]@{ passed = $nativePassed; failed = $nativeFailed; unsupported = $nativeUnsupported; files = $nativeFiles }
-    ok = $true
-}
-ConvertTo-Json -Compress -Depth 4 -InputObject $summary
+    $summary.ok = $true
+    ConvertTo-Json -Compress -Depth 8 -InputObject $summary
+} finally { $env:CWANG = $beforeCwang }

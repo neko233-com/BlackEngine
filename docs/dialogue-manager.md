@@ -7,11 +7,11 @@
 | Layer | Contains | Does not contain |
 |---|---|---|
 | `src/Lib.wang` | `blackengine.dialogue/1` parser/encoder, validation, `Manager` state machine, events, commands, snapshots | Any git/path dependency, engine core imports, template wiring |
-| `src/StoryBridge.wang` | Relative imports of `../../blackengine-story/src/Lib.wang`, `../../blackengine-dialog/src/Lib.wang`, `Lib.wang`; `FromStoryMarkdown`, `StartStory`, `ToDialogBox` | Imported by `Lib.wang` or engine builds |
-| `tests/*.test.wang` | VM and native headless tests | Runtime assets in games |
+| `bridge/src/StoryBridge.wang` | Independent optional named package; exact Core, Story and Dialog dependencies; `FromStoryMarkdown`, `StartStory`, `ToDialogBox` | Imported by `Lib.wang` or engine builds |
+| `tests/Lib.test.wang`, `bridge/tests/StoryBridge.test.wang` | Separate Source/WBC/native headless tests | Runtime assets in games |
 | `wang.toml` | `name = "BlackEngine-DialogueManager"`, `version = "0.1.0"`, `entry = "src/Lib.wang"`, empty `[dependencies]` | Any dependency pin |
 
-A game opts in through its own `wang.toml` dependency; the package is never a transitive dependency of `src/wang.toml`, `templates/sources/*`, or player exports. StoryBridge is opt-in by importing `StoryBridge.wang` directly; games that do not use Story233 or `blackengine-dialog` can compile `Lib.wang` alone.
+A game opts in through its own `wang.toml` dependency; the package is never a transitive dependency of `src/wang.toml`, `templates/sources/*`, or player exports. StoryBridge is opt-in via the independent [bridge package](../packages/BlackEngine-DialogueManager/bridge/README.md) with exact official v3 lock. Games that do not use Story233 or `blackengine-dialog` compile the dependency-free core alone.
 
 ## Host loop
 
@@ -41,4 +41,4 @@ Event order for a choice: `line_start` (on entry), `typing_complete`, then on ch
 pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
 ```
 
-Prints one-line JSON with ownership diagnostics (owned vs upstream), VM counts, and native counts. Upstream `blackengine-story` and `blackengine-dialog` currently report ownership violations when imported; the gate requires zero diagnostics in `packages/BlackEngine-DialogueManager/**` and records upstream counts separately.
+Requires exact Wang1.0.11 and the already-installed bridge graph; emits one JSON summary of strict zero-diagnostic checks and exact Source/WBC/native counts for core11 and bridge4 separately. No upstream ownership waiver. Prior core and bridge candidate actual are distinct: [run52857372553](https://github.com/neko233-com/BlackEngine/actions/runs/52857372553) strict212/4 and original4×3 on exact named dependency graph. The dispatcher itself is not a new full executed regression claim; independent named bridge install is pending.

@@ -14,7 +14,7 @@ BlackEngine 可选对话表现与剧情分支框架，纯 Wang、零依赖、确
 - 基于 `vars` 的本地化说话人别名（`speaker.<key>` 的 `en=...|zh=...` 或 `speaker.<key>.<locale>`）。
 - 类型化事件队列（`line_start`、`typing_complete`、`choice`、`action`、`end`）与动作命令队列。
 - JSON `Snapshot` / `Restore` 存档对接。
-- 可选 `src/StoryBridge.wang`：Story233 Markdown 转剧本，以及转已有 `blackengine-dialog` 的 `Box`。
+- 可选独立 [bridge 子包](bridge/README.md)：Story233 Markdown 转剧本，以及转已有 `blackengine-dialog` 的 `Box`。
 
 ## 游戏工程可选依赖
 
@@ -98,11 +98,11 @@ pub fn Example(scriptText: string) {
 
 状态常量：`STATE_IDLE`、`STATE_TYPING`、`STATE_WAIT`、`STATE_CHOICE`、`STATE_ENDED`。状态查询：`State`、`IsActive`、`IsTyping`、`IsWaiting`、`IsChoosing`、`IsEnded`、`LastError`。数据接口：`SetVar`、`GetVar`、`SetFlag`、`GetFlag`、`HasSeen`、`RecordSeen`、`EvalCondition`、`SetAuto`、`SetAutoDelay`、`SetSpeed`、`SetLocale`。剧本入口：`ParseScript`、`EncodeScript`、`Validate`、`LoadScript`。
 
-可选桥接（`src/StoryBridge.wang`，不被 `Lib.wang` 导入）：`FromStoryMarkdown`、`StartStory`、`ToDialogBox`。
+可选独立桥接（`bridge/src/StoryBridge.wang`，不被 `Lib.wang` 导入）：`FromStoryMarkdown`、`StartStory`、`ToDialogBox`。
 
 ## 验证
 
-历史链接用例脚本（不是当前 Wang1.0.11 验收命令）：
+当前严格的组合验证入口（需先安装桥接的准确依赖）：
 
 ```powershell
 pwsh -NoProfile -File ./tools/test-dialogue-manager.ps1
@@ -114,6 +114,6 @@ Wang Release `D8DD0DF14D20` 的增量复验中，快照恢复和已结束状态�
 
 ## 当前 Wang1.0.11 纯核心源码验证
 
-官方 Wang1.0.11 CWANG=0，Mac ARM64，strict100/1 无诊断，`Lib.test.wang` 原有11用例分别通过 Source/WBC/native。官方语义导入迁移仅将核心测试 `dm`→`DialogueManager`（173 个准确区间，检查164调用与172限定引用）；业务源码、原用例、字面量/注释和资源不变。实际凭证 `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`。独立分支命名安装 Lib 实际通过 [run52852111779](https://github.com/neko233-com/BlackEngine/actions/runs/52852111779)，strict102/2 无诊断及代表性 Source marker，单个 v3 安装源锁05d7c2e9，凭证 `f2047ee0e99bb820c93ce39049cb603ed6e83eb83667eb16fd1ccbe8ff82c5f8`。[稳定 core-only 源码0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/dialogue-manager-core-v0.1.0) 指向同一已验证源码51db1381，不代表单独 tag 安装重复执行。`StoryBridge.wang` 及四个链接测试未改动、未运行，需独立准确的 Dialog/Story 依赖图；上述旧本地路径与桥接记录仅历史证据。不代表 GUI、渲染器、设备或桥接验收。
+官方 Wang1.0.11 CWANG=0，Mac ARM64，strict100/1 无诊断，`Lib.test.wang` 原有11用例分别通过 Source/WBC/native。官方语义导入迁移仅将核心测试 `dm`→`DialogueManager`（173 个准确区间，检查164调用与172限定引用）；业务源码、原用例、字面量/注释和资源不变。实际凭证 `e23e9e4895ecc2990d363de343a70b634a32e0512f549bcc4ac7bd5932c5ec3a`。独立分支命名安装 Lib 实际通过 [run52852111779](https://github.com/neko233-com/BlackEngine/actions/runs/52852111779)，strict102/2 无诊断及代表性 Source marker，单个 v3 安装源锁05d7c2e9，凭证 `f2047ee0e99bb820c93ce39049cb603ed6e83eb83667eb16fd1ccbe8ff82c5f8`。[稳定 core-only 源码0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/dialogue-manager-core-v0.1.0) 指向同一已验证源码51db1381，不代表单独 tag 安装重复执行。原桥接与四个原用例的唯一当前源码迁移至独立 [bridge/](bridge/README.md)。仅改导入声明与限定别名的候选，在官方 Core/Story/Dialog/WangJson 准确锁定图中通过原4用例各 Source/WBC/native 与 strict212/4：[run52857372553](https://github.com/neko233-com/BlackEngine/actions/runs/52857372553)。尚待独立命名安装验证；旧链接记录仍仅历史证据。不代表 GUI、渲染器或设备验收。
 
-当前仅核心验证命令（包根目录）：`wang check . --ownership --json`；`wang test tests/Lib.test.wang --strict -j1 --result-json`，按需单独使用 `--wbc` 或 `--native`；不运行链接用例。
+当前仅核心验证命令（包根目录）：`wang check . --ownership --json`；`wang test tests/Lib.test.wang --strict -j1 --result-json`，按需单独使用 `--wbc` 或 `--native`；桥接独立用例及锁见 [bridge/](bridge/README.md)。

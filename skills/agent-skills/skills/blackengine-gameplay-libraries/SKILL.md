@@ -27,7 +27,7 @@ metadata:
 | 状态机 | `blackengine-fsm` / `BlackEngine-FSM` | 扁平迁移表、优先级、守卫、超时迁移、预分配事件队列、生命周期监听 | `README.md` |
 | 补间 | `packages/blackengine-tween`、`src/animation/Tween.wang`、`BlackEngine-Tween` | 22 种缓动、delay/loop/pingpong、多段链、确定性；`EaseValue` 纯采样零分配 | `docs/tween.md` |
 | 对话 | `blackengine-dialog` / `BlackEngine-Dialog` | 打字机、自动推进、条件选项、历史回放、变量条件、事件队列 | `README.md` |
-| 对话管理框架 | `packages/BlackEngine-DialogueManager` | `blackengine.dialogue/1`、条件选项、flags/seen、本地化说话人、快照、Story/Dialog 桥接 | `docs/dialogue-manager.md` |
+| 对话管理框架 | `packages/BlackEngine-DialogueManager`；独立可选 `packages/BlackEngine-DialogueManager/bridge` | `blackengine.dialogue/1`、条件选项、flags/seen、本地化说话人、快照；桥接准确锁定 Core/Story/Dialog | `docs/dialogue-manager.md` |
 | 剧情脚本 | `blackengine-story` / `BlackEngine-Story` | Story233 风格 Markdown DSL、节点图、条件选项、命令分发、delay/video/background | `README.md` |
 | 本地化 | `packages/i18n`、`blackengine-i18n` | BCP47、回退链、占位符、复数、消息包热更、字体描述符/区域脚本栈 | 包 `README.md` |
 | 定时器 | `blackengine-timer` / `BlackEngine-Timer` | 确定性毫秒定时器、一次/重复、owner 暂停、全局暂停、时间缩放、事件、JSON 配置 | `README.md` |
@@ -65,7 +65,7 @@ metadata:
 | 抽卡保底/卡池 | `blackengine-drawcardbox` |
 | 角色/敌人状态机 | `blackengine-fsm`（通用）或 `src/business/Logic.wang`（精简内嵌版） |
 | UI 补间/镜头缓动 | `src/animation/Tween.wang` 或 `blackengine-tween` |
-| 对话、分支剧情 | `blackengine-dialog` / `BlackEngine-DialogueManager` / `blackengine-story` |
+| 对话、分支剧情 | `blackengine-dialog` / `BlackEngine-DialogueManager` / `blackengine-story`；需要桥接时使用独立 `bridge` 子包 |
 | 多语言文本 | `packages/i18n` |
 | 2D 跟随相机、震屏 | `blackengine-camera2d` |
 | 伤害飘字 | `blackengine-battlenumber` |
