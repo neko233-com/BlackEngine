@@ -4,11 +4,11 @@
 
 ## 接入
 
-以下项目与本包同级。实际路径相对调用方的 `wang.toml`。
+使用以下独立稳定核心 Git 包选择器。
 
 ```toml
 [dependencies]
-GameLipSync = { path = "../BlackEngine-LipSync" }
+GameLipSync = { git_package = { origin = "https://github.com/neko233-com/BlackEngine", tag = "lipsync-core-v0.1.0", subdir = "packages/BlackEngine-LipSync" } }
 ```
 
 ```wang
@@ -81,6 +81,6 @@ foreach ($path in @("packages/BlackEngine-LipSync","packages/BlackEngine-LipSync
 
 ## 当前 Wang1.0.11 纯核心验证
 
-官方 Wang1.0.11 CWANG=0，Mac ARM64，严格所有权检查90/3 无诊断，原有8项纯核心合成用例 Source/WBC/native 各8/8；原始 1,048,578 字节容量边界和全部断言、注释、字面量、资源不变。官方语义导入迁移仅 `wav`→`Wav` 和测试 `lip`→`LipSync`，3个计划30个准确区间。官方 WAV 源码 `crates/wang-core/stdlib/Wav.wang` Git blob `d52fd74471d2c06dd578b9a5c8a6c4614ef81e66`，原有 inspect_pcm16/encode_pcm16 API 维持不变。实际凭证 `bc7d40b59e89e619d9d99ce9cd70f5d7e0843122206ab4babe8dcf84e3c31499`。独立命名核心安装验证待完成。Live2D 链接用例2项未运行、未改动；无真实录音、设备、音乐、音素识别或可见角色渲染验收。
+官方 Wang1.0.11 CWANG=0，Mac ARM64，严格所有权检查90/3 无诊断，原有8项纯核心合成用例 Source/WBC/native 各8/8；原始 1,048,578 字节容量边界和全部断言、注释、字面量、资源不变。官方语义导入迁移仅 `wav`→`Wav` 和测试 `lip`→`LipSync`，3个计划30个准确区间。官方 WAV 源码 `crates/wang-core/stdlib/Wav.wang` Git blob `d52fd74471d2c06dd578b9a5c8a6c4614ef81e66`，原有 inspect_pcm16/encode_pcm16 API 维持不变。实际凭证 `bc7d40b59e89e619d9d99ce9cd70f5d7e0843122206ab4babe8dcf84e3c31499`。独立命名核心源码分支安装实际通过 [修正后 run52855215691](https://github.com/neko233-com/BlackEngine/actions/runs/52855215691)，strict91/4 无诊断，代表性 Source marker，真实 v3 锁 `cfbc465dff0dcba7b34aff40cef2d044ab567708fa9bdda67927b7846442bf53`、凭证 `f24f6ee4c50452348e65c8f0c50d9459af7e9ab01afc864898bb0ad6f6fc52c9`。[稳定 core-only 源码0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/lipsync-core-v0.1.0) 指向完全相同的已验证分支源码786fba9e，无单独 tag 重复执行。初次 [run52854812966](https://github.com/neko233-com/BlackEngine/actions/runs/52854812966) 安装/严格检查通过，但调用测试错误期待窗口结束前第7帧已发布；仅修正调用断言7=0、8=0.5、9=0后通过，源码和原用例不变。先前未经证实的源码哈希报告不计入。Live2D 链接用例2项未运行、未改动；无真实录音、设备、音乐、音素识别或可见角色渲染验收。
 
 当前仅核心命令（包根目录）：`wang check . --ownership --json`；`wang test tests/LipSync.test.wang --strict -j1 --result-json`，按需单独用 `--wbc` 或 `--native`。不运行链接示例。
