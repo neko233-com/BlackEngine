@@ -35,3 +35,8 @@ wang test --native tests/Fixture.test.wang
 - `wjson` (`https://github.com/neko233-com/wang-json`, tag `v0.1.0`)
 
 License: MIT
+
+
+## Wang 1.0.11 canonical source qualification
+
+Official stock Wang1.0.11 CWANG=0, Mac ARM64: strict 146/4 zero diagnostics and original 5 cases each Source/WBC/native, JSON resources and protected comments/literals unchanged. Official graph-only import planner refusal followed by exact bounded qualified alias migration; v3 WangJson773cb30a offline lock unchanged. Receipt `d33c49f8173d00bf717a3e2332a6c16bba57bde8fa42d1fff5925c739a2be0a9`. Named external installed qualification pending. Combat text style, spawn/merge, deterministic motion, lifetime and pooling model only; no UI renderer or physical display.

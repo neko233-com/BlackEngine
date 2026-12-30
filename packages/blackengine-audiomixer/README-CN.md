@@ -57,3 +57,8 @@ wang test --native tests/AudioMixer.test.wang
 ## 许可证
 
 见 `LICENSE`。
+
+
+## Wang 1.0.11 规范源码验证
+
+官方 Wang1.0.11 CWANG=0，Mac ARM64：严格所有权检查 141/4 无诊断，原有 4 个用例分别通过 Source/WBC/native；JSON 资源、字面量和注释不变。官方导入重构仅遇图范围拒绝后执行有边界的限定别名迁移，WangJson773cb30a 的 v3 锁离线保持不变。凭证 `d33c49f8173d00bf717a3e2332a6c16bba57bde8fa42d1fff5925c739a2be0a9`。独立命名安装验证待完成。仅音频总线层级、音量、静音/独奏及 JSON 配置模型，不代表音频设备、PCM 或编解码器。
