@@ -4,7 +4,7 @@
 
 Engine scene flow runtime for BlackEngine: scene stack with `Goto` replace, `Push` overlay and `Pop`, timed out/load/in phases, busy-state rejection, deferred stack commits, events, JSON config.
 
-Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`wjson`) for JSON parsing and resource validation.
+Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`WangJson`) for JSON parsing and resource validation.
 
 ## Features
 
@@ -25,7 +25,7 @@ BlackEngine-SceneFlow/
 ├── README-CN.md
 ├── src/
 │   ├── Lib.wang          # runtime API (entry)
-│   ├── Resources.wang    # manifest/config validators (wjson)
+│   ├── Resources.wang    # manifest/config validators (WangJson)
 │   └── resources/        # default resources shipped with the library
 │       ├── manifest.json
 │       └── default-scenes.json
@@ -57,3 +57,7 @@ wang test --native tests/SceneFlow.test.wang
 ## License
 
 See `LICENSE`.
+
+## Wang / BlackEngine compatibility
+
+Requires Wang **1.0.11**, declares BlackEngine **>=0.5.0**, exact v3 lock pins `WangJson` public commit `773cb30ac82968053c8108b3193bffce6f522b84`. Official Mac ARM64 stock CWANG=0 strict ownership zero (142/4 functions/modules), original three test files each Source VM/WBC/native **4/4**, exact raw receipt `d9fe62f72815dd7999f3268a74206407385e817c60d25e61538cd9788e69f442`. Scope exact mono package source only, independent installed source selector pending; no full engine/platform or physical claim.
