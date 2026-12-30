@@ -149,9 +149,12 @@ fn BadPixelPacket()->CanvasPixelPacket{
     return new CanvasPixelPacket{Ok:false,Frame:0,Quads:0,Particles:0,Ordinary:0,Runs:0,Scans:0,Data:Bytes.New(0)};
 }
 pub class CanvasSystem {
-    private pixel_only:bool;
+    private pixel_only:bool;private pixel_bounded:bool;
     private pixel_scans:int64;private pixel_records:int32;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
+    fn PixelQuadCap()->int32{if(self.pixel_bounded){return 1024;}return 64;}
+    fn PixelScanCap()->int64{if(self.pixel_bounded){return 8192;}return 512;}
+    fn PixelDimensionCap()->int64{if(self.pixel_bounded){return 4096;}return 64;}
     pub fn PixelScannedSlots()->int64{return self.pixel_scans;}
     pub fn PixelEmittedRecords()->int32{return self.pixel_records;}
     pointerIds:List<int64>; pointerRects:List<CanvasSystemMath.Rect>;
@@ -781,7 +784,7 @@ pub class CanvasSystem {
            self.effects.Len()>64||self.panels.Len()!=0||self.focus_id!= -1||self.pressed_id!= -1||
            self.capturedPanel!= -1||self.models.Len()!=0||self.pictures.Len()!=0||self.bars.Len()!=0){return BadPixelAdmission();}
         const layer=self.canvases.Get(0);
-        if(layer.id!=0||!layer.enabled||layer.w<1||layer.w>64||layer.h<1||layer.h>64||
+        if(layer.id!=0||!layer.enabled||layer.w<1||layer.w>self.PixelDimensionCap()||layer.h<1||layer.h>self.PixelDimensionCap()||
            layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return BadPixelAdmission();}
         const seen=Bytes.New(self.elements.Len());
         for i in 0..self.elements.Len(){
@@ -823,7 +826,7 @@ pub class CanvasSystem {
         return new PixelAdmission{Ok:true,Data:packet,Ranges:ranges,Frame:instances.ActiveGeneration(),Scans:scans,Particles:count,Ordinary:ordinary};
     }
     fn ValidatePixelAdmission(packet:bytes,ranges:bytes,count:int32,ordinary:int32,w:int32,h:int32,frame:int64)->bool{
-        if(count<0||ordinary<0||count+ordinary>64||packet.Len()!=32+32*count||ranges.Len()!=8*self.elements.Len()||
+        if(count<0||ordinary<0||count+ordinary>self.PixelQuadCap()||packet.Len()!=32+32*count||ranges.Len()!=8*self.elements.Len()||
            Binary.read_le(packet,0,4)!=0x31495042||Binary.read_le(packet,4,4)!=w||Binary.read_le(packet,8,4)!=h||
            Binary.read_le(packet,12,4)!=count||Binary.read_le(packet,20,4)!=32||Binary.read_signed_le(packet,24,8)!=frame||
            frame!=self.batch.rebuilds+1){return false;}
@@ -891,8 +894,8 @@ pub class CanvasSystem {
         self.pixel_scans=plan.Scans;self.pixel_records=self.last_particles as int32;return true;
     }
     fn PixelReady(frame:int64,maxQuads:int32,maxScans:int64)->bool{
-        return self.pixel_only&&self.batch.PixelQuadsOnly()&&self.batch.PixelEmptyVertices()&&!self.batch.retaining&&
-           frame==self.batch.rebuilds&&frame>=0&&frame<9223372036854775807&&maxQuads>=0&&maxQuads<=64&&maxScans>=0&&maxScans<=512;
+        return self.pixel_only&&self.batch.PixelQuadsOnly()&&self.batch.PixelLimit()==self.PixelQuadCap()&&self.batch.PixelEmptyVertices()&&!self.batch.retaining&&
+           frame==self.batch.rebuilds&&frame>=0&&frame<9223372036854775807&&maxQuads>=0&&maxQuads<=self.PixelQuadCap()&&maxScans>=0&&maxScans<=self.PixelScanCap();
     }
     pub fn PreparePixelQuads(frame:int64,maxQuads:int32,maxScans:int64)->bool{
         if(!self.PixelReady(frame,maxQuads,maxScans)){return false;}
@@ -906,7 +909,7 @@ pub class CanvasSystem {
     // BPI spans and ordinary rects before BeginRetained. No second pool scan,
     // no readback/reconstruction from the Batch quad or external packet.
     fn BuildAdmittedPacket(plan:PixelAdmission)->CanvasPixelPacket{
-        if(!plan.Ok||plan.Frame!=self.batch.rebuilds+1||plan.Particles<0||plan.Ordinary<0||plan.Particles+plan.Ordinary>64){return BadPixelPacket();}
+        if(!plan.Ok||plan.Frame!=self.batch.rebuilds+1||plan.Particles<0||plan.Ordinary<0||plan.Particles+plan.Ordinary>self.PixelQuadCap()){return BadPixelPacket();}
         const total=plan.Particles+plan.Ordinary;const out=Bytes.New(40+32*total);
         const layer=self.canvases.Get(0);
         var cursor:int32=0;var particleCursor:int32=0;var ordinary:int32=0;var runs:int32=0;
@@ -1067,21 +1070,26 @@ fn FeedText(b: CanvasSystemBatch.BatchBuilder, e: CanvasElement, r: CanvasSystem
 // "WorldSpace" (local texture layout). Any other string is treated as
 // overlay but preserved in stats for diagnostics.
 pub fn CanvasNew(w: int64, h: int64, scale: float64, sorting_order: int64, mode: string) -> CanvasSystem {
-    return CanvasNewCore(w,h,scale,sorting_order,mode,false);
+    return CanvasNewCore(w,h,scale,sorting_order,mode,false,false);
 }
 // Constructor-only developer pixel cohort. Geometry is explicitly admitted at prepare.
 pub fn CanvasNewPixelQuads(w:int64,h:int64)->CanvasSystem{
-    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true);
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,false);
 }
-fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool)->CanvasSystem {
+// Explicit fixed larger pixel cohort; invalid dimensions remain unadmitted
+// before layout, BPI allocation, or retained writes. No default mode toggle.
+pub fn CanvasNewPixelQuadsBounded(w:int64,h:int64)->CanvasSystem{
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true);
+}
+fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool,pixelBounded:bool)->CanvasSystem {
     const sys = new CanvasSystem {
-        pixel_only:pixelOnly,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        pixel_only:pixelOnly,pixel_bounded:pixelBounded,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:CanvasSystemProgressBar.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
         pressed_id: -1,focus_id: -1,input_root: -1,
         panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:CanvasSystemFeedback.NewMarks(),
         siblings:List.New(),layers:List.New(),effects:List.New(),last_particles:0,spine_views:0,
         canvases: List.New(), elements: List.New(), order: List.New(),
-        batch: CanvasSystemBatch.BatchNewMode(pixelOnly), layout_dirty: true, last_calls: 0, last_drawn: 0,
+        batch: CanvasSystemBatch.BatchNewProfile(pixelOnly,pixelBounded), layout_dirty: true, last_calls: 0, last_drawn: 0,
     };
     sys.pointerIds.Push(-1);sys.pointerRects.Push(EmptyRect());
     CanvasAddCanvas(sys, w, h, scale, sorting_order, mode);
