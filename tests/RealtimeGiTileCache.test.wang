@@ -1,0 +1,67 @@
+import "../src/render/RealtimeGiTileCache.wang" as Cache;
+import "../src/render/RealtimeGiWire.wang" as Wire;
+
+fn U32(raw:bytes,at:int32)->int64{return (raw[at] as int64)+256*(raw[at+1] as int64)+65536*(raw[at+2] as int64)+16777216*(raw[at+3] as int64);}
+fn Tile(tag:int32)->bytes{const b=Bytes.New(Cache.TileBytes);b[0]=tag;b[3]=1;return b;}
+
+@Test
+fn CameraTransactionAndHugeCoordinates(){
+    const c=Cache.Create(2,8);Assert(c.Ready());
+    const world:int64=1152921504606846976;
+    const lo:int64=144115188075855871;
+    Assert(!Cache.Create(2,7).Ready());Assert(!c.Begin(world,world,world,0,7).Ok);
+    const begin=c.Begin(world,world,world,0,8);Assert(begin.Ok&&begin.Entering==8&&begin.Token>0);
+    const a=Tile(9);const malformed=Bytes.New(Cache.TileBytes);malformed[0]=1;
+    Assert(!c.StageTile(begin.Token,lo,lo,lo,malformed));Assert(!c.StageTile(begin.Token+1,lo,lo,lo,a));
+    Assert(c.StageTile(begin.Token,lo,lo,lo,a));Assert(!c.StageTile(begin.Token,lo,lo,lo,a));
+    Assert(!c.Commit(begin.Token));AssertEq(c.PublishedRevision(),0);AssertEq(c.At(lo,lo,lo,0),-1);Assert(c.Abort(begin.Token));
+    const again=c.Begin(world,world,world,0,8);Assert(again.Ok&&again.Token!=begin.Token);
+    for z in 0..2{for y in 0..2{for x in 0..2{
+        const payload=Tile(1+x+2*y+4*z);
+        Assert(c.StageTile(again.Token,lo+x as int64,lo+y as int64,lo+z as int64,payload));
+        payload[0]=99;
+    }}}
+    Assert(c.Commit(again.Token));AssertEq(c.PublishedRevision(),1);AssertEq(c.CommittedBytes(),8*Cache.TileBytes);
+    AssertEq(c.At(lo,lo,lo,0),16777217);AssertEq(c.At(lo+1,lo+1,lo+1,0),16777224);
+    const same=c.Begin(world,world,world,1,0);Assert(same.Ok&&same.Token==0&&same.Entering==0);
+    Assert(!c.Begin(world-8,world,world,1,3).Ok);AssertEq(c.PublishedRevision(),1);
+    const shift=c.Begin(world-8,world,world,1,4);Assert(shift.Ok&&shift.Entering==4);
+    for z in 0..2{for y in 0..2{const p=Tile(20+y+2*z);Assert(c.StageTile(shift.Token,lo-1,lo+y as int64,lo+z as int64,p));}}
+    AssertEq(c.At(lo+1,lo+1,lo+1,0),16777224);Assert(c.Commit(shift.Token));
+    AssertEq(c.PublishedRevision(),2);AssertEq(c.At(lo-1,lo,lo,0),16777236);
+    AssertEq(c.At(lo,lo+1,lo+1,0),16777223);AssertEq(c.At(lo+1,lo,lo,0),-1);
+    Assert(!c.ReplaceTile(1,lo,lo,lo,a));
+    const old=Tile(1);Assert(c.ReplaceTile(2,lo,lo,lo,old));AssertEq(c.PublishedRevision(),2);
+    Assert(c.ReplaceTile(2,lo,lo,lo,a));AssertEq(c.PublishedRevision(),3);AssertEq(c.At(lo,lo,lo,0),16777225);
+}
+@Test
+fn DynamicPacketInvalidationAndReuse(){
+    const c=Cache.Create(2,8);const air=Bytes.New(Cache.TileBytes);const p=c.Begin(0,0,0,0,8);Assert(p.Ok);
+    for z in 0..2{for y in 0..2{for x in 0..2{Assert(c.StageTile(p.Token,(x-1) as int64,(y-1) as int64,(z-1) as int64,air));}}}
+    Assert(c.Commit(p.Token));
+    const lights:List<Cache.LightSpec> = List.New();
+    lights.Push(new Cache.LightSpec{X:0,Y:0,Z:0,Qx:128,Qy:128,Qz:128,Radius:512,R:256,G:0,B:0});
+    Assert(!c.PublishPacket(1,1,1,1000000,100000).Ok);
+    Assert(c.ReplaceLights(1,lights,0,0,0));AssertEq(c.PublishedRevision(),2);
+    const denied=c.PublishPacket(2,1,1,4096*13-1,100000);Assert(!denied.Ok);AssertEq(c.CopyPacket(2,100000).Len(),0);
+    const first=c.PublishPacket(2,1,1,4096*13,100000);Assert(first.Ok&&!first.Reused&&first.Bytes==16540);
+    const raw=c.CopyPacket(2,100000);AssertEq(Crypto.Sha256Hex(Crypto.HexEncode(raw)),"9e678bc39a5b8e9226adfde85f25632fa729be4637d4a78936a6bd0ac9e020aa");Assert(Wire.ValidRequest(raw));AssertEq(U32(raw,36),1);AssertEq(U32(raw,44),4096*13);
+    const at=128+4096*4;AssertEq(U32(raw,at),2176);AssertEq(U32(raw,at+4),2176);AssertEq(U32(raw,at+8),2176);AssertEq(U32(raw,at+12),512);AssertEq(U32(raw,at+16),256);
+    raw[0]=0;AssertEq(c.CopyPacket(2,100000)[0],66);
+    Assert(c.ReplaceLights(2,lights,0,0,0));AssertEq(c.PublishedRevision(),2);
+    const invalid:List<Cache.LightSpec> = List.New();invalid.Push(new Cache.LightSpec{X:0,Y:0,Z:0,Qx:2048,Qy:128,Qz:128,Radius:512,R:256,G:0,B:0});
+    Assert(!c.ReplaceLights(2,invalid,0,0,0));AssertEq(c.PublishedRevision(),2);AssertEq(c.CopyPacket(2,100000)[0],66);
+    const reused=c.PublishPacket(2,1,1,4096*13,100000);Assert(reused.Ok&&reused.Reused);
+    const fresh=c.CopyPacket(2,100000);const solved=Wire.CpuReference(fresh,100000);Assert(solved.Ok&&Wire.ValidResult(fresh,solved.Data));
+    const stage=c.Begin(8,0,0,2,4);Assert(stage.Ok&&stage.Entering==4);
+    for z in 0..2{for y in 0..2{Assert(c.StageTile(stage.Token,1,(y-1) as int64,(z-1) as int64,air));}}
+    Assert(c.Commit(stage.Token));AssertEq(c.PublishedRevision(),3);AssertEq(c.CopyPacket(2,100000).Len(),0);Assert(!c.PublishPacket(3,1,1,1000000,100000).Ok);
+    Assert(c.ReplaceLights(3,lights,0,0,0));AssertEq(c.PublishedRevision(),4);
+    const moved=c.PublishPacket(4,1,1,4096*13,100000);Assert(moved.Ok&&!moved.Reused);
+    const shifted=c.CopyPacket(4,100000);AssertEq(Crypto.Sha256Hex(Crypto.HexEncode(shifted)),"fb33fc2aebd38e84e0836f51bbad0673e1d951da82df87e1f114584038a4e1e7");AssertEq(U32(shifted,at),128);AssertEq(U32(shifted,at+4),2176);
+    lights.Clear();Assert(c.ReplaceLights(4,lights,0,0,0));AssertEq(c.PublishedRevision(),5);
+    const removed=c.PublishPacket(5,1,1,4096*6,100000);Assert(removed.Ok&&!removed.Reused&&removed.Bytes==16512);
+    const dark=c.CopyPacket(5,100000);AssertEq(Crypto.Sha256Hex(Crypto.HexEncode(dark)),"c7891dc84d315044a1e0738f98fb0e0674de683c2ec0f1f9b9afb359bc08bd18");AssertEq(U32(dark,36),0);AssertEq(U32(dark,44),4096*6);
+    const darkResult=Wire.CpuReference(dark,100000);Assert(darkResult.Ok&&Wire.ValidResult(dark,darkResult.Data));AssertEq(Crypto.Sha256Hex(Crypto.HexEncode(darkResult.Data)),"5a853bbddfe12a00d5ef771714d4e6ff10a93c2e833b231c429227f448d273c0");
+    for i in 72..darkResult.Data.Len(){AssertEq(darkResult.Data[i],0);}
+}

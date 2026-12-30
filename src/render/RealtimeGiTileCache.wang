@@ -1,0 +1,165 @@
+// Owner-private one-level toroidal material cache. Absolute tile coordinates,
+// exact generation admission and staged entering payloads. No provider or GPU.
+import "RealtimeGiClipmap.wang" as Clip;
+import "RealtimeGi.wang" as Grid;
+import "RealtimeGiWire.wang" as Wire;
+import "RealtimeGiTransport.wang" as Transport;
+
+@Version("1")
+pub const TileBytes:int32=2048;
+const MaxEnergy:int64=1048320;
+fn Mod(n:int64,d:int64)->int32{const q=n%d;if(q<0){return (q+d) as int32;}return q as int32;}
+fn U32(raw:bytes,at:int32)->int64{return (raw[at] as int64)+256*(raw[at+1] as int64)+65536*(raw[at+2] as int64)+16777216*(raw[at+3] as int64);}
+fn Material(n:int64)->bool{return n==0||(n>=16777216&&n<=4294967295);}
+fn Energy(n:int64)->bool{return n>=0&&n<=MaxEnergy;}
+fn Within(x:int64,y:int64,z:int64,a:int64,b:int64,c:int64,s:int64)->bool{return x>=a&&x<a+s&&y>=b&&y<b+s&&z>=c&&z<c+s;}
+
+pub class StageReceipt{readonly Ok:bool;readonly Error:string;readonly Token:int64;readonly Entering:int32;readonly Revision:int64;}
+fn StageBad(e:string,r:int64)->StageReceipt{return new StageReceipt{Ok:false,Error:e,Token:0,Entering:0,Revision:r};}
+pub class LightSpec{
+    readonly X:int64;readonly Y:int64;readonly Z:int64;
+    readonly Qx:int32;readonly Qy:int32;readonly Qz:int32;
+    readonly Radius:int32;readonly R:int64;readonly G:int64;readonly B:int64;
+}
+pub class PacketReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly Reused:bool;readonly Bytes:int32;}
+fn PacketBad(e:string,r:int64)->PacketReceipt{return new PacketReceipt{Ok:false,Error:e,Revision:r,Reused:false,Bytes:0};}
+
+pub class Cache{
+    private Valid:bool;private Side:int32;private Budget:int32;private Planner:Clip.Tracker;
+    private Active:bytes;private Scratch:bytes;private Mark:List<int32>;
+    private X:int64;private Y:int64;private Z:int64;private Initialized:bool;private Revision:int64;
+    private Token:int64;private Serial:int64;private Entering:int32;private Staged:int32;
+    private Cx:int64;private Cy:int64;private Cz:int64;private Nx:int64;private Ny:int64;private Nz:int64;
+    private LightRevision:int64;private Lights:List<int64>;private LightCount:int32;
+    private Sr:int64;private Sg:int64;private Sb:int64;
+    private PacketRevision:int64;private PacketSteps:int32;private PacketBounces:int32;private PacketWork:int64;private Cached:bytes;
+    pub fn Ready()->bool{return self.Valid;}
+    pub fn PublishedRevision()->int64{return self.Revision;}
+    pub fn TileCount()->int32{if(!self.Initialized){return 0;}return self.Side*self.Side*self.Side;}
+    pub fn CommittedBytes()->int32{return self.TileCount()*TileBytes;}
+    fn Slot(x:int64,y:int64,z:int64)->int32{
+        const s=self.Side as int64;return Mod(x,s)+self.Side*(Mod(y,s)+self.Side*Mod(z,s));
+    }
+    fn Current(x:int64,y:int64,z:int64)->bool{return self.Initialized&&Within(x,y,z,self.X,self.Y,self.Z,self.Side as int64);}
+    fn Future(x:int64,y:int64,z:int64)->bool{return Within(x,y,z,self.Nx,self.Ny,self.Nz,self.Side as int64);}
+    fn Invalidate(){self.LightRevision=0;self.PacketRevision=0;}
+    pub fn Begin(cameraX:int64,cameraY:int64,cameraZ:int64,expectedRevision:int64,maxEntering:int32)->StageReceipt{
+        if(!self.Valid||self.Token!=0){return StageBad("BusyOrInvalid",self.Revision);}
+        if(maxEntering<0||maxEntering>self.Budget){return StageBad("InvalidBudget",self.Revision);}
+        if(expectedRevision!=self.Revision){return StageBad("StaleRevision",self.Revision);}
+        const p=self.Planner.Preview(cameraX,cameraY,cameraZ,self.Planner.PublishedRevision(),maxEntering);
+        if(!p.Ok){return StageBad(p.Error,self.Revision);}
+        if(!p.Changed){return new StageReceipt{Ok:true,Error:"",Token:0,Entering:0,Revision:self.Revision};}
+        if(self.Revision==9223372036854775807||self.Serial==9223372036854775807){return StageBad("RevisionCapacity",self.Revision);}
+        const delta=p.DeltaAt(0);
+        self.Serial+=1;self.Token=self.Serial;self.Entering=delta.Entering;self.Staged=0;
+        self.Cx=cameraX;self.Cy=cameraY;self.Cz=cameraZ;self.Nx=delta.NewX;self.Ny=delta.NewY;self.Nz=delta.NewZ;
+        for i in 0..self.Mark.Len(){self.Mark.Set(i,-1);}
+        return new StageReceipt{Ok:true,Error:"",Token:self.Token,Entering:self.Entering,Revision:self.Revision};
+    }
+    pub fn StageTile(token:int64,x:int64,y:int64,z:int64,payload:bytes)->bool{
+        if(token<=0||token!=self.Token||!self.Future(x,y,z)||self.Current(x,y,z)||payload.Len()!=TileBytes||self.Staged>=self.Entering){return false;}
+        const slot=self.Slot(x,y,z);if(self.Mark.Get(slot)!= -1){return false;}
+        for i in 0..512{if(!Material(U32(payload,i*4))){return false;}}
+        const dest=self.Staged*TileBytes;
+        for i in 0..TileBytes{self.Scratch[dest+i]=payload[i];}
+        self.Mark.Set(slot,self.Staged);self.Staged+=1;
+        return true;
+    }
+    pub fn Abort(token:int64)->bool{if(token<=0||token!=self.Token){return false;}self.Token=0;self.Staged=0;return true;}
+    pub fn Commit(token:int64)->bool{
+        if(token<=0||token!=self.Token||self.Staged!=self.Entering){return false;}
+        // Exact planner recalculates and commits only the owner-staged camera.
+        const p=self.Planner.Commit(self.Cx,self.Cy,self.Cz,self.Planner.PublishedRevision(),self.Budget);
+        if(!p.Ok||!p.Changed||p.Entering!=self.Entering){return false;}
+        for slot in 0..self.Mark.Len(){
+            const from=self.Mark.Get(slot);
+            if(from>=0){for i in 0..TileBytes{self.Active[slot*TileBytes+i]=self.Scratch[from*TileBytes+i];}}
+        }
+        self.X=self.Nx;self.Y=self.Ny;self.Z=self.Nz;self.Initialized=true;self.Revision+=1;self.Token=0;self.Staged=0;self.Invalidate();return true;
+    }
+    pub fn At(x:int64,y:int64,z:int64,local:int32)->int64{
+        if(!self.Current(x,y,z)||local<0||local>=512){return -1;}
+        const at=self.Slot(x,y,z)*TileBytes+local*4;
+        return U32(self.Active,at);
+    }
+    pub fn ReplaceTile(expectedRevision:int64,x:int64,y:int64,z:int64,payload:bytes)->bool{
+        if(self.Token!=0||expectedRevision!=self.Revision||!self.Current(x,y,z)||payload.Len()!=TileBytes){return false;}
+        for i in 0..512{if(!Material(U32(payload,i*4))){return false;}}
+        const at=self.Slot(x,y,z)*TileBytes;var changed=false;
+        for i in 0..TileBytes{if(self.Active[at+i]!=payload[i]){changed=true;}}
+        if(!changed){return true;}
+        if(self.Revision==9223372036854775807){return false;}
+        for i in 0..TileBytes{self.Active[at+i]=payload[i];}
+        self.Revision+=1;self.Invalidate();return true;
+    }
+    // All point positions use absolute tile + exact local Q8 coordinates,
+    // avoiding binary64 precision loss at huge world origins. Camera/material
+    // commits invalidate the previous light snapshot until explicitly resealed.
+    pub fn ReplaceLights(expectedRevision:int64,lights:List<LightSpec>,sr:int64,sg:int64,sb:int64)->bool{
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||lights.Len()>16||!Energy(sr)||!Energy(sg)||!Energy(sb)){return false;}
+        for i in 0..lights.Len(){
+            const p=lights.Get(i);
+            if(!self.Current(p.X,p.Y,p.Z)||p.Qx<0||p.Qx>=2048||p.Qy<0||p.Qy>=2048||p.Qz<0||p.Qz>=2048||p.Radius<1||p.Radius>65536||!Energy(p.R)||!Energy(p.G)||!Energy(p.B)){return false;}
+            const local=p.Qx/256+8*(p.Qy/256+8*(p.Qz/256));
+            if(self.At(p.X,p.Y,p.Z,local)!=0){return false;}
+        }
+        var same=self.LightRevision==self.Revision&&lights.Len()==self.LightCount&&sr==self.Sr&&sg==self.Sg&&sb==self.Sb;
+        for i in 0..lights.Len(){
+            const p=lights.Get(i);const at=i*10;
+            if(self.Lights.Get(at)!=p.X||self.Lights.Get(at+1)!=p.Y||self.Lights.Get(at+2)!=p.Z||self.Lights.Get(at+3)!=p.Qx as int64||self.Lights.Get(at+4)!=p.Qy as int64||self.Lights.Get(at+5)!=p.Qz as int64||self.Lights.Get(at+6)!=p.Radius as int64||self.Lights.Get(at+7)!=p.R||self.Lights.Get(at+8)!=p.G||self.Lights.Get(at+9)!=p.B){same=false;}
+        }
+        if(same){return true;}
+        if(self.Revision==9223372036854775807){return false;}
+        for i in 0..lights.Len(){
+            const p=lights.Get(i);const at=i*10;
+            self.Lights.Set(at,p.X);self.Lights.Set(at+1,p.Y);self.Lights.Set(at+2,p.Z);
+            self.Lights.Set(at+3,p.Qx as int64);self.Lights.Set(at+4,p.Qy as int64);self.Lights.Set(at+5,p.Qz as int64);self.Lights.Set(at+6,p.Radius as int64);
+            self.Lights.Set(at+7,p.R);self.Lights.Set(at+8,p.G);self.Lights.Set(at+9,p.B);
+        }
+        self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;return true;
+    }
+    pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->PacketReceipt{
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision){return PacketBad("StaleSceneOrLights",self.Revision);}
+        if(steps<1||steps>64||bounces<1||bounces>4||maxWork<1||maxWork>Transport.MaxRayWork){return PacketBad("InvalidBudget",self.Revision);}
+        const cells=self.Side*self.Side*self.Side*512;
+        const work=(cells as int64)*(6*(steps as int64)*(bounces as int64)+7*(steps as int64)*(self.LightCount as int64));
+        const length=Wire.RequestHeader+4*cells+28*self.LightCount;
+        if(work>maxWork||length>maxBytes||length>Wire.MaxRequestBytes){return PacketBad("BudgetExceeded",self.Revision);}
+        if(self.PacketRevision==self.Revision&&self.PacketSteps==steps&&self.PacketBounces==bounces&&self.PacketWork==work){return new PacketReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:true,Bytes:length};}
+        const n=self.Side*8;const volume=Grid.New(0.0,0.0,0.0,n,n,n,1.0,bounces);
+        for z in 0..n{for y in 0..n{for x in 0..n{
+            const material=self.At(self.X+((x/8) as int64),self.Y+((y/8) as int64),self.Z+((z/8) as int64),x%8+8*(y%8+8*(z%8)));
+            Assert(Material(material));volume.cells.Set(volume.Index(x,y,z),material);
+        }}}
+        volume.Sky((self.Sr as float64)/256.0,(self.Sg as float64)/256.0,(self.Sb as float64)/256.0);
+        for i in 0..self.LightCount{
+            const at=i*10;
+            const x=(8*(self.Lights.Get(at)-self.X) as float64)+(self.Lights.Get(at+3) as float64)/256.0;
+            const y=(8*(self.Lights.Get(at+1)-self.Y) as float64)+(self.Lights.Get(at+4) as float64)/256.0;
+            const z=(8*(self.Lights.Get(at+2)-self.Z) as float64)+(self.Lights.Get(at+5) as float64)/256.0;
+            Assert(volume.Light(x,y,z,(self.Lights.Get(at+7) as float64)/256.0,(self.Lights.Get(at+8) as float64)/256.0,(self.Lights.Get(at+9) as float64)/256.0,(self.Lights.Get(at+6) as float64)/256.0));
+        }
+        const packet=Wire.EncodeRequest(volume,steps,maxWork,maxBytes);
+        if(!packet.Ok||packet.Data.Len()!=length){return PacketBad(packet.Error,self.Revision);}
+        // Explicit owned copy; the fresh packet never becomes a borrowed field.
+        const owned=Bytes.New(length);for i in 0..length{owned[i]=packet.Data[i];}
+        self.Cached=owned;self.PacketRevision=self.Revision;self.PacketSteps=steps;self.PacketBounces=bounces;self.PacketWork=work;
+        return new PacketReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:false,Bytes:length};
+    }
+    pub fn CopyPacket(expectedRevision:int64,maxBytes:int32)->bytes{
+        if(expectedRevision!=self.Revision||self.PacketRevision!=self.Revision||self.PacketRevision==0||self.Cached.Len()>maxBytes){return Bytes.New(0);}
+        const result=Bytes.New(self.Cached.Len());for i in 0..result.Len(){result[i]=self.Cached[i];}return result;
+    }
+}
+pub fn Create(side:int32,maxEntering:int32)->Cache{
+    var valid=false;var slots:int32=0;var scratch:int32=0;
+    if(side>=2&&side<=4&&maxEntering>=1&&maxEntering<=64){
+        slots=side*side*side;if(maxEntering>=slots){valid=true;scratch=slots;}else{slots=0;}
+    }
+    const marks:List<int32> = List.New();for i in 0..slots{marks.Push(-1);}
+    const lights:List<int64> = List.New();for i in 0..160{lights.Push(0);}
+    return new Cache{Valid:valid,Side:side,Budget:scratch,Planner:Clip.Create(1,side,slots),Active:Bytes.New(slots*TileBytes),Scratch:Bytes.New(scratch*TileBytes),Mark:marks,
+        X:0,Y:0,Z:0,Initialized:false,Revision:0,Token:0,Serial:0,Entering:0,Staged:0,Cx:0,Cy:0,Cz:0,Nx:0,Ny:0,Nz:0,LightRevision:0,Lights:lights,LightCount:0,Sr:0,Sg:0,Sb:0,
+        PacketRevision:0,PacketSteps:0,PacketBounces:0,PacketWork:0,Cached:Bytes.New(0)};
+}
