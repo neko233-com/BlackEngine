@@ -240,14 +240,38 @@ fn VisibilityShape(v:RealtimeGrid.Volume)->bool{
 // Coordinates are local lattice cells (start at centre) and exact snapped
 // Q8 endpoint. False visibility is conservatively blocked OR budget exhausted.
 // RayWorkBound counts at most seven visited neighbour subsets per crossing.
+fn PointAdmission(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,steps:int32)->string{
+    if(!VisibilityShape(v)){return "InvalidAtlas";}
+    if(steps<1||steps>64){return "InvalidBudget";}
+    if(!GridInside(v,x,y,z)||px<0||py<0||pz<0||px>=v.nx*256||py>=v.ny*256||pz>=v.nz*256){return "VisibilityOutside";}
+    if(v.At(x,y,z)!=0||v.At(px/256,py/256,pz/256)!=0){return "VisibilitySolid";}
+    return "";
+}
 pub fn PointVisibility(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,steps:int32)->VisibilityReceipt{
-    if(!VisibilityShape(v)){return VisibilityResult(false,"InvalidAtlas",false,0);}
-    if(steps<1||steps>64){return VisibilityResult(false,"InvalidBudget",false,0);}
-    if(!GridInside(v,x,y,z)||px<0||py<0||pz<0||px>=v.nx*256||py>=v.ny*256||pz>=v.nz*256){return VisibilityResult(false,"VisibilityOutside",false,0);}
-    const tx=px/256;const ty=py/256;const tz=pz/256;
-    if(v.At(x,y,z)!=0||v.At(tx,ty,tz)!=0){return VisibilityResult(false,"VisibilitySolid",false,0);}
+    const error=PointAdmission(v,x,y,z,px,py,pz,steps);if(error!=""){return VisibilityResult(false,error,false,0);}
     const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
-    return VisibilityResult(true,"",VisibleGrid(v,x,y,z,dx,dy,dz,tx,ty,tz,true,steps),steps*7);
+    return VisibilityResult(true,"",VisibleGrid(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps),steps*7);
+}
+// One scalar direct point contribution used by both the actual direct grid
+// injection and the explicit bounded probe. Caller preflights the source,
+// air endpoints, radius and energy. No allocation or additional ray path.
+fn PointContribution(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,radius2:int64,energy:int64,steps:int32)->int64{
+    const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
+    const dist2=(dx as int64)*(dx as int64)+(dy as int64)*(dy as int64)+(dz as int64)*(dz as int64);
+    if(dist2<radius2&&VisibleGrid(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps)){return Attenuate(energy,radius2-dist2,radius2);}
+    return 0;
+}
+pub class IrradianceReceipt{readonly Ok:bool;readonly Error:string;readonly PackedQ8:int64;readonly RayWorkBound:int32;}
+fn IrradianceBad(e:string)->IrradianceReceipt{return new IrradianceReceipt{Ok:false,Error:e,PackedQ8:0,RayWorkBound:0};}
+// One point contribution at a probe centre; exact local snapped endpoint
+// and radius in Q8, each nonnegative Q8 energy channel ≤4095*256.
+// A zero valid contribution is outside radius, blocked, exhausted or zero
+// energy; this is not a complete radiance solve or lighting accumulation.
+pub fn PointIrradiance(v:RealtimeGrid.Volume,x:int32,y:int32,z:int32,px:int32,py:int32,pz:int32,radius:int32,r:int64,g:int64,b:int64,steps:int32)->IrradianceReceipt{
+    const error=PointAdmission(v,x,y,z,px,py,pz,steps);if(error!=""){return IrradianceBad(error);}
+    if(radius<1||radius>65536||r<0||r>1048320||g<0||g>1048320||b<0||b>1048320){return IrradianceBad("IrradianceLimit");}
+    const radius2=(radius as int64)*(radius as int64);const q=PointContribution(v,x,y,z,px,py,pz,radius2,Pack(r,g,b),steps);
+    return new IrradianceReceipt{Ok:true,Error:"",PackedQ8:q,RayWorkBound:steps*7};
 }
 // Sky direction is already snapped Q8 in [-256,256] per axis, nonzero;
 // success requires actual escape, not budget exhaustion within the grid.
@@ -338,11 +362,8 @@ pub class Transport {
             const energy=Pack(SkyQ(p.r),SkyQ(p.g),SkyQ(p.b));
             for z in 0..self.Nz{for y in 0..self.Ny{for x in 0..self.Nx{
                 if(v.At(x,y,z)==0){
-                    const dx=px-(x*256+128);const dy=py-(y*256+128);const dz=pz-(z*256+128);
-                    const dist2=(dx as int64)*(dx as int64)+(dy as int64)*(dy as int64)+(dz as int64)*(dz as int64);
-                    if(dist2<radius2&&VisibleGrid(v,x,y,z,dx,dy,dz,px/256,py/256,pz/256,true,steps)){
-                        const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),Attenuate(energy,radius2-dist2,radius2)));
-                    }
+                    const q=PointContribution(v,x,y,z,px,py,pz,radius2,energy,steps);
+                    if(q!=0){const cell=self.Index(x,y,z);self.Direct.Set(cell,Sum(self.Direct.Get(cell),q));}
                 }
             }}}
         }
