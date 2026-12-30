@@ -60,4 +60,4 @@ wang test --native tests/SceneFlow.test.wang
 
 ## Wang / BlackEngine 兼容
 
-要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定WangJson公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。实际官方Mac ARM64 CWANG=0严格零（142/4函数/模块），原3测试文件Source VM/WBC/native各 **4/4**。仅此单仓源码范围，独立安装待验证，不声称完整引擎或其他平台。
+要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定WangJson公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。实际官方Mac ARM64 CWANG=0严格零（142/4函数/模块），原3测试文件Source VM/WBC/native各 **4/4**。仅此单仓源码范围，独立安装已验证：[共享源码标签 mono-save-scene-v0.1.0](https://github.com/neko233-com/BlackEngine/tree/mono-save-scene-v0.1.0) 精确82d85f88e62c44dadf2cd120d7e67ab40169a1e9，官方 Linux x64 CWANG=0 严格166/6零诊断，SaveSystem/SceneFlow联合Source代表性用例及v3锁/七项原始记录验证通过（[运行52819073782](https://github.com/neko233-com/BlackEngine/actions/runs/52819073782)）；[独立组件发布](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-sceneflow-v0.1.0)，不声称完整引擎或其他平台。
