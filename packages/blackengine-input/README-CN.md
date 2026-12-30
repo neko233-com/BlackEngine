@@ -63,4 +63,4 @@ wang test --native tests/<Suite>.test.wang
 
 ## Wang / BlackEngine 兼容性
 
-要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定WangJson公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。实际官方Mac ARM64 CWANG=0严格零（154/4函数/模块），原3测试文件Source VM/WBC/native各 **6/6**。仅此单仓源码范围，独立安装待验证，不声称完整引擎或其他平台。
+要求Wang **1.0.11**，声明BlackEngine **>=0.5.0**；v3锁定WangJson公开提交 `773cb30ac82968053c8108b3193bffce6f522b84`。实际官方Mac ARM64 CWANG=0严格零（154/4函数/模块），原3测试文件Source VM/WBC/native各 **6/6**。仅此单仓源码范围，独立安装已验证：[共享源码标签 mono-input-v0.1.1](https://github.com/neko233-com/BlackEngine/tree/mono-input-v0.1.1) 精确929181898e2db59fb8043e307b3d01bf6fa482fb，官方Linux x64 CWANG=0严格155/5零诊断、代表性Source用例及v3锁/七项原始记录通过（[运行52822855478](https://github.com/neko233-com/BlackEngine/actions/runs/52822855478)）；[组件发布 blackengine-input-v0.1.1](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-input-v0.1.1)，不声称完整引擎或其他平台。

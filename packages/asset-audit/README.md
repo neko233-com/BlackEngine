@@ -43,3 +43,7 @@ foreach ($suite in 'Audit','Capacity') {
     Invoke-BeProcess $compiler @('test',$file,'--native') 180 -SlotWaitSeconds 30
 }
 ```
+
+## 当前 Wang1.0.11 实测与独立包
+
+[asset-audit-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/asset-audit-v0.1.0) 精确源码 f33d7c1bec2a04d68e0d17710687ce7c8df7cc11。原有 8 项各 Source/WBC/native 通过；原 65,537 行容量用例 Source 13.51 秒而 WBC 超时，新增早期行数检查后只重跑原容量及新增优先级用例，各后端 2/2 通过（原 Source 同用例 147 ms，单次测量，不是通用性能承诺）。[影响范围验证](https://github.com/neko233-com/BlackEngine/actions/runs/52818931883)。[独立安装](https://github.com/neko233-com/BlackEngine/actions/runs/52821560390)：真实 v3 锁 c753b83e，精确 branch source，strict 12 functions / 2 modules 及代表性 Source API 通过；随后同一源码建立不可变 tag，并非重复 tag 运行或 Full 资格。
