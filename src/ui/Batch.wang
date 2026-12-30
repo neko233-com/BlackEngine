@@ -34,6 +34,9 @@ pub class DrawBatch {
 // render target. Keep the source rectangle independent of its scissor.
 pub class Picture {w:int64;h:int64;rgba:bytes;}
 pub class PicturePin {owner:Rc<Picture>;}
+// Metadata only for the explicit bounded texture packet. No pixel reference,
+// vertex records or ordinary picture pins are stored in the quad-only Batch.
+pub class PixelImageQuad {SourceId:int64;Index:int32;X:int32;Y:int32;Right:int32;Bottom:int32;SrcX:int32;SrcY:int32;TexW:int32;TexH:int32;}
 class Quad {
     picture:int32;left:int64;top:int64;width:int64;height:int64;
     source_id:int64;revision:int64;
@@ -65,9 +68,10 @@ class BatchStorage {
 }
 
 pub class BatchBuilder {
-    private pixel_only:bool;private pixel_fault:bool;private pixel_limit:int32;
+    private pixel_only:bool;private pixel_fault:bool;private pixel_limit:int32;private pixel_textured:bool;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
     pub fn PixelLimit()->int32{return self.pixel_limit;}
+    pub fn PixelTextured()->bool{return self.pixel_textured;}
     pub fn PixelEmptyVertices()->bool{return self.verts.Len()==0&&self.vertex_pool.Len()==0&&self.batches.Len()==0&&self.batch_pool.Len()==0&&self.pictures.Len()==0;}
     spine_views:int64;
     retaining:bool;cursor:int32;picture_cursor:int32;regroup:bool;
@@ -198,6 +202,26 @@ pub class BatchBuilder {
         self.dirty = true;
     }
 
+    // Only the explicit texture cohort can append exact metadata-only quads.
+    // Every scalar/extent is checked before the retained cursor or pool write.
+    pub fn SubmitPixelImage(m:PixelImageQuad)->bool{
+        if(!self.pixel_only||!self.pixel_textured||!self.retaining){return false;}
+        if(self.pixel_fault||self.cursor<0||self.cursor>=self.pixel_limit||m.SourceId<0||m.SourceId>=128||
+           m.Index<0||m.Index>=4||m.TexW<1||m.TexW>64||m.TexH<1||m.TexH>64||
+           m.X<0||m.Y<0||m.Right<=m.X||m.Bottom<=m.Y||m.Right>4096||m.Bottom>4096||
+           m.SrcX<0||m.SrcY<0||m.SrcX>m.TexW||m.SrcY>m.TexH||
+           m.Right-m.X>m.TexW-m.SrcX||m.Bottom-m.Y>m.TexH-m.SrcY){self.pixel_fault=true;return false;}
+        const slot=self.cursor;const reuses=self.quad_reuses;
+        self.Submit(m.X as float64,m.Y as float64,(m.Right-m.X) as float64,(m.Bottom-m.Y) as float64,0xffffff,-1,255,false,-1);
+        if(self.cursor!=slot+1){self.pixel_fault=true;return false;}
+        const q=self.quads.Get(slot);
+        // The only possible reused record was a solid, so reclassify that
+        // metadata replacement as a write rather than an unchanged reuse.
+        if(self.quad_reuses!=reuses){self.quad_reuses-=1;self.quad_writes+=1;q.revision+=1;}
+        q.picture=m.Index;q.source_id=m.SourceId;q.left=(m.X-m.SrcX) as int64;q.top=(m.Y-m.SrcY) as int64;
+        q.width=m.TexW as int64;q.height=m.TexH as int64;return true;
+    }
+
     pub fn PictureQuad(binding:PicturePin,x:int64,y:int64,w:int64,h:int64,l:int64,t:int64,r:int64,b:int64)->bool{
         return self.ElementPicture(-1,binding,x,y,w,h,l,t,r,b);
     }
@@ -320,11 +344,12 @@ pub fn BatchNew() -> BatchBuilder {return BatchNewMode(false);}
 // Constructor-only opt-in; ordinary callers retain original behavior.
 pub fn BatchNewMode(pixelOnly:bool) -> BatchBuilder {return BatchNewProfile(pixelOnly,false);}
  // Fixed larger constructor profile, not a runtime toggle. Normal mode ignores it.
-pub fn BatchNewProfile(pixelOnly:bool,bounded:bool)->BatchBuilder{
+pub fn BatchNewProfile(pixelOnly:bool,bounded:bool)->BatchBuilder{return BatchNewPixelProfile(pixelOnly,bounded,false);}
+pub fn BatchNewPixelProfile(pixelOnly:bool,bounded:bool,textured:bool)->BatchBuilder{
     var limit:int32=0;
     if(pixelOnly){limit=64;if(bounded){limit=1024;}}
     const pools=new BatchStorage {vertex_pool:List.New(),quad_pool:List.New(),batch_pool:List.New()};
-    return new BatchBuilder { pixel_only:pixelOnly,pixel_fault:false,pixel_limit:limit,retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
+    return new BatchBuilder { pixel_only:pixelOnly,pixel_fault:false,pixel_limit:limit,pixel_textured:pixelOnly&&bounded&&textured,retaining:false,cursor:0,picture_cursor:0,regroup:false,quad_writes:0,quad_reuses:0,run_rebuilds:0,
         spine_views:0,pictures:List.New(),storage:Rc.New(pools), verts: List.New(), batches: List.New(), dirty: false, raster_pending: false, rebuilds: 0,
         quads: List.New(), atlas: CanvasBatchText.GlyphAtlasNew(), geom_calls: 0, text_calls: 0,
         vertex_pool: pools.vertex_pool, quad_pool: pools.quad_pool, batch_pool: pools.batch_pool,
