@@ -11,10 +11,16 @@ import "Raster.wang" as Raster;
 import "Shade.wang" as PipelineShadeModule;
 import "Shadow.wang" as Shadow;
 import "AutoGi.wang" as AutoGi;
+import "RealtimeGiWire.wang" as GiWire;
+import "../core/Texture.wang" as TextureApi;
 
 @Version("1")
 
-pub class RenderStats {
+// Private shared loop dispatch. The default path never invokes this method;
+// its existing stats owner is the unused carrier, not a new dummy object.
+interface RealtimeDrawMode {fn DrawGi(img:EngineImage.Image,a:Raster.Vertex,b:Raster.Vertex,c:Raster.Vertex,albedo:int64,stats:Raster.RasterStats,tex:TextureApi.Texture,ortho:bool)->bool;}
+pub class RenderStats implements RealtimeDrawMode {
+    fn DrawGi(img:EngineImage.Image,a:Raster.Vertex,b:Raster.Vertex,c:Raster.Vertex,albedo:int64,stats:Raster.RasterStats,tex:TextureApi.Texture,ortho:bool)->bool{return false;}
     triangles: int64;
     drawn: int64;
     culled: int64;
@@ -119,7 +125,7 @@ fn ClipEdge(poly: List<Raster.Vertex>, start: int32, img: EngineImage.Image, cam
 }
 
 pub fn RenderScene(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image, stats: RenderStats) -> void {
-    Render(sc, cam, img, stats, 0.0, img.h, 0, false, AutoGi.AutoGiNone(), 0.0);
+    RenderCore(sc, cam, img, stats, 0.0, img.h, 0, false, AutoGi.AutoGiNone(), 0.0,stats,false);
 }
 
 // Opt-in AutoGi path: consumes baked probe/lightmap/shadow/reflection data
@@ -127,7 +133,7 @@ pub fn RenderScene(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineIm
 pub fn RenderSceneGi(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image, stats: RenderStats,
                      volume: AutoGi.AutoGiVolume, t: float64) -> bool {
     if (!volume.ok || !volume.enabled || !(t >= 0.0 && t <= 1.0)) { return false; }
-    Render(sc, cam, img, stats, 0.0, img.h, 0, true, volume, t);
+    RenderCore(sc, cam, img, stats, 0.0, img.h, 0, true, volume, t,stats,false);
     return true;
 }
 
@@ -140,7 +146,7 @@ pub fn RenderBand(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineIma
         img.w * img.h > img.depth.Len() || img.w * img.h * 3 > img.rgb.Len()) {
         return false;
     }
-    Render(sc, cam, img, stats, 0.0, fullHeight, offsetY, false, AutoGi.AutoGiNone(), 0.0);
+    RenderCore(sc, cam, img, stats, 0.0, fullHeight, offsetY, false, AutoGi.AutoGiNone(), 0.0,stats,false);
     return true;
 }
 
@@ -153,7 +159,7 @@ pub fn RenderBandGi(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineI
         return false;
     }
     if (!volume.ok || !volume.enabled || !(t >= 0.0 && t <= 1.0)) { return false; }
-    Render(sc, cam, img, stats, 0.0, fullHeight, offsetY, true, volume, t);
+    RenderCore(sc, cam, img, stats, 0.0, fullHeight, offsetY, true, volume, t,stats,false);
     return true;
 }
 
@@ -217,13 +223,62 @@ pub fn RenderOrtho(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineIm
         i += 1;
     }
     stats.SetShadow(0);
-    Render(sc, cam, img, stats, scale, img.h, 0, false, AutoGi.AutoGiNone(), 0.0);
+    RenderCore(sc, cam, img, stats, scale, img.h, 0, false, AutoGi.AutoGiNone(), 0.0,stats,false);
     return true;
 }
 
-fn Render(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image, stats: RenderStats,
+// Reusable owner-local exact structurally bound realtime field. The scene
+// owner supplies the matching world lattice; this detached field does not
+// claim live freshness or authenticate an arbitrary air radiance value.
+pub class RealtimeSceneRenderer implements RealtimeDrawMode {
+    private Field:GiWire.RadianceField;private DisabledBaked:AutoGi.AutoGiVolume;
+    pub fn Ready()->bool{return self.Field.Ready();}
+    fn DrawGi(img:EngineImage.Image,a:Raster.Vertex,b:Raster.Vertex,c:Raster.Vertex,albedo:int64,stats:Raster.RasterStats,tex:TextureApi.Texture,ortho:bool)->bool{
+        return Raster.DrawProjectedRealtimeGi(img,a,b,c,albedo,stats,tex,ortho,self.Field);
+    }
+    fn DrawScene(sc:EngineScene.Scene,cam:EngineScene.Camera,img:EngineImage.Image,stats:RenderStats,maxRasterWork:int64)->bool{
+        if(!self.Ready()||!RealtimeAdmission(sc,cam,img,maxRasterWork)){return false;}
+        stats.SetShadow(0);
+        RenderCore(sc,cam,img,stats,0.0,img.h,0,false,self.DisabledBaked,0.0,self,true);
+        return true;
+    }
+}
+pub fn NewRealtimeSceneRenderer(request:bytes,result:bytes,originX:float64,originY:float64,originZ:float64,cell:float64)->RealtimeSceneRenderer{
+    return new RealtimeSceneRenderer{Field:GiWire.BindRadiance(request,result,originX,originY,originZ,cell),DisabledBaked:AutoGi.AutoGiNone()};
+}
+// Conservative bounded CPU reference admission. A near/far clipped source
+// triangle produces at most three fan triangles, each covering at most the
+// complete image. Work is candidate pixel upper bound, not timing or FPS.
+fn RealtimeBound(v:Bmath.Vec3,max:float64)->bool{return v.x>= -max&&v.x<=max&&v.y>= -max&&v.y<=max&&v.z>= -max&&v.z<=max;}
+fn RealtimeAdmission(sc:EngineScene.Scene,cam:EngineScene.Camera,img:EngineImage.Image,maxRasterWork:int64)->bool{
+    if(maxRasterWork<1||maxRasterWork>2000000000||img.w<1||img.h<1||img.w>7680||img.h>7680){return false;}
+    const pixels=img.w*img.h;
+    if(pixels>4194304||pixels>img.depth.Len()||pixels*3>img.rgb.Len()||sc.entities.Len()>4096||
+      !(cam.near>=0.0001&&cam.far>cam.near&&cam.far<=1000000000.0)||
+      !(cam.fov_deg>=0.1&&cam.fov_deg<179.0)||!RealtimeBound(cam.position,1000000000.0)||!RealtimeBound(cam.target,1000000000.0)||!RealtimeBound(cam.up,1000000.0)){return false;}
+    const forward=Bmath.V3Sub(cam.target,cam.position);const length=Bmath.V3Len(forward);
+    if(!Finite(length)||length<=0.0){return false;}
+    const side=Bmath.V3Len(Bmath.V3Cross(Bmath.V3Norm(forward),cam.up));if(!Finite(side)||side<=0.0){return false;}
+    var triangles:int64=0;var positions:int64=0;const limit=maxRasterWork/(pixels*3);
+    for i in 0..sc.entities.Len(){const e=sc.entities.Get(i);if(!e.visible){continue;}
+        const add=e.mesh.indices.Len()/3;const coords=e.mesh.positions.Len() as int64;
+        if(add as int64>limit-triangles||coords>9000000-positions||!RealtimeBound(e.transform.position,1000000000.0)||!RealtimeBound(e.transform.rotation,1000000.0)||!RealtimeBound(e.transform.scale,1024.0)||e.material.albedo<0||e.material.albedo>16777215||!ValidEntity(e)){return false;}
+        triangles+=add as int64;positions+=coords;
+        // Existing nearest compressed texture wraps by unit steps. Bound
+        // pathological source UV before execution (interpolation stays within
+        // the source triangle for admitted perspective clip vertices).
+        for k in 0..coords as int32{const pos=e.mesh.positions.Get(k);const normal=e.mesh.normals.Get(k);if(!(pos>= -1000000.0&&pos<=1000000.0&&normal>= -1000000.0&&normal<=1000000.0)){return false;}}
+        for u in 0..((coords/3*2) as int32){const q=e.mesh.uvs.Get(u);if(!(q>= -1024.0&&q<=1024.0)){return false;}}
+    }
+    return true;
+}
+pub fn RenderSceneRealtimeGi(sc:EngineScene.Scene,cam:EngineScene.Camera,img:EngineImage.Image,stats:RenderStats,renderer:RealtimeSceneRenderer,maxRasterWork:int64)->bool{
+    return renderer.DrawScene(sc,cam,img,stats,maxRasterWork);
+}
+
+fn RenderCore(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image, stats: RenderStats,
           scale: float64, fullHeight: int64, offsetY: int64,
-          giOn: bool, giVolume: AutoGi.AutoGiVolume, giT: float64) {
+          giOn: bool, giVolume: AutoGi.AutoGiVolume, giT: float64, mode:RealtimeDrawMode,realtimeOn:bool) {
     const setupStarted = Time.NowMs();
 
     const ortho = scale > 0.0;
@@ -236,7 +291,7 @@ fn Render(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image
 
     var depth: List<float64> = List.New();
     var light_vp = Bmath.Mat4Identity();
-    const needShadow = sc.light.casts_shadow && !giOn;
+    const needShadow = sc.light.casts_shadow && !giOn && !realtimeOn;
     if (needShadow) {
         light_vp = Shadow.BuildLightVp(sc.light);
         depth = Shadow.ShadowDepthPass(sc, sc.light, SHADOW_SIZE);
@@ -345,9 +400,12 @@ fn Render(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image
                     }
                 }
 
-                var k0 = PipelineShadeModule.Diffuse(n0, sc.light.dir, sc.light.intensity);
-                var k1 = PipelineShadeModule.Diffuse(n1, sc.light.dir, sc.light.intensity);
-                var k2 = PipelineShadeModule.Diffuse(n2, sc.light.dir, sc.light.intensity);
+                var k0=0.0;var k1=0.0;var k2=0.0;
+                if(!realtimeOn){
+                    k0=PipelineShadeModule.Diffuse(n0,sc.light.dir,sc.light.intensity);
+                    k1=PipelineShadeModule.Diffuse(n1,sc.light.dir,sc.light.intensity);
+                    k2=PipelineShadeModule.Diffuse(n2,sc.light.dir,sc.light.intensity);
+                }
                 if (giOn) {
                     k0 = AutoGi.AutoGiVertexShade(giVolume, p0.x, p0.y, p0.z, n0.x, n0.y, n0.z,
                         giIndex, giT, cam.position.x, cam.position.y, cam.position.z);
@@ -416,7 +474,8 @@ fn Render(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image
 
                 if (!crossing) {
                     const drawn = rs.drawn;
-                    Raster.DrawProjected(img, v0, v1, v2, e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, needShadow, ambient, e.material.texture, ortho);
+                    if(realtimeOn){Assert(mode.DrawGi(img,v0,v1,v2,e.material.albedo,rs,e.material.texture,ortho));}
+                    else{Raster.DrawProjected(img, v0, v1, v2, e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, needShadow, ambient, e.material.texture, ortho);}
                     if (ortho && rs.drawn == drawn) { culled += 1; }
                 } else {
                     while (poly.Len() < 5) { poly.Push(ClipScratch()); }
@@ -426,9 +485,10 @@ fn Render(sc: EngineScene.Scene, cam: EngineScene.Camera, img: EngineImage.Image
                     const before = rs.drawn;
                     var j: int32 = 2;
                     while (j < count) {
-                        Raster.DrawProjected(img, poly.Get(0), poly.Get(j-1), poly.Get(j),
+                        if(realtimeOn){Assert(mode.DrawGi(img,poly.Get(0),poly.Get(j-1),poly.Get(j),e.material.albedo,rs,e.material.texture,ortho));}
+                        else{Raster.DrawProjected(img, poly.Get(0), poly.Get(j-1), poly.Get(j),
                             e.material.albedo, rs, depth, SHADOW_SIZE, light_vp, needShadow,
-                            ambient, e.material.texture, ortho);
+                            ambient, e.material.texture, ortho);}
                         j += 1;
                     }
                     // Public statistics count source triangles, not fan pieces.
