@@ -1,0 +1,239 @@
+--- a/GuiMetalProvider.m
++++ b/GuiMetalProvider.m
+@@ -5,6 +5,7 @@
+ #include <stdlib.h>
+ #include <string.h>
+ #include "GuiMetalProvider.h"
++#include "GuiCaptureProvider.h"
+ #define MAX_PIXELS 2097152LL
+ #define MAX_SURFACES 4
+ #define MAX_AGGREGATE_PIXELS 8388608ULL
+@@ -45,6 +46,7 @@
+ @property uint32_t width,height;
+ @property BOOL lost;
+ @property uint64_t owner,handle;
++@property uint64_t captureOwner,frameGeneration;
+ @property(strong) id<MTLDevice> device;
+ @property(strong) id<MTLCommandQueue> queue;
+ @property(strong) id<MTLRenderPipelineState> pipeline;
+@@ -58,6 +60,7 @@
+ static WGSurface *slots[MAX_SURFACES];
+ static pthread_mutex_t mutex=PTHREAD_MUTEX_INITIALIZER;
+ static uint64_t nonce=0,serial=0,allocated=0,textureAllocated=0;
++static uint64_t capture_owner_locked(bool create);
+ static uint64_t owner(void){uint64_t id=0;return pthread_threadid_np(NULL,&id)?0:id;}
+ static int find(int64_t handle,WGSurface **out){
+     if(handle<=0)return WG_STALE;for(int i=0;i<MAX_SURFACES;i++)if(slots[i]&&slots[i].handle==(uint64_t)handle){if(!owner()||slots[i].owner!=owner())return WG_OWNER;*out=slots[i];return WG_OK;}return WG_STALE;
+@@ -86,13 +89,14 @@
+         for(int i=0;i<MAX_SURFACES;i++)if(!slots[i]){index=i;break;}
+         if(index<0||allocated+pixels>MAX_AGGREGATE_PIXELS||serial>=UINT32_MAX)code=WG_LIMIT;
+         else if(thread){id<MTLDevice> device=MTLCreateSystemDefaultDevice();id<MTLCommandQueue> queue=[device newCommandQueue];id<MTLLibrary> lib=shaders(device);id<MTLRenderPipelineState> state=pipeline(device,lib,false);id<MTLRenderPipelineState> textureState=pipeline(device,lib,true);
+-            if(device&&queue&&state&&textureState){if(!nonce){uint32_t v=0;arc4random_buf(&v,sizeof(v));nonce=(v&0x7fffffffU);if(!nonce)nonce=1;}uint64_t token=(nonce<<32)|++serial;WGSurface *s=[WGSurface new];s.width=width;s.height=height;s.owner=thread;s.handle=token;s.device=device;s.queue=queue;s.pipeline=state;s.texturedPipeline=textureState;s.textures=[NSMutableDictionary new];slots[index]=s;allocated+=pixels;*out=(int64_t)token;code=WG_OK;}}
++            if(device&&queue&&state&&textureState){if(!nonce){uint32_t v=0;arc4random_buf(&v,sizeof(v));nonce=(v&0x7fffffffU);if(!nonce)nonce=1;}uint64_t token=(nonce<<32)|++serial;WGSurface *s=[WGSurface new];s.width=width;s.height=height;s.owner=thread;s.handle=token;s.captureOwner=capture_owner_locked(true);s.device=device;s.queue=queue;s.pipeline=state;s.texturedPipeline=textureState;s.textures=[NSMutableDictionary new];slots[index]=s;allocated+=pixels;*out=(int64_t)token;code=WG_OK;}}
+         }@catch(NSException *e){(void)e;code=WG_DEVICE;}@finally{pthread_mutex_unlock(&mutex);}
+     }return code;
+ }
+ static Vertex vertex(int64_t x,int64_t y,Command c){return (Vertex){(float)x,(float)y,((c.rgb>>16)&255)/255.0f,((c.rgb>>8)&255)/255.0f,(c.rgb&255)/255.0f,c.alpha/255.0f,0,0};}
+ static Vertex textured_vertex(int64_t x,int64_t y,uint32_t u,uint32_t v,Command c){Vertex result=vertex(x,y,c);result.x/=256.0f;result.y/=256.0f;result.u=u/65536.0f;result.v=v/65536.0f;return result;}
+ static int render(WGSurface *s,const Command *cmd,uint32_t count,uint32_t clear){
++    if(s.frameGeneration>=INT64_MAX)return WG_LIMIT;
+     // Complete resource admission before any render target/encoder allocation.
+     for(uint32_t i=0;i<count;i++)if(cmd[i].kind==3&&!s.textures[@(cmd[i].texture)])return WG_STALE;
+     MTLTextureDescriptor *td=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:s.width height:s.height mipmapped:NO];td.storageMode=MTLStorageModeShared;td.usage=MTLTextureUsageRenderTarget;
+@@ -104,7 +108,7 @@
+     id<MTLCommandBuffer> buffer=[s.queue commandBuffer];id<MTLRenderCommandEncoder> enc=[buffer renderCommandEncoderWithDescriptor:pass];if(!buffer||!enc)return WG_DEVICE;
+     [enc setRenderPipelineState:s.pipeline];[enc setCullMode:MTLCullModeNone];float size[2]={(float)s.width,(float)s.height};[enc setVertexBytes:size length:sizeof(size) atIndex:1];if(count)[enc setVertexBuffer:vertices offset:0 atIndex:0];
+     for(uint32_t i=0;i<count;i++){Command c=cmd[i];if(c.kind==3){[enc setRenderPipelineState:s.texturedPipeline];[enc setFragmentTexture:s.textures[@(c.texture)] atIndex:0];int mode=c.sampler;[enc setFragmentBytes:&mode length:sizeof(mode) atIndex:0];}else{[enc setRenderPipelineState:s.pipeline];}[enc setScissorRect:(MTLScissorRect){c.clipx,c.clipy,c.clipw,c.cliph}];[enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:i*6 vertexCount:c.kind==1?6:3];}
+-    [enc endEncoding];[buffer commit];[buffer waitUntilCompleted];if(buffer.status!=MTLCommandBufferStatusCompleted)return WG_DEVICE;s.frame=candidate;return WG_OK;
++    [enc endEncoding];[buffer commit];[buffer waitUntilCompleted];if(buffer.status!=MTLCommandBufferStatusCompleted)return WG_DEVICE;s.frame=candidate;s.frameGeneration++;return WG_OK;
+ }
+ int32_t wg_gui_submit(int64_t handle,const uint8_t *packet,size_t length){
+     if(!packet||length<32||length>MAX_PACKET)return WG_INVALID;int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);WGSurface *s=nil;uint8_t *copy=NULL;Command *commands=NULL;
+@@ -138,3 +142,5 @@
+     }}@catch(NSException *e){(void)e;code=WG_DEVICE;}@finally{free(staged);pthread_mutex_unlock(&mutex);}}return code;
+ }
+ int32_t wg_gui_texture_close(int64_t surface,int64_t texture){if(texture<=0)return WG_STALE;int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);WGSurface*s=nil;@try{code=find(surface,&s);if(code==WG_OK){NSNumber*key=@((uint64_t)texture);id<MTLTexture> item=s.textures[key];if(!item)code=WG_STALE;else{uint64_t pixels=(uint64_t)item.width*item.height;s.texturePixels-=pixels;textureAllocated-=pixels;[s.textures removeObjectForKey:key];}}}@catch(NSException*e){(void)e;code=WG_DEVICE;}@finally{pthread_mutex_unlock(&mutex);}}return code;}
++
++#include "GuiCaptureProvider.inc"
+--- /dev/null
++++ b/GuiCaptureProvider.h
+@@ -0,0 +1,14 @@
++#ifndef WANG_GUI_CAPTURE_PROVIDER_H
++#define WANG_GUI_CAPTURE_PROVIDER_H
++#include "GuiMetalProvider.h"
++/* Private compiler-maintainer typed adapter candidate. Never user raw FFI. */
++enum { WGC_BUSY=9,WGC_PENDING=10,WGC_FRAME_CHANGED=11 };
++enum { WGC_POLL_PENDING=1,WGC_POLL_READY=2,WGC_POLL_FAILED=3 };
++int32_t wg_gui_frame_generation(int64_t source,int64_t *generation);
++int32_t wg_gui_capture_open(int64_t source,int32_t slots,int64_t maxBytes,int64_t *session,int32_t *stride,int64_t *frameBytes);
++int32_t wg_gui_capture_submit(int64_t session,int64_t frameGeneration,int64_t captureUs,int64_t *ticket);
++int32_t wg_gui_capture_poll(int64_t session,int64_t ticket,int32_t *state,int64_t *frameGeneration,int64_t *captureUs);
++int32_t wg_gui_capture_read(int64_t session,int64_t ticket,uint8_t *out,size_t cap,size_t *written);
++int32_t wg_gui_capture_discard(int64_t session,int64_t ticket);
++int32_t wg_gui_capture_close(int64_t session);
++#endif
+--- /dev/null
++++ b/GuiCaptureProvider.inc
+@@ -0,0 +1,162 @@
++// Included by existing GuiMetalProvider.m, sharing exact owned source
++// surface/registry mutex and immutable committed image. Separate fixed
++// staging buffers and copy queue; no waitUntilCompleted in capture.
++#define CAPTURE_SESSIONS 4
++#define CAPTURE_MAX_BYTES (256ULL*1024*1024)
++@interface WGCapSlot : NSObject
++@property uint64_t ticket,frameGeneration;
++@property int64_t captureUs;
++@property(strong) id<MTLBuffer> buffer;
++@property(strong) id<MTLCommandBuffer> command;
++@property(strong) id<MTLTexture> frame;
++@end
++@implementation WGCapSlot
++@end
++@interface WGCap : NSObject
++@property uint64_t handle,owner,source,totalBytes;
++@property uint32_t width,height,stride;
++@property NSUInteger length;
++@property int64_t lastCaptureUs;
++@property BOOL retired;
++@property(strong) id<MTLCommandQueue> queue;
++@property(strong) NSArray<WGCapSlot*> *staging;
++@end
++@implementation WGCap
++@end
++static WGCap *captureSessions[CAPTURE_SESSIONS];
++static uint64_t captureBytes=0,captureOwnerSerial=0;
++static pthread_key_t captureKey;
++static pthread_once_t captureOnce=PTHREAD_ONCE_INIT;
++static bool captureKeyReady=false;
++static bool capture_terminal(id<MTLCommandBuffer> command){
++    MTLCommandBufferStatus status=command.status;
++    return command&&(status==MTLCommandBufferStatusCompleted||status==MTLCommandBufferStatusError);
++}
++static void capture_clear(WGCapSlot *slot){
++    slot.ticket=0;slot.frameGeneration=0;slot.captureUs=0;slot.command=nil;slot.frame=nil;
++}
++static void capture_reap_locked(void){
++    for(int i=0;i<CAPTURE_SESSIONS;i++){
++        WGCap *c=captureSessions[i];if(!c||!c.retired)continue;
++        bool pending=false;
++        for(WGCapSlot *slot in c.staging){if(!slot.ticket)continue;if(capture_terminal(slot.command))capture_clear(slot);else pending=true;}
++        if(!pending){captureBytes-=c.totalBytes;captureSessions[i]=nil;}
++    }
++}
++static void capture_owner_exit(void *value){
++    uint64_t token=(uint64_t)(uintptr_t)value;if(!token)return;
++    @autoreleasepool{pthread_mutex_lock(&mutex);@try{
++        for(int i=0;i<CAPTURE_SESSIONS;i++){WGCap *c=captureSessions[i];if(c&&c.owner==token)c.retired=YES;}
++        capture_reap_locked();
++    }@finally{pthread_mutex_unlock(&mutex);}}
++}
++static void capture_make_key(void){captureKeyReady=pthread_key_create(&captureKey,capture_owner_exit)==0;}
++static uint64_t capture_owner_locked(bool create){
++    if(pthread_once(&captureOnce,capture_make_key)!=0||!captureKeyReady)return 0;
++    uint64_t token=(uint64_t)(uintptr_t)pthread_getspecific(captureKey);
++    if(!token&&create){
++        if(captureOwnerSerial>=INT64_MAX)return 0;token=++captureOwnerSerial;
++        if(pthread_setspecific(captureKey,(void*)(uintptr_t)token)!=0)return 0;
++    }
++    return token;
++}
++static int capture_find_locked(int64_t handle,WGCap **out){
++    if(handle<=0)return WG_STALE;capture_reap_locked();
++    for(int i=0;i<CAPTURE_SESSIONS;i++){
++        WGCap *c=captureSessions[i];if(!c||c.handle!=(uint64_t)handle)continue;
++        if(c.retired)return WG_STALE;uint64_t token=capture_owner_locked(false);
++        if(!token||c.owner!=token)return WG_OWNER;*out=c;return WG_OK;
++    }
++    return WG_STALE;
++}
++static int capture_source_locked(int64_t handle,WGSurface **out){
++    int code=find(handle,out);if(code)return code;
++    uint64_t token=capture_owner_locked(false);
++    if(!token||(*out).captureOwner!=token)return WG_OWNER;
++    if((*out).lost)return WG_DEVICE;
++    return WG_OK;
++}
++static WGCapSlot *capture_ticket(WGCap *c,int64_t ticket){
++    if(ticket<=0)return nil;for(WGCapSlot *slot in c.staging)if(slot.ticket==(uint64_t)ticket)return slot;return nil;
++}
++static WGCapSlot *capture_oldest(WGCap *c){
++    WGCapSlot *out=nil;for(WGCapSlot *slot in c.staging)if(slot.ticket&&(!out||slot.ticket<out.ticket))out=slot;return out;
++}
++int32_t wg_gui_frame_generation(int64_t source,int64_t *generation){
++    if(!generation)return WG_INVALID;*generation=0;int code=WG_DEVICE;
++    @autoreleasepool{pthread_mutex_lock(&mutex);@try{WGSurface *s=nil;code=capture_source_locked(source,&s);if(!code){if(!s.frame||!s.frameGeneration)code=WG_NO_FRAME;else *generation=(int64_t)s.frameGeneration;}}
++    @catch(NSException *e){(void)e;code=WG_DEVICE;*generation=0;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_open(int64_t source,int32_t count,int64_t maxBytes,int64_t *session,int32_t *stride,int64_t *frameBytes){
++    if(!session||!stride||!frameBytes)return WG_INVALID;*session=0;*stride=0;*frameBytes=0;
++    if(count<2||count>8||maxBytes<1||maxBytes>(int64_t)CAPTURE_MAX_BYTES)return WG_LIMIT;
++    int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);@try{do{
++        capture_reap_locked();WGSurface *s=nil;code=capture_source_locked(source,&s);if(code)break;
++        uint64_t pitch=((uint64_t)s.width*4+255)&~255ULL;
++        uint64_t bytes=pitch*s.height;uint64_t total=bytes*(uint64_t)count;
++        if(!s.width||!s.height||pitch>INT32_MAX||bytes>INT64_MAX||total>(uint64_t)maxBytes||total>CAPTURE_MAX_BYTES-captureBytes||serial>=UINT32_MAX){code=WG_LIMIT;break;}
++        int index=-1;for(int i=0;i<CAPTURE_SESSIONS;i++)if(!captureSessions[i]){index=i;break;}
++        if(index<0){code=WG_CAP;break;}
++        id<MTLCommandQueue> queue=[s.device newCommandQueue];if(!queue){code=WG_DEVICE;break;}
++        NSMutableArray<WGCapSlot*> *staging=[NSMutableArray arrayWithCapacity:count];
++        for(int i=0;i<count;i++){WGCapSlot *slot=[WGCapSlot new];slot.buffer=[s.device newBufferWithLength:(NSUInteger)bytes options:MTLResourceStorageModeShared];if(!slot.buffer)break;[staging addObject:slot];}
++        if(staging.count!=(NSUInteger)count){code=WG_LIMIT;break;}
++        WGCap *c=[WGCap new];c.handle=(nonce<<32)|++serial;c.owner=s.captureOwner;c.source=s.handle;
++        c.width=s.width;c.height=s.height;c.stride=(uint32_t)pitch;c.length=(NSUInteger)bytes;c.totalBytes=total;
++        c.lastCaptureUs=-1;c.queue=queue;c.staging=[staging copy];captureSessions[index]=c;captureBytes+=total;
++        *session=(int64_t)c.handle;*stride=(int32_t)c.stride;*frameBytes=(int64_t)c.length;code=WG_OK;
++    }while(0);}@catch(NSException *e){(void)e;code=WG_DEVICE;*session=0;*stride=0;*frameBytes=0;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_submit(int64_t session,int64_t frameGeneration,int64_t captureUs,int64_t *ticket){
++    if(!ticket)return WG_INVALID;*ticket=0;if(frameGeneration<=0||captureUs<0)return WG_INVALID;
++    int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);WGCap *c=nil;WGCapSlot *slot=nil;@try{do{
++        code=capture_find_locked(session,&c);if(code)break;WGSurface *s=nil;code=capture_source_locked((int64_t)c.source,&s);if(code)break;
++        if(!s.frame){code=WG_NO_FRAME;break;}
++        if((uint64_t)frameGeneration!=s.frameGeneration||s.width!=c.width||s.height!=c.height){code=WGC_FRAME_CHANGED;break;}
++        if(captureUs<=c.lastCaptureUs){code=WG_INVALID;break;}
++        for(WGCapSlot *item in c.staging)if(!item.ticket){slot=item;break;}
++        if(!slot){code=WGC_BUSY;break;}if(serial>=UINT32_MAX){code=WG_LIMIT;break;}
++        id<MTLTexture> frame=s.frame;id<MTLCommandBuffer> command=[c.queue commandBuffer];if(!command){code=WG_DEVICE;break;}
++        id<MTLBlitCommandEncoder> blit=[command blitCommandEncoder];if(!blit){code=WG_DEVICE;break;}
++        [blit copyFromTexture:frame sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0)
++            sourceSize:MTLSizeMake(c.width,c.height,1) toBuffer:slot.buffer destinationOffset:0
++            destinationBytesPerRow:c.stride destinationBytesPerImage:c.length];
++        [blit endEncoding];
++        slot.ticket=(nonce<<32)|++serial;slot.frameGeneration=(uint64_t)frameGeneration;slot.captureUs=captureUs;slot.command=command;slot.frame=frame;
++        [command addCompletedHandler:^(id<MTLCommandBuffer> completed){(void)completed;@autoreleasepool{pthread_mutex_lock(&mutex);@try{capture_reap_locked();}@finally{pthread_mutex_unlock(&mutex);}}}];
++        [command commit];c.lastCaptureUs=captureUs;*ticket=(int64_t)slot.ticket;code=WG_OK;
++    }while(0);}@catch(NSException *e){(void)e;code=WG_DEVICE;*ticket=0;
++        // A command that may have been enqueued owns buffers and the source.
++        // Never recycle it on an indeterminate submit exception.
++        if(slot&&slot.ticket){if(slot.command.status==MTLCommandBufferStatusNotEnqueued)capture_clear(slot);else if(c)c.retired=YES;}
++    }@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_poll(int64_t session,int64_t ticket,int32_t *state,int64_t *frameGeneration,int64_t *captureUs){
++    if(!state||!frameGeneration||!captureUs)return WG_INVALID;*state=0;*frameGeneration=0;*captureUs=0;
++    int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);@try{WGCap *c=nil;code=capture_find_locked(session,&c);if(!code){WGCapSlot *slot=capture_ticket(c,ticket);if(!slot)code=WG_STALE;else{
++        MTLCommandBufferStatus status=slot.command.status;
++        *state=status==MTLCommandBufferStatusCompleted?WGC_POLL_READY:status==MTLCommandBufferStatusError?WGC_POLL_FAILED:WGC_POLL_PENDING;
++        *frameGeneration=(int64_t)slot.frameGeneration;*captureUs=slot.captureUs;
++    }}}@catch(NSException *e){(void)e;code=WG_DEVICE;*state=0;*frameGeneration=0;*captureUs=0;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_read(int64_t session,int64_t ticket,uint8_t *out,size_t cap,size_t *written){
++    if(!written)return WG_INVALID;*written=0;int code=WG_DEVICE;
++    @autoreleasepool{pthread_mutex_lock(&mutex);@try{do{
++        WGCap *c=nil;code=capture_find_locked(session,&c);if(code)break;WGCapSlot *slot=capture_ticket(c,ticket);if(!slot){code=WG_STALE;break;}
++        if(slot!=capture_oldest(c)){code=WGC_BUSY;break;}if(!capture_terminal(slot.command)){code=WGC_PENDING;break;}
++        if(slot.command.status!=MTLCommandBufferStatusCompleted){code=WG_DEVICE;break;}
++        if(!out||cap<c.length){code=WG_LIMIT;break;}const uint8_t *src=slot.buffer.contents;if(!src){code=WG_DEVICE;break;}
++        // One explicit consumer-owned copy, after the genuine fence only.
++        // Never expose unspecified GPU row padding or backend buffer memory.
++        size_t used=(size_t)c.width*4;for(uint32_t y=0;y<c.height;y++){size_t at=(size_t)y*c.stride;memcpy(out+at,src+at,used);memset(out+at+used,0,c.stride-used);}
++        *written=c.length;capture_clear(slot);code=WG_OK;
++    }while(0);}@catch(NSException *e){(void)e;code=WG_DEVICE;*written=0;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_discard(int64_t session,int64_t ticket){
++    int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);@try{WGCap *c=nil;code=capture_find_locked(session,&c);if(!code){WGCapSlot *slot=capture_ticket(c,ticket);if(!slot)code=WG_STALE;else if(slot!=capture_oldest(c))code=WGC_BUSY;else if(!capture_terminal(slot.command))code=WGC_PENDING;else capture_clear(slot);}}
++    @catch(NSException *e){(void)e;code=WG_DEVICE;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
++int32_t wg_gui_capture_close(int64_t session){
++    int code=WG_DEVICE;@autoreleasepool{pthread_mutex_lock(&mutex);@try{WGCap *c=nil;code=capture_find_locked(session,&c);if(!code){for(WGCapSlot *slot in c.staging){if(slot.ticket){code=WGC_BUSY;break;}}if(!code){c.retired=YES;capture_reap_locked();}}}
++    @catch(NSException *e){(void)e;code=WG_DEVICE;}@finally{pthread_mutex_unlock(&mutex);}}return code;
++}
