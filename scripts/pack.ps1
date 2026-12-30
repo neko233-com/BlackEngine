@@ -24,6 +24,7 @@ $overrides=Get-BeWindowsAppOverrides $PSBoundParameters
 $release=Get-BeWindowsReleasePlan -Version $Version -Msi:$Msi @overrides
 if ($Both -and ($Msi -or $Plan)) {throw 'Use pack-release.ps1 -Plan to inspect both formats'}
 if ($Plan) { $release | ConvertTo-Json -Depth 5 -Compress; return }
+$null=& "$root/tools/verify-wang-toolchain.ps1" -Root $root
 if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchitecture -ne 'X64') {
     throw 'Windows x64 release tooling requires a Windows x64 host.'
 }

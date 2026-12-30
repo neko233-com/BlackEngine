@@ -8,6 +8,7 @@ $ErrorActionPreference='Stop'
 Set-StrictMode -Version Latest
 $root=Split-Path $PSScriptRoot
 . "$root/scripts/desktop-distribution.ps1"
+if ($Action -ceq 'Stage') { $null=& "$root/tools/verify-wang-toolchain.ps1" -Root $root }
 $plan=Get-BeDesktopPlan -Target $Target -Profile $Profile -WithModel:$WithModel -WithDownloader:$WithDownloader
 if ($Action -eq 'Plan') { $plan | ConvertTo-Json -Compress -Depth 5; return }
 if ($plan.target -cne (Get-BeBootstrapTarget)) {throw 'Stage and Verify require the matching native host'}
