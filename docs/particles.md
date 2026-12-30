@@ -96,3 +96,48 @@ case is not qualified in this direct cohort. No test case removed/duplicated.
 No CanvasSystem, hit-test, render, GPU or physical display claim.
 
 Corrected actual raw receipt SHA-256 `8ee924d76253762c22413dac87ef50ff49c62e9096c3f34c29ce93f1c92c9d67`.
+
+## Canonical scoped Canvas painter/reference graph
+
+Official Wang1.0.11 canonical module import migration only, preserving
+existing CanvasSystem/WorldCanvas/Batch/etc. bodies, APIs, paths, fields,
+literals and original test case assertions. 32-source direct closure:
+28 official import alias plans (277 token spans) plus one explicitly
+reviewed exact three-span `text` module declaration and two qualified
+TextWidth/GlyphIndexOf API corrections after `E_IMPORT_ALIAS_SCOPE` (ordinary
+text fields/initializers/strings unchanged). Direct strict ownership
+869 functions/32 modules, zero diagnostics. Exact original two-fixture
+union: 3 additional product modules/11 official alias plans and two test
+fixtures/13 alias plans; 239 additional spans. Total 52 official semantic
+plans/516 spans + reviewed 3 spans = 519 aliases only, 11 product modules
++ 2 original fixture files; 25 dependency files unchanged.
+
+Initial direct E_REFACTOR_NAME (existing identifier) and fixture-only
+E_IMPORT_ALIAS_SITE (private manifest direct entry) refusals retained.
+Unique module-specific Pascal aliases and explicit private fixture entry
+fixed planning only; no body, compiler, dependency graph or public
+manifest compatibility workaround.
+
+Actual exact original linked cases on official Wang1.0.11 Mac ARM64,
+CWANG=0 strict:
+
+| Scope | strict functions/modules | Source | WBC | native |
+| --- | ---: | ---: | --- | ---: |
+| CanvasParticles (4 original) | 933/36 | 4/4 | prepare refused; zero executed | 4/4 |
+| CanvasEmitterRender (1 original) | 877/34 | 1/1 | prepare refused; zero executed | 1/1 |
+
+Both WBC JSON fixtures reported prepare failure
+`E_WBC_TEST_PREPARE / E_WBC_INCOMPLETE: mandatory module global initializer cannot be lowered`
+for every original case, not executed test failures or an actual WBC pass.
+No source/body bypass. Separate continuation ran only remaining native4
+and linked Source/WBC preparation witness/native1, not a repeated prior
+green Source4 or prior refused WBC4. This supersedes only the previously
+held original CanvasParticles4 and CanvasEmitterRender1 for Source/native.
+The original Flock Render case and other Canvas/GL/physical/editor graphs
+remain unqualified. No default renderer, GPU path, physical window, FPS
+or full engine claim.
+
+Raw direct strict SHA256 `9910057b6d9d42d8c5109861b07c170768f9c488f8347aa7692f4102488a0217`;
+fixture mode continuation summary `4ea5140b0745e212a5e233fe4aa8a51bd2ed5028e9560242afaf370bd913e507`;
+CanvasParticles WBC raw `683401e598119f1e6a3ec4913edec12719bdf27c10fbdaaadbddaa75cc3585c7` and
+CanvasEmitterRender WBC raw `45251432dd3b8f2c720bcd82a394e21c13ce525e31b2b712aa16192027244fc8`.
