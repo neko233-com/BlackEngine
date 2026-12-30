@@ -299,3 +299,19 @@ macOS arm64 的检查器与测试通过所有权检查，VM 与 native 各通过
 ## 格式依据
 
 字段和段号参见 Live2D 发布的 [model3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/model3.json.md)、[exp3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/exp3.json.md) 和 [motion3.json](https://github.com/Live2D/CubismSpecs/blob/master/FileFormats/motion3.json.md)。计算语义参考 [Expression Motion](https://docs.live2d.com/en/cubism-sdk-manual/expression/) 与 [Motion](https://docs.live2d.com/en/cubism-sdk-manual/motion/)。官方工程的资源组织示例见[添加模型](https://docs.live2d.com/en/cubism-sdk-tutorials/model-add-to-sample-project/)。
+
+## 当前 Wang1.0.11 纯离线模型验收 / Current offline source scope
+
+根包以 `src/Live2D.wang` 为入口，依赖内嵌 JsonWire，不需要外部 git/path 依赖。当前只验 Cubism3 JSON sidecar 文档/路径清单/参数与表情采样模型；未打开任何真实模型、纹理、音频、外部资源或原生运行时。历史原生/窗口/样例记录以上述原工具链为限，`src/Native.wang`、linked LipSync、视觉模型、宿主/渲染/外部资产图均未迁移或运行。
+
+官方 Wang1.0.11 CWANG=0，BlackEngine >=0.5.0，Mac ARM64 stock：strict核心150函数/4模块，文档85/3，诊断为零；原 Model3 + Playback6 用例各通过 Source/WBC/native（27次实际执行、无失败/跳过/不支持）。四次官方语义导入重命名58个准确区间：内嵌 JsonWire、ModelDocument、两文件 Live2DModel，均正式 preview/apply 通过；原业务逻辑、断言、保护字面量/注释、清单和其它未迁移源文件保持不变。实际凭证 `273d19974952f5e19fa53613e33789b3e1cee82867cec8b47cee397b9523e5ad`。独立命名核心安装尚待验证；无真实动画渲染、设备/窗口、Live2D 原生运行时、外部资产或 Full 验收。
+
+Current offline source only, exact original3+6 cases and independent document/core strict checks. No renderer or native/linked LipSync/asset claim. From the package root:
+
+```bash
+wang check . --ownership --json
+wang check src/Document.wang --ownership --json
+wang test tests/Model.test.wang --strict -j1 --result-json
+wang test tests/Playback.test.wang --strict -j1 --result-json
+# For each explicit file use --wbc --result-json or --native as selected.
+```
