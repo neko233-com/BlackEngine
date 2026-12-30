@@ -21,9 +21,15 @@ static const struct {const char *name,*request,*result;} pins[]={
     {"shadow","6a632b27e0c928655b0bc0e7cd0b340b8cdc36ef60745e273d891f1cfe7e42c8","f2fc355fed991c37baeaa18021c2c9de08e4328b79ba8d7f2289875eb4256e06"},
     {"four-bounce","8c34e259ecd7b7e0b5ec79e696ffd3d6eb671086fac9fa7444fee4c0a692af67","b72c9f274c659fa0244fc7e2b8b12d0c2d5e53367b03690358ab4143827b4623"},
     {"tie-boundary","3d0c6faa4b209ca965bb42ffbcb52ea593b37d2eb2a3c618fc9ab0c59daa3b1a","f16bf8bafd88877bcfacb357aca9384504dd751bf135a5d755518078e096eed7"},
-    {"tie-blocked","087ed06652545d20b61d19b082823e849f403b1ec0cf50ee6177f6315965332a","3b905628aee37be2467757ed7d70d17b228c0000af413f3b098df6818028b094"},
+    {"tie-blocked","087ed06652545d20b61d19b082823e849f403b1ec0cf50ee6177f6315965332a","040eb0c65f10a872810881166ded5787f8f19737d03f681d03be7e91a2d79337"},
     {"saturated","54d24f9182bba9c713d5aca99b1b85be17ac08d9d86778938b22b4c4b834a68b","fa132ed3477a5c46c2a1104b08c53749a7eca3e2ab4923b62145355f11fe5dba"},
     {"short-dark","a7721328e3ef2c97e2c8b42c2627e284ad3613bec0fbe1ac3c4d9c6e83e8fc8f","11f7cde1308513af3afb11be5cf6feb7d271a090030a0ca10c51b43998a87dec"},
+    {"negative-face-open","1a65217822219ce06a78cf368d94319dbecce9bde905c2c68d1b8cfa764580a3","9613a466a73b7ac8e6f0e132883e4187c10d23a92ddcad8b46802536a7660ffc"},
+    {"negative-face-blocked","35c9098bcde2e009bdc220430a322a653085aff71fdf858400f536a15f5e064d","f49aaddfd5d8bd4c7cf4e09f7d7fc18a27ac0a77aee40189f607d6170d70fb1d"},
+    {"negative-corner-open","f36cb5b9741c810c064750ccd4ad4737acb221154e91f3653f8f03ec6a20199d","0c78290f6e8abb04ae1af63d4143ee7902f50ec347142e67395ded241287614c"},
+    {"negative-corner-blocked","e18795b4c84047ba9b2385f7df1be168e8448288066479ed5314cd1e3b4ac81a","0a5142e1a54cba3561631928994cd0b566854951089979ec3b0b6182ec9454d6"},
+    {"last-step-exhausted","15c0a7dacf1c2122d5bd124728ed702dd7b071047d082f3826d69d0c239eb84a","8f8f17c948fe91590cce82b506efc2647a9c3fec3104b59f9a05a262308e857c"},
+    {"last-step-open","5702bcd92cfcfac20e2f4dc7cd624274d792a1bde9fd07e510a8080a87e197aa","1de7f0a112ce37360ce6ba55dfeecca1678623cc609b6108f82ec6d4c7535255"},
 };
 static NSData *pinned(NSString *path,NSUInteger cap,const char *expected){
     NSError *error=nil;NSDictionary *attrs=[[NSFileManager defaultManager] attributesOfItemAtPath:path error:&error];
@@ -102,7 +108,7 @@ int main(int argc,const char **argv){
         if(argc!=2)fail(@"usage: MetalProbe fixture-root");
         NSString *dir=[NSString stringWithUTF8String:argv[1]];
         NSError *error=nil;
-        NSData *shader=pinned([dir stringByAppendingPathComponent:@"IntegerGi.metal"],32768,"96efc3355908a26dddf4f69976bdd1994a179973169248fe3ca66a7540ea87e3");
+        NSData *shader=pinned([dir stringByAppendingPathComponent:@"IntegerGi.metal"],32768,"f9b161166411d4ffe4b01edd7c8e54e1302cfe8344053f0e2e8ea19f115cafef");
         NSString *source=[[NSString alloc] initWithData:shader encoding:NSUTF8StringEncoding];if(!source)fail(@"shader UTF8");
         NSMutableArray<NSData*> *requests=[NSMutableArray new],*results=[NSMutableArray new];
         for(unsigned i=0;i<sizeof(pins)/sizeof(pins[0]);i++){
@@ -121,7 +127,7 @@ int main(int argc,const char **argv){
         for(unsigned i=0;i<sizeof(pins)/sizeof(pins[0]);i++){
             compare(device,queue,direct,bounce,requests[i],results[i],[NSString stringWithUTF8String:pins[i].name]);
         }
-        puts("headless Metal exact seven fixture fences/readbacks PASS");
+        puts("headless Metal exact thirteen fixture fences/readbacks PASS");
     }
     return 0;
 }

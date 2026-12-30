@@ -13,13 +13,13 @@ def main():
     assert root.is_dir() and not given.is_symlink()
     here=Path(__file__).resolve().parent
     manifest=json.loads((here/'RealtimeGiMetalManifest.json').read_text())
-    assert len(manifest)==7 and len({r['name'] for r in manifest})==7
+    assert len(manifest)==13 and len({r['name'] for r in manifest})==13
     expect={r['name']:r for r in manifest}
     source=root/'IntegerGi.metal';stdout=root/'fixtures.out'
     assert source.is_file() and not source.is_symlink() and 0<source.stat().st_size<=32768
-    assert sha(source.read_bytes())=='96efc3355908a26dddf4f69976bdd1994a179973169248fe3ca66a7540ea87e3'
+    assert sha(source.read_bytes())=='f9b161166411d4ffe4b01edd7c8e54e1302cfe8344053f0e2e8ea19f115cafef'
     assert stdout.is_file() and not stdout.is_symlink() and 0<stdout.stat().st_size<=1048576
-    found={};lines=stdout.read_text().splitlines();assert len(lines)==7
+    found={};lines=stdout.read_text().splitlines();assert len(lines)==13
     for line in lines:
         name,a,b=line.split(':');assert name in expect and name not in found
         request=bytes.fromhex(a);result=bytes.fromhex(b);row=expect[name]
@@ -31,5 +31,5 @@ def main():
     for name,(req,res) in found.items():
         for ext,data in (('.bgi',req),('.bgr',res)):
             with open(root/(name+ext),'xb') as f:f.write(data)
-    print('exact seven BGI1/BGR1 fixture pairs')
+    print('exact thirteen BGI1/BGR1 fixture pairs')
 if __name__=='__main__':main()
