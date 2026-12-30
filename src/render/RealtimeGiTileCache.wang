@@ -24,6 +24,12 @@ pub class LightSpec{
 pub class PacketReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly Reused:bool;readonly Bytes:int32;}
 fn PacketBad(e:string,r:int64)->PacketReceipt{return new PacketReceipt{Ok:false,Error:e,Revision:r,Reused:false,Bytes:0};}
 
+pub class DirectionalReceipt{readonly Ok:bool;readonly Error:string;readonly Revision:int64;readonly TransportRevision:int64;readonly Reused:bool;readonly RayWorkBound:int64;}
+fn DirectionBad(e:string,r:int64,t:int64)->DirectionalReceipt{return new DirectionalReceipt{Ok:false,Error:e,Revision:r,TransportRevision:t,Reused:false,RayWorkBound:0};}
+// Tile anchor bound ensures exact anchor*8 falls inside the boundary logical
+// coordinate budget (±2^57). No world-large float conversion.
+fn DirectionAnchor(n:int64)->bool{return n>= -18014398509481984&&n<=18014398509481984;}
+
 pub class Cache{
     private Valid:bool;private Side:int32;private Budget:int32;private Planner:Clip.Tracker;
     private Active:bytes;private Scratch:bytes;private Mark:List<int32>;
@@ -32,6 +38,8 @@ pub class Cache{
     private Cx:int64;private Cy:int64;private Cz:int64;private Nx:int64;private Ny:int64;private Nz:int64;
     private LightRevision:int64;private Lights:List<int64>;private LightCount:int32;
     private Sr:int64;private Sg:int64;private Sb:int64;
+    private DirRevision:int64;private DirLevel:int32;private DirGeneration:int64;private DirGeometry:int64;private DirLighting:int64;
+    private DirSteps:int32;private DirBounces:int32;private DirTransport:Transport.Transport;private DirVolume:Grid.Volume;
     private PacketRevision:int64;private PacketSteps:int32;private PacketBounces:int32;private PacketWork:int64;private Cached:bytes;
     pub fn Ready()->bool{return self.Valid;}
     pub fn PublishedRevision()->int64{return self.Revision;}
@@ -42,7 +50,7 @@ pub class Cache{
     }
     fn Current(x:int64,y:int64,z:int64)->bool{return self.Initialized&&Within(x,y,z,self.X,self.Y,self.Z,self.Side as int64);}
     fn Future(x:int64,y:int64,z:int64)->bool{return Within(x,y,z,self.Nx,self.Ny,self.Nz,self.Side as int64);}
-    fn Invalidate(){self.LightRevision=0;self.PacketRevision=0;}
+    fn Invalidate(){self.LightRevision=0;self.PacketRevision=0;self.DirRevision=0;}
     pub fn Begin(cameraX:int64,cameraY:int64,cameraZ:int64,expectedRevision:int64,maxEntering:int32)->StageReceipt{
         if(!self.Valid||self.Token!=0){return StageBad("BusyOrInvalid",self.Revision);}
         if(maxEntering<0||maxEntering>self.Budget){return StageBad("InvalidBudget",self.Revision);}
@@ -126,16 +134,9 @@ pub class Cache{
             self.Lights.Set(at+3,p.Qx as int64);self.Lights.Set(at+4,p.Qy as int64);self.Lights.Set(at+5,p.Qz as int64);self.Lights.Set(at+6,p.Radius as int64);
             self.Lights.Set(at+7,p.R);self.Lights.Set(at+8,p.G);self.Lights.Set(at+9,p.B);
         }
-        self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;return true;
+        self.Sr=sr;self.Sg=sg;self.Sb=sb;self.LightCount=lights.Len() as int32;self.Revision+=1;self.LightRevision=self.Revision;self.PacketRevision=0;self.DirRevision=0;return true;
     }
-    pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->PacketReceipt{
-        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision){return PacketBad("StaleSceneOrLights",self.Revision);}
-        if(steps<1||steps>64||bounces<1||bounces>4||maxWork<1||maxWork>Transport.MaxRayWork){return PacketBad("InvalidBudget",self.Revision);}
-        const cells=self.Side*self.Side*self.Side*512;
-        const work=(cells as int64)*(6*(steps as int64)*(bounces as int64)+7*(steps as int64)*(self.LightCount as int64));
-        const length=Wire.RequestHeader+4*cells+28*self.LightCount;
-        if(work>maxWork||length>maxBytes||length>Wire.MaxRequestBytes){return PacketBad("BudgetExceeded",self.Revision);}
-        if(self.PacketRevision==self.Revision&&self.PacketSteps==steps&&self.PacketBounces==bounces&&self.PacketWork==work){return new PacketReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:true,Bytes:length};}
+    fn BuildVolume(bounces:int32)->Grid.Volume{
         const n=self.Side*8;const volume=Grid.New(0.0,0.0,0.0,n,n,n,1.0,bounces);
         for z in 0..n{for y in 0..n{for x in 0..n{
             const material=self.At(self.X+((x/8) as int64),self.Y+((y/8) as int64),self.Z+((z/8) as int64),x%8+8*(y%8+8*(z%8)));
@@ -149,12 +150,57 @@ pub class Cache{
             const z=(8*(self.Lights.Get(at+2)-self.Z) as float64)+(self.Lights.Get(at+5) as float64)/256.0;
             Assert(volume.Light(x,y,z,(self.Lights.Get(at+7) as float64)/256.0,(self.Lights.Get(at+8) as float64)/256.0,(self.Lights.Get(at+9) as float64)/256.0,(self.Lights.Get(at+6) as float64)/256.0));
         }
+        return volume;
+    }
+    pub fn PublishPacket(expectedRevision:int64,steps:int32,bounces:int32,maxWork:int64,maxBytes:int32)->PacketReceipt{
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision){return PacketBad("StaleSceneOrLights",self.Revision);}
+        if(steps<1||steps>64||bounces<1||bounces>4||maxWork<1||maxWork>Transport.MaxRayWork){return PacketBad("InvalidBudget",self.Revision);}
+        const cells=self.Side*self.Side*self.Side*512;
+        const work=(cells as int64)*(6*(steps as int64)*(bounces as int64)+7*(steps as int64)*(self.LightCount as int64));
+        const length=Wire.RequestHeader+4*cells+28*self.LightCount;
+        if(work>maxWork||length>maxBytes||length>Wire.MaxRequestBytes){return PacketBad("BudgetExceeded",self.Revision);}
+        if(self.PacketRevision==self.Revision&&self.PacketSteps==steps&&self.PacketBounces==bounces&&self.PacketWork==work){return new PacketReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:true,Bytes:length};}
+        const volume=self.BuildVolume(bounces);
         const packet=Wire.EncodeRequest(volume,steps,maxWork,maxBytes);
         if(!packet.Ok||packet.Data.Len()!=length){return PacketBad(packet.Error,self.Revision);}
         // Explicit owned copy; the fresh packet never becomes a borrowed field.
         const owned=Bytes.New(length);for i in 0..length{owned[i]=packet.Data[i];}
         self.Cached=owned;self.PacketRevision=self.Revision;self.PacketSteps=steps;self.PacketBounces=bounces;self.PacketWork=work;
         return new PacketReceipt{Ok:true,Error:"",Revision:self.Revision,Reused:false,Bytes:length};
+    }
+    // Single owner-private reusable coarse source. The current normalized
+    // material snapshot is built once only when this exact scene/config changes.
+    // Logical level camera is supplied by caller (floor(world / 2^level)).
+    pub fn PrepareDirectional(expectedRevision:int64,level:int32,generation:int64,geometry:int64,lighting:int64,steps:int32,bounces:int32,maxWork:int64)->DirectionalReceipt{
+        const prior=self.DirTransport.PublishedRevision();
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision){return DirectionBad("StaleSceneOrLights",self.Revision,prior);}
+        if(self.LightCount!=0){return DirectionBad("DirectionalDirectUnsupported",self.Revision,prior);}
+        if(level<1||level>30||generation<=0||geometry<=0||lighting<=0||!DirectionAnchor(self.X)||!DirectionAnchor(self.Y)||!DirectionAnchor(self.Z)){return DirectionBad("DirectionalIdentity",self.Revision,prior);}
+        if(steps<1||steps>64||bounces<1||bounces>4||maxWork<1||maxWork>Transport.MaxRayWork){return DirectionBad("InvalidBudget",self.Revision,prior);}
+        const n=self.Side*8;const cells=n*n*n;const work=(cells as int64)*6*(steps as int64)*(bounces as int64);
+        if(work>maxWork){return DirectionBad("RayBudget",self.Revision,prior);}
+        if(self.DirRevision==self.Revision&&self.DirLevel==level&&self.DirGeneration==generation&&self.DirGeometry==geometry&&self.DirLighting==lighting&&self.DirSteps==steps&&self.DirBounces==bounces){
+            return new DirectionalReceipt{Ok:true,Error:"",Revision:self.Revision,TransportRevision:prior,Reused:true,RayWorkBound:0};
+        }
+        const volume=self.BuildVolume(bounces);
+        if(!self.DirTransport.Ready()){
+            const solver=Transport.Create(n,n,n,cells);const result=solver.SolveDirectional(volume,steps,maxWork,level,self.X*8,self.Y*8,self.Z*8,generation,geometry,lighting);
+            if(!result.Ok){return DirectionBad(result.Error,self.Revision,prior);}self.DirTransport=solver;
+        }else{
+            const result=self.DirTransport.SolveDirectional(volume,steps,maxWork,level,self.X*8,self.Y*8,self.Z*8,generation,geometry,lighting);
+            if(!result.Ok){return DirectionBad(result.Error,self.Revision,prior);}
+        }
+        self.DirVolume=volume;self.DirRevision=self.Revision;self.DirLevel=level;self.DirGeneration=generation;self.DirGeometry=geometry;self.DirLighting=lighting;self.DirSteps=steps;self.DirBounces=bounces;
+        return new DirectionalReceipt{Ok:true,Error:"",Revision:self.Revision,TransportRevision:self.DirTransport.PublishedRevision(),Reused:false,RayWorkBound:work};
+    }
+    // No per-face material reconstruction and no borrowed external transport.
+    // Pending camera stage or dirty/changed light revision cannot serve an old face.
+    pub fn FillDirectionalFace(expectedRevision:int64,boundary:Transport.BoundarySnapshot,face:int32,maxWork:int64,generation:int64,geometry:int64,lighting:int64)->DirectionalReceipt{
+        const prior=self.DirTransport.PublishedRevision();
+        if(self.Token!=0||!self.Initialized||expectedRevision!=self.Revision||self.LightRevision!=self.Revision||self.DirRevision!=self.Revision||self.DirGeneration!=generation||self.DirGeometry!=geometry||self.DirLighting!=lighting){return DirectionBad("StaleDirectionalSource",self.Revision,prior);}
+        const result=self.DirTransport.FillBoundaryFace(self.DirVolume,boundary,face,maxWork,generation,geometry,lighting);
+        if(!result.Ok){return DirectionBad(result.Error,self.Revision,prior);}
+        return new DirectionalReceipt{Ok:true,Error:"",Revision:self.Revision,TransportRevision:prior,Reused:false,RayWorkBound:result.RayWorkBound};
     }
     pub fn CopyPacket(expectedRevision:int64,maxBytes:int32)->bytes{
         if(expectedRevision!=self.Revision||self.PacketRevision!=self.Revision||self.PacketRevision==0||self.Cached.Len()>maxBytes){return Bytes.New(0);}
@@ -170,5 +216,6 @@ pub fn Create(side:int32,maxEntering:int32)->Cache{
     const lights:List<int64> = List.New();for i in 0..160{lights.Push(0);}
     return new Cache{Valid:valid,Side:side,Budget:scratch,Planner:Clip.Create(1,side,slots),Active:Bytes.New(slots*TileBytes),Scratch:Bytes.New(scratch*TileBytes),Mark:marks,
         X:0,Y:0,Z:0,Initialized:false,Revision:0,Token:0,Serial:0,Entering:0,Staged:0,Cx:0,Cy:0,Cz:0,Nx:0,Ny:0,Nz:0,LightRevision:0,Lights:lights,LightCount:0,Sr:0,Sg:0,Sb:0,
+        DirRevision:0,DirLevel:0,DirGeneration:0,DirGeometry:0,DirLighting:0,DirSteps:0,DirBounces:0,DirTransport:Transport.Create(0,0,0,0),DirVolume:Grid.New(0.0,0.0,0.0,3,3,3,1.0,1),
         PacketRevision:0,PacketSteps:0,PacketBounces:0,PacketWork:0,Cached:Bytes.New(0)};
 }
