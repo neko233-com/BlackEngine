@@ -78,4 +78,4 @@ wang test tests/GrassMesh.test.wang --strict -j1 --wbc
 wang test tests/GrassMesh.test.wang --strict -j1 --native
 ```
 
-Editing 与 Vegetation 使用相同命令，分别替换文件名。引擎联测 Engine.test.wang、可见 TidalGarden 和 Reef 示例整个当前依赖图尚未重新验收，不计入上述七项。
+Editing 与 Vegetation 使用相同命令，分别替换文件名。另在官方 1.0.11 精确引擎 Terrain/Wind/Image/Png/Deflate 源码图执行 Engine.test.wang：严格所有权 0 诊断（7 模块、114 函数），两项联测 Source/WBC/native 各 2/2（实际 Q8 地形高度与风样本、错误诊断接收者）。与上述独立七项合计每后端 9/9。可见 TidalGarden 和 Reef 示例整个当前依赖图尚未重新验收，不计入该范围。
