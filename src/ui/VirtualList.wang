@@ -18,12 +18,12 @@
 // Coordinates: y grows downward, matching Canvas.wang. scroll is the content
 // offset in px from the viewport top.
 
-import "../core/Bmath.wang" as bmath;
-import "../core/Image.wang" as image;
-import "Batch.wang" as batch;
-import "Event.wang" as event;
-import "Text.wang" as text;
-import "ScrollView.wang" as scroll_view;
+import "../core/Bmath.wang" as VirtualLayoutMath;
+import "../core/Image.wang" as VirtualListImage;
+import "Batch.wang" as VirtualListBatch;
+import "Event.wang" as VirtualListEvent;
+import "Text.wang" as VirtualListText;
+import "ScrollView.wang" as VirtualListScroll;
 
 @Version("1")
 
@@ -38,21 +38,26 @@ pub interface VirtualSource {
 // One pooled row control. `index` == -1 means the slot is free (recycled).
 pub class VirtualRow {
     index: int64;
-    rect: bmath.Rect;
+    rect: VirtualLayoutMath.Rect;
     label: string;
     color: int64;
 
     fn Layout(x: float64, y: float64, w: float64, h: float64) {
         if (self.rect.x == x && self.rect.y == y && self.rect.w == w && self.rect.h == h) { return; }
-        self.rect = new bmath.Rect { x: x, y: y, w: w, h: h };
+        self.rect = new VirtualLayoutMath.Rect { x: x, y: y, w: w, h: h };
+    }
+
+    // Only the explicit retained fixed profile owns this Rect mutably.
+    fn LayoutRetained(x:float64,y:float64,w:float64,h:float64) {
+        self.rect.x=x;self.rect.y=y;self.rect.w=w;self.rect.h=h;
     }
 }
 
 class HeldList { owner: Rc<VirtualList>; }
-class HeldRowRect { owner: Rc<bmath.Rect>; }
+class HeldRowRect { owner: Rc<VirtualLayoutMath.Rect>; }
 
 pub class VirtualList {
-    view: bmath.Rect;
+    view: VirtualLayoutMath.Rect;
     source: VirtualSource;
     variable: bool;
     fixed_h: float64;
@@ -66,10 +71,13 @@ pub class VirtualList {
     cache: List<float64>;
     first_top: float64;
     refilled: int64;
+    retained_fixed: bool;
+    visible_cap: int64;
+    row_rect_constructions: int64;
 
     fn Measure(i: int64) -> float64 {
         var h = self.source.RowHeight(i);
-        if (!event.IsFinite(h) || h < 0.0) { h = self.estimate_h; }
+        if (!VirtualListEvent.IsFinite(h) || h < 0.0) { h = self.estimate_h; }
         while (self.cache.Len() <= i) {
             self.cache.Push(self.estimate_h);
         }
@@ -77,12 +85,24 @@ pub class VirtualList {
         return h;
     }
 
+    fn RetainedReady() -> bool {
+        const n=self.source.Count();
+        if(n<0 || n>1000000000 || self.visible_cap<2 || self.visible_cap>128){return false;}
+        if(!VirtualListEvent.RectIsFinite(self.view.x,self.view.y,self.view.w,self.view.h) ||
+           !VirtualListEvent.IsFinite(self.fixed_h) || !VirtualListEvent.IsFinite(self.spacing)){return false;}
+        if(self.view.x < -1000000.0 || self.view.x > 1000000.0 || self.view.y < -1000000.0 || self.view.y > 1000000.0 ||
+           self.view.w<=0.0 || self.view.w>1000000.0 || self.view.h<=0.0 || self.view.h>1000000.0 ||
+           self.fixed_h<1.0 || self.fixed_h>1000000.0 || self.spacing<0.0 || self.spacing>1000000.0){return false;}
+        return self.view.h/(self.fixed_h+self.spacing)+2.0 <= self.visible_cap as float64;
+    }
+
     fn HasViewport() -> bool {
+        if(self.retained_fixed){return self.RetainedReady();}
         var height = self.fixed_h;
         if (self.variable) { height = self.estimate_h; }
-        return event.RectIsFinite(self.view.x, self.view.y, self.view.w, self.view.h) &&
+        return VirtualListEvent.RectIsFinite(self.view.x, self.view.y, self.view.w, self.view.h) &&
             self.view.w > 0.0 && self.view.h > 0.0 &&
-            event.IsFinite(height) && height >= 0.0 && event.IsFinite(self.spacing);
+            VirtualListEvent.IsFinite(height) && height >= 0.0 && VirtualListEvent.IsFinite(self.spacing);
     }
 
     fn ReleaseRows() {
@@ -99,6 +119,7 @@ pub class VirtualList {
 
     fn Rebuild(viewportReady: bool, measuredFrom: int64, measuredThrough: int64) {
         const n = self.source.Count();
+        if(self.retained_fixed && !viewportReady){self.ReleaseRows();return;}
         if (n <= 0) {
             self.scroll = 0.0;
             self.cache.Clear();
@@ -169,6 +190,8 @@ pub class VirtualList {
             k += 1;
         }
 
+        if(self.retained_fixed && self.last-self.first+1>self.visible_cap){self.ReleaseRows();return;}
+
         // Reconcile the pool: keep the slot already bound to the same Index (no
         // refill, no relayout), recycle a slot that left the viewport otherwise, and
         // only allocate a new control when the pool is exhausted.
@@ -185,7 +208,8 @@ pub class VirtualList {
                 self.refilled += 1;
                 slot.index = idx;
             }
-            self.pool.Get(slotIndex).Layout(self.view.x, self.view.y + py, self.view.w, h);
+            if(self.retained_fixed){self.pool.Get(slotIndex).LayoutRetained(self.view.x,self.view.y+py,self.view.w,h);}
+            else {self.pool.Get(slotIndex).Layout(self.view.x, self.view.y + py, self.view.w, h);}
             py += h + self.spacing;
             idx += 1;
         }
@@ -210,8 +234,9 @@ pub class VirtualList {
             }
             p += 1;
         }
-        const row = new VirtualRow { index: -1, rect: new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, label: "", color: 0 };
+        const row = new VirtualRow { index: -1, rect: new VirtualLayoutMath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }, label: "", color: 0 };
         self.pool.Push(row);
+        if(self.retained_fixed){self.row_rect_constructions+=1;}
         return self.pool.Len() - 1;
     }
 
@@ -269,6 +294,7 @@ pub class VirtualList {
     }
 
     fn SetVelocity(v: float64) {
+        if(self.retained_fixed && !VirtualListEvent.IsFinite(v)){self.ReleaseRows();return;}
         self.velocity = v;
     }
 
@@ -278,6 +304,7 @@ pub class VirtualList {
             self.Rebuild(ready, -1, -1);
             return;
         }
+        if(self.retained_fixed && !VirtualListEvent.IsFinite(self.scroll+self.velocity)){self.ReleaseRows();return;}
         self.scroll = self.scroll + self.velocity;
         self.velocity = self.velocity * 0.90;
         if (self.velocity > -1.0 && self.velocity < 1.0) {
@@ -291,7 +318,7 @@ pub class VirtualList {
 // construction
 // ---------------------------------------------------------------------------
 
-pub fn VlNew(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList {
+pub fn VlNew(view: VirtualLayoutMath.Rect, source: VirtualSource, variable: bool, fixed_h: float64, spacing: float64, estimate_h: float64) -> VirtualList {
     // Keep the original live viewport and source together in one owner.
     const held = new HeldList { owner: Rc.New(new VirtualList {
         view: view,
@@ -308,11 +335,30 @@ pub fn VlNew(view: bmath.Rect, source: VirtualSource, variable: bool, fixed_h: f
         cache: List.New(),
         first_top: 0.0,
         refilled: 0,
+        retained_fixed: false,
+        visible_cap: 0,
+        row_rect_constructions: 0,
     }) };
     const vl = held.owner.Get();
     vl.Rebuild(vl.HasViewport(), -1, -1);
     return vl;
 }
+
+// Explicit retained fixed-height profile. Invalid dimensions/count/cap leave
+// the pool unbound; repairing live viewport/source and stepping can recover.
+// This does not admit variable-measurement caches or arbitrary raw field writes.
+pub fn VlNewRetainedFixed(view:VirtualLayoutMath.Rect,source:VirtualSource,fixed_h:float64,spacing:float64,maxVisible:int64)->VirtualList {
+    const held=new HeldList{owner:Rc.New(new VirtualList{
+        view:view, source:source, variable:false, fixed_h:fixed_h, spacing:spacing, estimate_h:fixed_h,
+        scroll:0.0,velocity:0.0,pool:List.New(),first:-1,last:-1,cache:List.New(),first_top:0.0,refilled:0,
+        retained_fixed:true,visible_cap:maxVisible,row_rect_constructions:0,
+    })};
+    const vl=held.owner.Get();vl.Rebuild(vl.HasViewport(),-1,-1);return vl;
+}
+
+pub fn VlRetainedReady(vl:VirtualList)->bool {return vl.retained_fixed && vl.RetainedReady();}
+// Counts only row-owned Rect constructions, not query snapshots or all allocations.
+pub fn VlRowRectConstructions(vl:VirtualList)->int64 {return vl.row_rect_constructions;}
 
 // ---------------------------------------------------------------------------
 // height bookkeeping
@@ -401,9 +447,9 @@ fn PoolFind(vl: VirtualList, idx: int64) -> int64 {
 
 fn RowColor(i: int64) -> int64 {
     if (i % 2 == 0) {
-        return image.PackRgb(34, 35, 43);
+        return VirtualListImage.PackRgb(34, 35, 43);
     }
-    return image.PackRgb(40, 41, 50);
+    return VirtualListImage.PackRgb(40, 41, 50);
 }
 
 // ---------------------------------------------------------------------------
@@ -451,17 +497,19 @@ pub fn VlScrollbarVisible(vl: VirtualList) -> bool {
 }
 
 // Rect of the bound row for `index`; returns an empty rect when not bound.
-pub fn VlRowRect(vl: VirtualList, index: int64) -> bmath.Rect {
+pub fn VlRowRect(vl: VirtualList, index: int64) -> VirtualLayoutMath.Rect {
+    if(vl.retained_fixed && (index<0 || !vl.RetainedReady())){return new VirtualLayoutMath.Rect{x:0.0,y:0.0,w:0.0,h:0.0};}
     var p: int64 = 0;
     while (p < vl.pool.Len()) {
         const r = vl.pool.Get(p as int32);
         if (r.index == index) {
+            if(vl.retained_fixed){return new VirtualLayoutMath.Rect{x:r.rect.x,y:r.rect.y,w:r.rect.w,h:r.rect.h};}
             const retained = new HeldRowRect { owner: Rc.New(r.rect) };
             return retained.owner.Get();
         }
         p += 1;
     }
-    return new bmath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
+    return new VirtualLayoutMath.Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 };
 }
 
 // Tracked retained bytes: pooled Rows (fixed 64 B each) + label chars + measured
@@ -499,7 +547,7 @@ pub fn VlStep(vl: VirtualList) { vl.Step(); }
 // submission into the shared batch
 // ---------------------------------------------------------------------------
 
-fn FeedLabel(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: int64, clip: bmath.Rect) {
+fn FeedLabel(b: VirtualListBatch.BatchBuilder, x: float64, y: float64, s: string, color: int64, clip: VirtualLayoutMath.Rect) {
     if (s.Len() == 0 || y < clip.y || y + 7.0 > clip.y + clip.h) {
         return;
     }
@@ -508,9 +556,9 @@ fn FeedLabel(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: in
     const right = clip.x + clip.w;
     while (k < s.Len() && cx + 5.0 <= right) {
         const ch = s.Substr(k as int32, 1);
-        const g = text.GlyphIndexOf(ch);
+        const g = VirtualListText.GlyphIndexOf(ch);
         if (cx >= clip.x && g >= 0) {
-            batch.BatchGlyphQuad(b, cx, y, 5.0, 7.0, color, g);
+            VirtualListBatch.BatchGlyphQuad(b, cx, y, 5.0, 7.0, color, g);
         }
         cx += 6.0;
         k += 1;
@@ -519,7 +567,8 @@ fn FeedLabel(b: batch.BatchBuilder, x: float64, y: float64, s: string, color: in
 
 // Feed every bound row into the shared batch. Does not flush: the caller flushes
 // once so the list folds into the same merged batch as the rest of the UI.
-pub fn VlDraw(vl: VirtualList, b: batch.BatchBuilder) {
+pub fn VlDraw(vl: VirtualList, b: VirtualListBatch.BatchBuilder) {
+    if(vl.retained_fixed && !vl.RetainedReady()){return;}
     var p: int64 = 0;
     while (p < vl.pool.Len()) {
         const r = vl.pool.Get(p as int32);
@@ -527,11 +576,11 @@ pub fn VlDraw(vl: VirtualList, b: batch.BatchBuilder) {
             p += 1;
             continue;
         }
-        const clipped = scroll_view.ClipRect(r.rect, vl.view);
+        const clipped = VirtualListScroll.ClipRect(r.rect, vl.view);
         if (clipped.w > 0.0 && clipped.h > 0.0) {
-            batch.BatchQuad(b, clipped.x, clipped.y, clipped.w, clipped.h, r.color, -1);
+            VirtualListBatch.BatchQuad(b, clipped.x, clipped.y, clipped.w, clipped.h, r.color, -1);
             const ty = r.rect.y + (r.rect.h - 7.0) / 2.0;
-            FeedLabel(b, r.rect.x + 6.0, ty, r.label, image.PackRgb(200, 202, 210), clipped);
+            FeedLabel(b, r.rect.x + 6.0, ty, r.label, VirtualListImage.PackRgb(200, 202, 210), clipped);
         }
         p += 1;
     }
