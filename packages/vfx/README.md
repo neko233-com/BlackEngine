@@ -1,6 +1,6 @@
 # BlackEngine VFX
 
-纯 Wang 的固定 tick 粒子模拟。项目可在 `wang.toml` 的 `[dependencies]` 中加入指向此目录的 `vfx = { path = "../BlackEngine/packages/vfx" }`，再用 `import vfx;`。八个 `Vfx*` 函数和 VFX1 快照格式不变，见[模拟与绘制协议](../../docs/vfx.md)。
+纯 Wang 的固定 tick 粒子模拟。本包保留唯一 `src/Vfx.wang` 实现；新源码按 Wang1.0.11 使用大驼峰导入别名。独立命名安装待验，旧相对路径示例仅历史背景。八个 `Vfx*` 函数和 VFX1 快照格式不变，见[模拟与绘制协议](../../docs/vfx.md)。
 
 ## 从 Bursts 迁移
 
@@ -40,3 +40,7 @@ try {
 ```
 
 本机 release 编译器下 `build-lib packages/vfx --target server` 完整编入 21 个方法。项目级 [VFXGraph](../BlackEngine-VFXGraph/README.md) 还依赖额外的 JSON 模块，需独立验证。原生三包调用可用 `pwsh -NoProfile -File tools/test-stage-vfx.ps1` 复验，42 粒子的哈希为 `1153008816`。
+
+## 当前纯固定 tick 源码验收 / Current pure fixed-tick scope
+
+官方 Wang1.0.11 CWANG=0、BlackEngine >=0.5.0。Mac ARM64 strict 根21函数/1模块与原 `examples/BurstSlots.wang` 22/2 诊断为零。唯一正式语义 import preview/apply 将例子局部 `vfx` 改为 `VfxModel`，原100 tick（容量2最多4槽）全部断言、退役引用、快照恢复、模拟 packed draw 数据及原 hash 1598996709 均保留；实际原入口 Source 输出1598996709。仅在隔离 scratch 将原函数声明 `fn main()` 改为 `@Test fn BurstSlots()`，原同一完整函数体各 Source/WBC/native 通过1项，实际凭证 `07e9ad926c98ad1e1d75d871034ddd84037f9955c2f53d54fec9da8cc1dd24db`。私有测试适配不重复发布，`src/Vfx.wang` 和唯一源实现完全未改。独立命名安装待验。无渲染器、GPU、画面、设备、吞吐、FPS 或实际绘制声明。
