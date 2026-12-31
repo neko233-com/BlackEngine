@@ -14,4 +14,4 @@ Exact original dependency-free application entry and 5 original model tests: str
 
 `SLG template round=1 active_team=1 control=1:0 defender_hp=0`
 
-Named installed application checkout smoke is separate and pending. This is a headless rules starter; no visual rendering, platform/device, production-scale simulation or gameplay quality claim.
+Named installed application checkout smoke: actual free Linux x64 strict 11/2 and unchanged ordinary entry exact output, official two-row v3 lock e43e44a0 (shared source and clean generation). [Run 52879920112](https://github.com/neko233-com/BlackEngine/actions/runs/52879920112). Immutable source-only [release slg-template-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/slg-template-v0.1.0) freezes exact qualified branch source edd5de3e; no separate post-tag runtime repeat or library export API. This is a headless rules starter; no visual rendering, platform/device, production-scale simulation or gameplay quality claim.

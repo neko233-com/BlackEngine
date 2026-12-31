@@ -14,4 +14,4 @@ Exact original dependency-free application entry and 6 original model tests: str
 
 `SimulationManagement day=7 population=8 money=-48 food=52 goods=0 happiness=77`
 
-Named installed application checkout smoke is separate and pending. This is a headless rules starter; no visual rendering, platform/device, production-scale simulation or gameplay quality claim.
+Named installed application checkout smoke: actual free Linux x64 strict 8/2 and unchanged ordinary entry exact output, official two-row v3 lock e43e44a0 (shared source and clean generation). [Run 52879920112](https://github.com/neko233-com/BlackEngine/actions/runs/52879920112). Immutable source-only [release simulation-management-template-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/simulation-management-template-v0.1.0) freezes exact qualified branch source edd5de3e; no separate post-tag runtime repeat or library export API. This is a headless rules starter; no visual rendering, platform/device, production-scale simulation or gameplay quality claim.
