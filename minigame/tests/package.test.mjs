@@ -73,6 +73,7 @@ test('assemble and inspect carry per-platform packaging and ui policy', () => {
     assert.match(entry, /"ui":\{"input":"touch","touch":\{"tap":true,"drag":false,"menu":true,"choice":"off","zones":\[\{"key":"K","x":0\.7,"y":0\.7,"w":0\.15,"h":0\.2,"label":"返回"\}\]\}\}/);
     assert.doesNotMatch(entry, /"hd":/);
     assert.doesNotMatch(entry, /"backend":"webgpu"/);
+    assert.deepEqual(readFileSync(join(fixture.out,'hd-residency.js')),readFileSync(new URL('../runtime/hd-residency.js',import.meta.url)));
     assert.deepEqual(inspect(fixture.out, 'wechat'), summary);
     assert.throws(() => inspect(fixture.out, 'douyin'), /host/);
   } finally {

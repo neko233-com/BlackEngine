@@ -1166,3 +1166,109 @@ test('manifest cache refuses offline authority from another configured endpoint'
   const long=await session('https://cdn.example.invalid/'+('x'.repeat(512)),null);
   assert.match(long.error||'',/Invalid remote configuration/);assert.deepEqual(long.requests,[]);assert.equal(long.initialized,0);
 });
+
+const residencyPack={...hdPack,residentLayers:2};
+function residencyBatch(ids) {
+  return new Float32Array(ids.flatMap((tile,i)=>[.125+i/8,.75,1+i/4,-.5,tile,0x123456+i,.625,i/4]));
+}
+function remappedWitness(batch,tiles) {
+  const out=batch.slice();
+  for(let i=0;i<tiles.length;i++) out[i*8+4]=tiles[i];
+  return out;
+}
+
+test('bounded WebGPU HD residency maps exact current batch and gates pending draws',async()=>{
+  const loads=[],descriptors=[];
+  const {host,game,run}=fixture({load:path=>{loads.push(path);return hdImage(path);}});
+  const create=host.device.createTexture.bind(host.device);
+  host.device.createTexture=desc=>{
+    if(desc.label==='BlackEngine HD layers') descriptors.push(Array.from(desc.size));
+    return create(desc);
+  };
+  let app;
+  try {
+    game.batch=residencyBatch([4096,4097,31]);
+    app=await run({backend:'webgpu',hd:residencyPack});
+    assert.deepEqual(descriptors,[[16,8,2]]);
+    assert.deepEqual(loads,['atlas.png']);assert.equal(host.hdLayers.length,0);
+    host.pump(0);host.stopped();assert.equal(host.draws.length,0);assert.equal(app.stats().gpu.hdResidencyPending,true);
+    host.resize(400,800);host.emit('Hide');host.emit('Show');host.stopped();
+    await flush();assert.deepEqual(loads,['atlas.png',hdFiles[0],hdFiles[1]]);
+    assert.deepEqual(host.hdLayers.map(x=>x.layer),[0,1]);
+    host.pump(1);assert.deepEqual(host.draws,[3]);
+    assert.deepEqual(host.uploads.at(-1),new Uint8Array(game.batch.buffer));
+    assert.deepEqual(game.HEAPF32.slice(1,1+game.batch.length),game.batch);
+    assert.equal(app.stats().gpu.hdLayers,3);assert.equal(app.stats().gpu.hdResidentCapacity,2);assert.equal(app.stats().gpu.hdLoaded,2);
+    const firstUploads=host.uploads.length;
+    game.batch=residencyBatch([4097,4098,4097,31]);
+    host.pump(18);host.stopped();assert.deepEqual(host.draws,[3]);assert.equal(host.uploads.length,firstUploads);
+    await flush();assert.deepEqual(loads,['atlas.png',hdFiles[0],hdFiles[1],hdFiles[2]]);
+    assert.deepEqual(host.hdLayers.map(x=>x.layer),[0,1,0]); // slot1 pinned, slot0 reused
+    host.pump(19);assert.deepEqual(host.draws,[3,4]);
+    const expected=remappedWitness(game.batch,[4097,4096,4097,31]);
+    assert.deepEqual(host.uploads.at(-1),new Uint8Array(expected.buffer));assert.deepEqual(game.HEAPF32.slice(1,1+game.batch.length),game.batch);
+    const after=host.uploads.length;
+    host.pump(20);assert.equal(host.uploads.length,after);assert.deepEqual(host.draws,[3,4,4]);
+    assert.equal(app.stats().gpu.hdLoaded,2);
+    game.batch=residencyBatch([4096,4097,4098]);
+    assert.throws(()=>host.pump(40),/HD resident layer capacity exceeded/);
+    assert.deepEqual(loads,['atlas.png',...hdFiles]);assert.deepEqual(host.hdLayers.map(x=>x.layer),[0,1,0]);
+    assert.deepEqual(host.draws,[3,4,4]);assert.equal(host.uploads.length,after);assert.equal(app.stats().closed,true);
+  } finally {if(app)app.close();host.clean();}
+  // Explicit bounded mode cannot allocate via auto/Metal or silently fall back.
+  for(const backend of ['auto','metal']){
+    const refusal=fixture({load:hdImage});
+    await assert.rejects(refusal.run({backend,hd:residencyPack}),/requires explicit WebGPU or WebGL2/);
+    assert.deepEqual(refusal.host.contexts,[]);refusal.host.clean();
+  }
+  const unavailable=fixture({load:hdImage});let fallback=0;
+  const make=unavailable.host.device.createTexture.bind(unavailable.host.device);
+  unavailable.host.device.createTexture=desc=>{if(desc.label==='BlackEngine HD layers')throw Error('owned HD allocation refusal');return make(desc);};
+  await assert.rejects(unavailable.run({backend:'webgpu',hd:residencyPack},()=>{fallback++;throw Error('unexpected fallback');}),/No usable graphics backend/);
+  assert.equal(fallback,0);unavailable.host.clean();
+});
+
+test('bounded WebGL2 HD residency preserves physical slots and fails closed on upload',async()=>{
+  const loads=[],descriptors=[],uploads=[],draws=[],attempts=[];
+  let fail=false,destroyed=0;
+  const gl=()=>({limit:4096,uploadTexture(){return 'atlas';},
+    createArrayTexture({width,height,layers}){
+      descriptors.push([width,height,layers]);const resident=new Set();
+      return {texture:{handle:'hd'},width,height,layers,loaded(){return resident.size;},
+        setLayer(index,source){
+          attempts.push([index,source.image?'image':'pixels']);
+          assert(index>=0&&index<layers);
+          if(fail)throw Error('owned upload failure');
+          assert(source.image && source.image.width===width && source.image.height===height);
+          uploads.push(index);resident.add(index);
+        }};
+    },
+    draw(args){draws.push(args.batch?new Float32Array(args.batch.subarray(args.start,args.start+args.count*8)):null);},
+    destroy(){destroyed++;}
+  });
+  const {host,game,run}=fixture({load:path=>{loads.push(path);return hdImage(path);}});
+  host.api.createOffscreenCanvas=({width,height})=>({getContext(){return {clearRect(){},drawImage(){},getImageData(){return {data:new Uint8ClampedArray(width*height*4)};}};}});
+  let app;
+  try {
+    game.batch=residencyBatch([4096,4097,31]);
+    app=await run({backend:'webgl2',hd:residencyPack},gl);
+    assert.deepEqual(descriptors,[[16,8,2]]);host.pump(0);host.stopped();assert.deepEqual(draws,[]);
+    await flush();host.pump(1);assert.deepEqual(draws,[game.batch]);assert.deepEqual(game.HEAPF32.slice(1,1+game.batch.length),game.batch);
+    game.batch=residencyBatch([4097,4098,4097,31]);
+    host.pump(18);host.stopped();assert.equal(draws.length,1);
+    await flush();host.pump(19);
+    assert.deepEqual(draws.at(-1),remappedWitness(game.batch,[4097,4096,4097,31]));
+    assert.deepEqual(game.HEAPF32.slice(1,1+game.batch.length),game.batch);
+    assert.deepEqual(uploads,[0,1,0]);assert.deepEqual(loads,['atlas.png',...hdFiles]);assert.equal(app.stats().gpu.hdLoaded,2);
+    host.pump(20);assert.equal(draws.at(-1),null); // unchanged batch uses previous buffer
+    fail=true;game.batch=residencyBatch([4098,4096]);host.pump(40);host.stopped();
+    assert.equal(draws.length,3);
+    await flush();
+    assert.equal(app.stats().closed,true);assert.match(app.stats().failure,/owned upload failure/);
+    assert.deepEqual(attempts,[[0,'image'],[1,'image'],[0,'image'],[1,'image'],[1,'pixels']]);
+    assert.deepEqual(uploads,[0,1,0]);assert.equal(draws.length,3);
+    // Failed replacement invalidates the overwritten slot; untouched logical2 survives.
+    assert.equal(app.stats().gpu.hdLoaded,1);assert.equal(app.stats().gpu.hdResidencyPending,false);
+    assert.equal(destroyed,1);
+  } finally {if(app)app.close();host.clean();}
+});

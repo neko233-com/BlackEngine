@@ -412,7 +412,7 @@ function loadAtlas(api,path) {
 
 function validateHd(hd) {
   if (hd===undefined || hd===null) return null;
-  if (typeof hd!=='object' || Array.isArray(hd) || Object.keys(hd).length!==3 ||
+  if (typeof hd!=='object' || Array.isArray(hd) || Object.keys(hd).some(k=>!['width','height','files','residentLayers'].includes(k)) ||
       !Object.prototype.hasOwnProperty.call(hd,'width') || !Object.prototype.hasOwnProperty.call(hd,'height') ||
       !Object.prototype.hasOwnProperty.call(hd,'files') || !Array.isArray(hd.files) ||
       ![hd.width,hd.height].every(n=>Number.isInteger(n) && n>=8 && n<=4096) ||
@@ -423,6 +423,11 @@ function validateHd(hd) {
     if (!match || match[1]!==String(index))
       throw Error('Invalid HD layer path: '+file);
   });
+  if (Object.prototype.hasOwnProperty.call(hd,'residentLayers')) {
+    if (!Number.isInteger(hd.residentLayers) || hd.residentLayers<1 || hd.residentLayers>hd.files.length)
+      throw Error('Invalid HD resident layer capacity');
+    return {...hd,files:hd.files.slice()};
+  }
   return hd;
 }
 
@@ -528,7 +533,7 @@ async function spriteGL(createWebGL2,canvas,image,width,height,stop,volume,hd,de
       catch (decodeError) { throw Error(String(error)+'; decode fallback failed: '+String(decodeError)); }
       detail=gl.uploadTexture({width:512,height:512,layers:1,pixels});
     }
-    const layers=hd ? gl.createArrayTexture({width:hd.width,height:hd.height,layers:hd.files.length}) : null;
+    const layers=hd ? gl.createArrayTexture({width:hd.width,height:hd.height,layers:hd.residentLayers??hd.files.length}) : null;
     const frame={width,height,detail,hd:layers,view:null,batch:null,start:0,count:0};
     return {
       resize(info) {
@@ -613,6 +618,14 @@ async function start(api,game,config,createWebGL2,loader) {
   if (want===null || want==='') throw Error('Invalid backend or package requires WebGPU');
   const volume=config.post==null ? null : validatePost(config.post);
   const hdTable=validateHd(config.hd);
+  const boundedHd=hdTable && hdTable.residentLayers!==undefined;
+  if (boundedHd && want!=='webgpu' && want!=='webgl2')
+    throw Error('Bounded HD residency requires explicit WebGPU or WebGL2 backend');
+  // Exporter option wiring is separate. The helper is shipped for static
+  // dependency completeness, but the ordinary default never creates its owner.
+  const hdResidency=boundedHd ? require('./hd-residency.js').createHdResidency(hdTable.files.length,hdTable.residentLayers) : null;
+  const residentStaging=hdResidency ? new Float32Array(1024*8) : null;
+  let residentWork=null;
   const policy=validateUi(config.ui);
   const subMeta=config.subpackages===undefined || config.subpackages===null ? null : config.subpackages;
   if (subMeta!==null) {
@@ -660,6 +673,7 @@ async function start(api,game,config,createWebGL2,loader) {
     throw Error('Invalid backend or package requires WebGPU: '+error.message);
   }
   let backend=selection.backend;
+  if (boundedHd && backend!==want) {close();throw Error('Bounded HD residency backend unavailable: '+want);}
   const requested=selection.requested;
   const directMetal=selection.directMetal;
   let fallbackReason=selection.fallbackReason;
@@ -684,15 +698,18 @@ async function start(api,game,config,createWebGL2,loader) {
     if (!name || !loader) return Promise.resolve();
     return loader.load(name);
   }
+  async function materializeHdImage(index) {
+    const path=hdState.files[index];
+    await ensurePackage(path);
+    const source=await materializeRemote(path);
+    return loadImage(api,source,hdState.width,hdState.height,'HD layer');
+  }
   function ensureHdLayer(index) {
     if (!hdState) return Promise.reject(Error('No HD layer table'));
     if (hdLoaded.has(index)) return Promise.resolve();
     if (hdState.pending.has(index)) return hdState.pending.get(index);
     const task=(async()=>{
-      const path=hdState.files[index];
-      await ensurePackage(path);
-      const source=await materializeRemote(path);
-      const image=await loadImage(api,source,hdState.width,hdState.height,'HD layer');
+      const image=await materializeHdImage(index);
       await uploadHdLayer(index,image);
       hdLoaded.add(index);
     })().then(value=>{
@@ -722,20 +739,71 @@ async function start(api,game,config,createWebGL2,loader) {
     hdUploadChain=run.then(()=>{},()=>{});
     return run;
   }
+  function hdLayerId(tile) {
+    if (!Number.isFinite(tile) || tile<0 || tile>4096+63) throw Error('Invalid Wang sprite tile');
+    if (tile<4096) return -1;
+    const layer=tile-4096;
+    if (!Number.isInteger(layer) || layer>=hdState.files.length) throw Error('Invalid Wang HD layer');
+    return layer;
+  }
   function missingHdLayers(heap,base,count) {
     const missing=[];
     for (let i=0;i<count;i++) {
-      const tile=heap[base+i*8+4];
-      if (!Number.isFinite(tile) || tile<0 || tile>4096+63) throw Error('Invalid Wang sprite tile');
-      if (tile<4096) continue;
-      const layer=tile-4096;
-      if (!Number.isInteger(layer) || layer>=hdState.files.length) throw Error('Invalid Wang HD layer');
-      if (!hdLoaded.has(layer) && !missing.includes(layer)) missing.push(layer);
+      const layer=hdLayerId(heap[base+i*8+4]);
+      if (layer>=0 && !hdLoaded.has(layer) && !missing.includes(layer)) missing.push(layer);
     }
     return missing;
   }
+  async function uploadResidency(plan) {
+    try {
+      for (const {logical,slot} of plan.uploads) {
+        if (closed) throw Error('Mini-game closed');
+        const image=await materializeHdImage(logical);
+        if (closed) throw Error('Mini-game closed');
+        if (!hdResidency.startUpload(plan.ticket,logical,slot)) throw Error('HD residency upload reservation lost');
+        let ok=false;
+        try { await uploadHdLayer(slot,image);ok=true; }
+        finally {
+          if (!hdResidency.finishUpload(plan.ticket,logical,slot,ok))
+            throw Error('HD residency upload terminal mismatch');
+        }
+      }
+      if (!hdResidency.commit(plan.ticket)) throw Error('HD residency commit failed');
+    } catch (error) {
+      // Each issued write above has completed or failed before we reach abort.
+      // A failed transaction never publishes a partial reassignment.
+      if (!hdResidency.abort(plan.ticket)) throw Error('HD residency transaction not drained');
+      throw error;
+    }
+  }
+  function prepareResidentBatch(heap,base,count) {
+    if (!(heap instanceof Float32Array)) throw Error('Invalid Wang HD sprite buffer');
+    const required=[];
+    for (let i=0;i<count;i++) {
+      const layer=hdLayerId(heap[base+i*8+4]);
+      if (layer>=0) required.push(layer);
+    }
+    const mapping=hdResidency.resolve(required);
+    if (mapping===null) {
+      const plan=hdResidency.begin(required);
+      if (!plan) throw Error('HD resident layer capacity exceeded');
+      last=undefined;carry=0;
+      residentWork=uploadResidency(plan).then(()=>{
+        residentWork=null;
+        if (!closed && !hidden) schedule();
+      },error=>{
+        residentWork=null;frameFailed(error);
+      });
+      return false;
+    }
+    residentStaging.set(heap.subarray(base,base+count*8),0);
+    let next=0;
+    for (let i=0;i<count;i++) if (residentStaging[i*8+4]>=4096)
+      residentStaging[i*8+4]=4096+mapping[next++];
+    return true;
+  }
   function warmNextHd() {
-    if (!hdState || (subMeta && subMeta.prefetch===false)) return;
+    if (!hdState || hdResidency || (subMeta && subMeta.prefetch===false)) return;
     for (let i=0;i<hdState.files.length;i++) {
       if (hdLoaded.has(i) || hdState.pending.has(i) || hdState.warm.has(i)) continue;
       hdState.warm.add(i);
@@ -768,7 +836,7 @@ async function start(api,game,config,createWebGL2,loader) {
     }
   }
   function schedule() {
-    if (ready && !hidden && !closed && request===null) request=requestAnimationFrame(frame);
+    if (ready && !hidden && !closed && !residentWork && request===null) request=requestAnimationFrame(frame);
   }
   function pause() {
     hidden=true;
@@ -793,7 +861,15 @@ async function start(api,game,config,createWebGL2,loader) {
     finally { if (ptr) game._free(ptr); }
   }
   function stats() {
-    return {backend,requested,fallbackReason,gpu:renderer?renderer.stats():null,
+    const gpu=renderer?renderer.stats():null;
+    if (gpu && hdResidency) {
+      const resident=hdResidency.snapshot();
+      gpu.hdLayers=hdTable.files.length;
+      gpu.hdLoaded=resident.slots.filter(id=>id>=0).length;
+      gpu.hdResidentCapacity=hdTable.residentLayers;
+      gpu.hdResidencyPending=resident.pending;
+    }
+    return {backend,requested,fallbackReason,gpu,
       frames,buttons,hidden,closed,failure,sprites:count,pose:Array.from(pose.subarray(0,19)),
       viewport:Object.assign({},view),audio:audio.stats(),
       packages:loader?{loaded:(typeof loader.loaded==='function'?loader.loaded():[]),total:loader.packages.slice()}:null,
@@ -873,7 +949,7 @@ async function start(api,game,config,createWebGL2,loader) {
   }
   function frame(now) {
     request=null;
-    if (closed || hidden) return;
+    if (closed || hidden || residentWork) return;
     try {
       if (!Number.isFinite(now)) now=Date.now();
       if (last!==undefined) carry+=Math.min(8000,Math.max(0,now-last)*60);
@@ -891,7 +967,9 @@ async function start(api,game,config,createWebGL2,loader) {
         if (!Number.isInteger(count) || count<1 || count>1024 || ptr/4+count*8>game.HEAPF32.length)
           throw Error('Invalid Wang sprite batch');
       }
-      if (hdState && refresh) {
+      if (hdResidency && refresh) {
+        if (!prepareResidentBatch(game.HEAPF32,ptr/4,count)) {count=0;return;}
+      } else if (hdState && refresh) {
         const missing=missingHdLayers(game.HEAPF32,ptr/4,count);
         if (missing.length) {
           last=undefined; carry=0; count=0;
@@ -901,7 +979,8 @@ async function start(api,game,config,createWebGL2,loader) {
           return;
         }
       }
-      renderer.draw(game.HEAPF32,ptr/4,count,refresh);
+      if (hdResidency && refresh) renderer.draw(residentStaging,0,count,true);
+      else renderer.draw(game.HEAPF32,ptr/4,count,refresh);
       if (!frames && game.debugConsole) game.debugConsole.write('info','BlackEngine '+backend);
       frames++;
       if (!firstDrawn) {
@@ -931,7 +1010,7 @@ async function start(api,game,config,createWebGL2,loader) {
       console.error('BlackEngine '+backend+' stopped:',failure);
     }
     const decodePixels=(img,w,h)=>decodeImagePixels(api,img,w,h);
-    const hdMeta=hdTable ? {width:hdTable.width,height:hdTable.height,layers:hdTable.files.length} : null;
+    const hdMeta=hdTable ? {width:hdTable.width,height:hdTable.height,layers:hdTable.residentLayers??hdTable.files.length} : null;
     // Tuanjie fallback chain: metal -> webgpu -> webgl2. Only advance to the
     // next candidate when the selected backend actually fails to start.
     const label=c=>({metal:'Metal',webgpu:'WebGPU',webgl2:'WebGL2'})[c]||c;
@@ -940,9 +1019,10 @@ async function start(api,game,config,createWebGL2,loader) {
       reasons.push('WebGPU: '+caps.webgpuError);
     else if (requested==='auto' && !caps.webgpuAdapter && !caps.webgpuError)
       reasons.push('WebGPU adapter unavailable');
-    const startIndex=Math.max(0,selection.chain.indexOf(backend));
-    for (let i=startIndex; i<selection.chain.length; ++i) {
-      const candidate=selection.chain[i];
+    const chain=boundedHd?[want]:selection.chain;
+    const startIndex=Math.max(0,chain.indexOf(backend));
+    for (let i=startIndex; i<chain.length; ++i) {
+      const candidate=chain[i];
       try {
         renderer=null;
         if (candidate==='metal' && directMetal) {
