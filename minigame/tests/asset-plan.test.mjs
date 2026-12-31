@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {buildAssetPlan, buildSmartPlan, parseAssetPlan, placementFor, wechatSubpackages, streamSchedule} from '../asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, parseAssetPlan, placementFor, wechatSubpackages, streamSchedule, validateExactExportPlan} from '../asset-plan.mjs';
 
 const bundle = (name, pkg, assets, kind = 'dlc', deps = [], size = 10) => ({name, package: pkg, kind, size, assets, deps});
 const asset = (address, b, pkg, kind = 'dlc', size = 10, streamOrder = 0) => ({address, bundle: b, package: pkg, kind, size, streamOrder});
@@ -144,4 +144,39 @@ test('buildSmartPlan generates dependency-aware packages from asset graph', () =
     {address: 'hd/0', group: 'world', kind: 'stream', order: 2},
     {address: 'audio/3', group: 'cdn', kind: 'remote'},
   ]}}), /cyclic/);
+});
+
+
+test('exact full export admits only actual movable byte identities and complete bundle totals',()=>{
+  const entries=[{key:'atlas',path:'a.png',movable:true,data:Buffer.alloc(3)},
+    {key:'audio:1',path:'a.wav',movable:true,data:Buffer.alloc(5)},
+    {key:'scene',path:'scene.json',movable:false,data:Buffer.alloc(2)}];
+  const remote=new Set(['audio:1']);
+  const fresh=()=>buildAssetPlan(entries,remote);
+  const good=fresh();assert.equal(validateExactExportPlan(good,entries,remote).assets.size,2);
+  const stale=fresh();stale.assets[0].size=2;stale.bundles[0].size=2;stale.mainBytes=2;stale.localBytes=2;
+  assert.throws(()=>validateExactExportPlan(stale,entries,remote),/resource size mismatch/);
+  const phantom=fresh();phantom.assets.push({address:'gameplay',bundle:'core_boot',package:'main',kind:'core',size:1,streamOrder:0});phantom.bundles[0].assets.push('gameplay');phantom.bundles[0].size+=1;phantom.mainBytes+=1;phantom.localBytes+=1;
+  assert.throws(()=>validateExactExportPlan(phantom,entries,remote),/non-exported movable/);
+  assert.throws(()=>validateExactExportPlan(fresh(),[...entries,entries[0]],remote),/duplicate\/invalid movable/);
+  assert.throws(()=>validateExactExportPlan(fresh(),entries.slice(1),remote),/non-exported movable/);
+  assert.throws(()=>validateExactExportPlan(fresh(),entries,new Set()),/conflicts with remote config/);
+  const duplicate=fresh();duplicate.bundles[0].assets.push('atlas');assert.throws(()=>validateExactExportPlan(duplicate,entries,remote),/bundle membership mismatch/);
+  const wrongBundle=fresh();wrongBundle.bundles[0].size+=1;assert.throws(()=>validateExactExportPlan(wrongBundle,entries,remote),/bundle size mismatch/);
+  const wrongTotal=fresh();wrongTotal.remoteBytes+=1;assert.throws(()=>validateExactExportPlan(wrongTotal,entries,remote),/aggregate size mismatch/);
+  const unsafe=fresh();unsafe.assets[0].size=Number.MAX_SAFE_INTEGER+1;assert.throws(()=>validateExactExportPlan(unsafe,entries,remote),/resource size mismatch/);
+  const parsed=parseAssetPlan(fresh());parsed.plan.assets[0].size=4;assert.throws(()=>validateExactExportPlan(parsed,entries,remote),/resource size mismatch/);
+  assert.throws(()=>validateExactExportPlan(fresh(),[{...entries[0],data:undefined,size:3},...entries.slice(1)],remote),/resource size mismatch/);
+});
+
+test('exact full export preserves independent flag semantics and partial placement helper',()=>{
+  const entries=[{key:'atlas',path:'a.png',movable:true,data:Buffer.alloc(3)},
+    {key:'audio:1',path:'a.wav',movable:true,data:Buffer.alloc(5)}];
+  const independent=buildAssetPlan(entries,new Set(),{}, {independent:true});
+  assert.equal(independent.mainBytes,0);assert.equal(independent.localBytes,8);
+  assert.equal(validateExactExportPlan(independent,entries,new Set(),true).assets.size,2);
+  assert.throws(()=>validateExactExportPlan(independent,entries),/aggregate size mismatch/);
+  const folded=structuredClone(independent);folded.mainBytes=8;
+  assert.equal(validateExactExportPlan(folded,entries,new Set(),false).assets.size,2);
+  assert.equal(placementFor(independent,[entries[0]]).placement.atlas,'a.png');
 });

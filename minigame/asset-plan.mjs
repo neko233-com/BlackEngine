@@ -298,6 +298,64 @@ export function buildSmartPlan(entries, remoteKeys = new Set(), options = {}) {
   return plan;
 }
 
+// Strict full-export admission only. placementFor remains usable for partial
+// metadata views and assetsOnly keeps its intentional partial hot-update route.
+export function validateExactExportPlan(planInput, entries, remoteKeys = new Set(), independent = false) {
+  // Reparse actual plan data; do not trust a caller-provided parsed Map cache.
+  const data = isObject(planInput) && planInput.assets instanceof Map && planInput.bundles instanceof Map
+    ? planInput.plan : planInput;
+  const parsed = parseAssetPlan(data);
+  const validSize = size => Number.isSafeInteger(size) && size >= 0;
+  const sum = (a, b) => {
+    check(validSize(a) && validSize(b) && b <= Number.MAX_SAFE_INTEGER - a, 'Asset plan size overflow');
+    return a + b;
+  };
+  check(typeof independent === 'boolean', 'Invalid asset plan independent export flag');
+  const seen = new Set();
+  const remoteSeen = new Set();
+  let main = 0, local = 0, remote = 0;
+  for (const entry of entries) {
+    if (!entry.movable) continue;
+    const address = addressForKey(entry.key);
+    check(address && !seen.has(address), 'Asset plan duplicate/invalid movable resource: '+entry.key);
+    check(parsed.assets.has(address), 'Asset plan missing movable resource: '+address);
+    const asset = parsed.assets.get(address);
+    check(Buffer.isBuffer(entry.data) && validSize(entry.data.length) && validSize(asset.size) && entry.data.length === asset.size,
+      'Asset plan resource size mismatch: '+address);
+    seen.add(address);
+    const selectedRemote = remoteKeys.has(entry.key);
+    check(selectedRemote === (asset.package === 'remote'), 'Asset plan package conflicts with remote config: '+address);
+    if (selectedRemote) { remoteSeen.add(entry.key); remote = sum(remote, asset.size); }
+    else {
+      local = sum(local, asset.size);
+      // Existing full-export main metadata folds indep into main only when
+      // independent output is disabled, matching placementFor/JS builders.
+      if (asset.package === 'main' || (!independent && asset.package === 'indep')) main = sum(main, asset.size);
+    }
+  }
+  check(seen.size === parsed.assets.size, 'Asset plan contains non-exported movable resources');
+  check(remoteSeen.size === remoteKeys.size && [...remoteKeys].every(key => remoteSeen.has(key)), 'Asset plan remote resource mismatch');
+  const membership = new Set();
+  for (const bundle of parsed.bundles.values()) {
+    check(bundle.assets.length > 0 && validSize(bundle.size), 'Asset plan invalid bundle size/membership: '+bundle.name);
+    let bytes = 0;
+    for (const address of bundle.assets) {
+      const asset = parsed.assets.get(address);
+      check(asset && asset.bundle === bundle.name && asset.package === bundle.package && !membership.has(address),
+        'Asset plan bundle membership mismatch: '+address);
+      membership.add(address); bytes = sum(bytes, asset.size);
+    }
+    check(bytes === bundle.size, 'Asset plan bundle size mismatch: '+bundle.name);
+  }
+  check(membership.size === seen.size, 'Asset plan bundle membership incomplete');
+  const plan = parsed.plan;
+  check(validSize(plan.mainBytes) && validSize(plan.localBytes) && validSize(plan.remoteBytes) &&
+    plan.mainBytes === main && plan.localBytes === local && plan.remoteBytes === remote, 'Asset plan aggregate size mismatch');
+  // packages is historical schema metadata (Wang and JS count differently).
+  // Byte counts here are exact movable source metadata, not archive/package size.
+  return parsed;
+}
+
 // entries: [{key,path,movable,kind}]; all movable local entries must be assigned
 // by the plan. remoteKeys is the set selected by remote configuration.
 export function placementFor(planInput, entries, remoteKeys = new Set()) {

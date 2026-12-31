@@ -10,7 +10,7 @@ import {encodeAssetBundle} from './asset-bundle.mjs';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
-import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey} from './asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey, validateExactExportPlan} from './asset-plan.mjs';
 const requireRuntime = createRequire(import.meta.url);
 const {openAssetBundle} = requireRuntime('./runtime/asset-bundle.js');
 import postFX from './runtime/post.js';
@@ -902,7 +902,8 @@ export function assemble(stage,dir,outputOptions={}) {
   if (activePlan) {
     // Explicit blackengine.assetplan/1 overrides auto FFD placement and is
     // validated against remote config and every movable export resource.
-    const forced=placementFor(activePlan, entries, remoteKeys);
+    const exactPlan=validateExactExportPlan(activePlan, entries, remoteKeys, plan.independent===true);
+    const forced=placementFor(exactPlan, entries, remoteKeys);
     placement=forced.placement;
     packages=forced.packages;
     corePackages=forced.corePackages;

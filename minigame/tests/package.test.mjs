@@ -399,24 +399,30 @@ test('independent subpackage rejects local payloads over the 4 MiB cap without p
 
 test('explicit blackengine asset plan overrides FFD placement', () => {
   const fixture = stageDir();
-  const asset = (address, bundle, pkg, kind = 'core') => ({address, bundle, package: pkg, kind, size: 10, streamOrder: 0});
-  const assetPlan = {
-    ok: true, format: 'blackengine.assetplan/1', mainBytes: 30, localBytes: 50, remoteBytes: 0,
-    packages: 2, streamOrder: [],
-    bundles: [
-      {name: 'core_boot', package: 'main', kind: 'core', size: 10, assets: ['gameplay'], deps: []},
-      {name: 'tex_a', package: 'pkg1', kind: 'core', size: 10, assets: ['atlas'], deps: []},
-      {name: 'tex_b', package: 'pkg2', kind: 'core', size: 10, assets: ['atlasBytes'], deps: []},
-    ],
-    assets: [
-      asset('gameplay', 'core_boot', 'main'),
-      asset('atlas', 'tex_a', 'pkg1'),
-      asset('atlasBytes', 'tex_b', 'pkg2'),
-    ],
-  };
-  fixture.exportOptions.assetPlan = assetPlan;
-  writeFileSync(join(fixture.stage, 'export.json'), JSON.stringify(fixture.exportOptions));
   try {
+    // Derive exact movable lengths from the same owned baseline export; placement assertions stay unchanged.
+    const baseline = join(fixture.root, 'baseline'); mkdirSync(baseline);
+    assemble(fixture.stage, baseline);
+    const lengths = {gameplay: readFileSync(join(baseline, 'gameplay.js')).length,
+      atlas: readFileSync(join(baseline, 'assets/sprites.png')).length,
+      atlasBytes: readFileSync(join(baseline, 'assets/sprites.bin')).length};
+    const asset = (address, bundle, pkg, kind = 'core') => ({address, bundle, package: pkg, kind, size: lengths[address], streamOrder: 0});
+    const assetPlan = {
+      ok: true, format: 'blackengine.assetplan/1', mainBytes: lengths.gameplay, localBytes: lengths.gameplay + lengths.atlas + lengths.atlasBytes, remoteBytes: 0,
+      packages: 2, streamOrder: [],
+      bundles: [
+        {name: 'core_boot', package: 'main', kind: 'core', size: lengths.gameplay, assets: ['gameplay'], deps: []},
+        {name: 'tex_a', package: 'pkg1', kind: 'core', size: lengths.atlas, assets: ['atlas'], deps: []},
+        {name: 'tex_b', package: 'pkg2', kind: 'core', size: lengths.atlasBytes, assets: ['atlasBytes'], deps: []},
+      ],
+      assets: [
+        asset('gameplay', 'core_boot', 'main'),
+        asset('atlas', 'tex_a', 'pkg1'),
+        asset('atlasBytes', 'tex_b', 'pkg2'),
+      ],
+    };
+    fixture.exportOptions.assetPlan = assetPlan;
+    writeFileSync(join(fixture.stage, 'export.json'), JSON.stringify(fixture.exportOptions));
     const summary = assemble(fixture.stage, fixture.out);
     assert.equal(summary.subpackages, 2);
     const game = JSON.parse(readFileSync(join(fixture.out, 'game.json'), 'utf8'));
@@ -455,4 +461,20 @@ test('assemble --write-plan emits a reusable asset plan matching the export', ()
   } finally {
     rmSync(fixture.root, {recursive: true, force: true});
   }
+});
+
+
+test('exact full exporter refuses stale written-plan bytes before publishing files',()=>{
+  const fixture=stageDir({backend:'webgpu'});
+  const asset=(address,bundle,pkg)=>({address,bundle,package:pkg,kind:'core',size:10,streamOrder:0});
+  const stale={ok:true,format:'blackengine.assetplan/1',mainBytes:30,localBytes:30,remoteBytes:0,packages:1,streamOrder:[],
+    bundles:[{name:'core_boot',package:'main',kind:'core',size:30,assets:['atlas','atlasBytes','gameplay'],deps:[]}],
+    assets:[asset('atlas','core_boot','main'),asset('atlasBytes','core_boot','main'),asset('gameplay','core_boot','main')]};
+  fixture.exportOptions.assetPlan=stale;
+  writeFileSync(join(fixture.stage,'export.json'),JSON.stringify(fixture.exportOptions));
+  const planOut=join(fixture.root,'should-not-exist.json');
+  try {
+    assert.throws(()=>assemble(fixture.stage,fixture.out,{writePlan:planOut}),/asset plan resource size mismatch/i);
+    assert.deepEqual(readdirSync(fixture.out),[]);assert.equal(existsSync(planOut),false);
+  } finally {rmSync(fixture.root,{recursive:true,force:true});}
 });

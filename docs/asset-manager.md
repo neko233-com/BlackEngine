@@ -66,6 +66,8 @@ if (plan.Ok) { const json = SmartPackModel.PlanJson(plan); }
 - 依赖图放项目 `assets/asset-plan.graph.json`（可选，≤1 MiB 普通文件），条目为 `{address, group, kind, order, deps}`；`buildSmartPlan` 校验地址、重复、未知依赖和环，按 `(kind, group)` 聚合、超包上限切 chunk、FFD 装入 `pkgN`，`core` 优先进 `main`，`remote/hot` 进 `remote`，`independent` 进 `indep`，并输出稳定 `streamOrder` 与 bundle `deps`。
 - `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
 - 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
+- 当前完整导出（非 `assetsOnly` 热更新路径）在使用显式或生成的 active plan、任何输出文件写入之前调用 `validateExactExportPlan`：重新解析原始 plan，必须精确覆盖每个可移动实际 Buffer，禁止多余/缺失/重复资产、标注 size 与实际长度不一致、remote 集合不一致、bundle 成员或汇总不一致；使用非负安全整数的 checked sum，复核 main/local/remote 元数据，main 按当前 independent-export 标志一致计算（独立包未启用则折入 main）。保留 `placementFor` 部分元数据查询、旧 `packages` 计数字段两种生成语义及 `assetsOnly` 有意部分热更新路径，不引入 schema 迁移。这里只核对可移动源数据元数据，不是实际包/归档大小、首次可玩字节、网络、平台上传或真机。
+- Node v26.15.1 本地实际 `asset-plan.test.mjs` 原 4+新 2 = 6/6；`package.test.mjs` 只运行 3 个命名用例：原显式 placement 用例（旧占位 size 修正为同一临时基线导出的真实长度，原 placement/inspect 断言不变）、原生成 plan roundtrip、旧样式 stale size 拒绝且无输出文件/writePlan：3/3，均无失败/跳过，owned scratch 清空。回执 `d38d1af6d72a14f31e285d182de2026dba7083400272cd187826f596143a1002`。未执行其他 package/platform 全量测试。
 - 回归：`node --test minigame/tests/*.test.mjs`，历史该阶段 minigame 全量 98/98 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
 
 ## 小游戏运行时 Manager（JS 桥接）
