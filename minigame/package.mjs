@@ -9,7 +9,7 @@ import {createRequire} from 'node:module';
 import {encodeAssetBundle} from './asset-bundle.mjs';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
-import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
+import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits, normalizeHdResidentLayers} from './settings.mjs';
 import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey, validateExactExportPlan, defaultAssetGroup} from './asset-plan.mjs';
 const requireRuntime = createRequire(import.meta.url);
 const {openAssetBundle} = requireRuntime('./runtime/asset-bundle.js');
@@ -108,7 +108,7 @@ const isIndepPath = path => typeof path==='string' && path.startsWith('indep/');
 const stripPackagePath = path => path.replace(/^pkg[1-9][0-9]?\//,'');
 const relocalize = path => isRemotePath(path) ? path : 'indep/'+stripPackagePath(path);
 function hdConfig(hd) {
-  check(hd && typeof hd==='object' && !Array.isArray(hd) && Object.keys(hd).length===3 &&
+  check(hd && typeof hd==='object' && !Array.isArray(hd) && Object.keys(hd).every(k=>['width','height','files','residentLayers'].includes(k)) &&
     Object.prototype.hasOwnProperty.call(hd,'width') && Object.prototype.hasOwnProperty.call(hd,'height') &&
     Object.prototype.hasOwnProperty.call(hd,'files'),'Invalid HD layer table');
   for (const side of [hd.width,hd.height]) check(Number.isInteger(side) && side>=8 && side<=4096,'Invalid HD layer size');
@@ -118,7 +118,12 @@ function hdConfig(hd) {
     check(match && match[1]===String(index),'Invalid HD layer path');
     return path;
   });
-  return {width:hd.width,height:hd.height,files};
+  const out={width:hd.width,height:hd.height,files};
+  if (Object.prototype.hasOwnProperty.call(hd,'residentLayers')) {
+    check(Number.isInteger(hd.residentLayers) && hd.residentLayers>=1 && hd.residentLayers<=files.length,'Invalid HD resident layer capacity');
+    out.residentLayers=hd.residentLayers;
+  }
+  return out;
 }
 function normalizeSubpackageMeta(meta) {
   check(meta && typeof meta==='object' && !Array.isArray(meta) &&
@@ -147,7 +152,10 @@ function gameConfig({platform,width,height,post=null,backend=platform==='wechat'
     post:post===null ? null : postFX.validatePost(post)};
   const uiPolicy=normalizeUi(ui);
   if (uiPolicy !== null) config.ui=uiPolicy;
-  if (hd!==null) config.hd=hdConfig(hd);
+  if (hd!==null) {
+    config.hd=hdConfig(hd);
+    normalizeHdResidentLayers(config.hd.residentLayers,backend,true);
+  }
   let effectiveRemote=remote!==null && remote!==undefined ? normalizeRemote(remote) : null;
   const dev=devServer===null || devServer===undefined ? null : normalizeDevServer(devServer);
   if (dev && dev.enabled) {
@@ -623,7 +631,7 @@ export function inspect(dir,platform) {
     check(indLine,'Missing independent entry config');
     const indAudio={};
     for (const [id,path] of Object.entries(config.audio)) indAudio[id]=relocalize(path);
-    const indHd=config.hd ? {width:config.hd.width,height:config.hd.height,files:config.hd.files.map(relocalize)} : null;
+    const indHd=config.hd ? {...config.hd,files:config.hd.files.map(relocalize)} : null;
     const indConfig=gameConfig({platform,width,height,post,backend,ui:config.ui},indAudio,indHd,
       {atlas:relocalize(config.atlas),atlasBytes:relocalize(config.atlasBytes)},null,config.remote);
     check(indEntry===boot(platform,indConfig,{packages:[],gameplay:'gameplay.js'}),
@@ -772,6 +780,7 @@ export function assemble(stage,dir,outputOptions={}) {
   options(opts);
   const remote=opts.remote===undefined || opts.remote===null ? null : normalizeRemote(opts.remote);
   const baseConfig=gameConfig(opts,{},null,{},null,remote);
+  const residentLayers=normalizeHdResidentLayers(opts.hdResidentLayers,opts.backend,opts.hd!==false);
   const plan=subpackagePlanLimits(opts.subpackages,platform);
   let hdBase=null;
   const hdStage=join(stage,'hd');
@@ -824,6 +833,10 @@ export function assemble(stage,dir,outputOptions={}) {
     }
     hdBase={width:manifest.width,height:manifest.height,keys};
   }
+  if (residentLayers!==undefined) {
+    check(hdBase && residentLayers<=hdBase.keys.length,'hdResidentLayers requires cooked HD layers and cannot exceed their count');
+    hdBase.residentLayers=residentLayers;
+  }
   if (!outputOptions.assetsOnly) {
     for (const name of hosts) entries.push({key:'host:'+name,path:name,data:read(join(runtime,name)),movable:false});
     if (baseConfig.backend!=='webgpu') entries.push({key:'gl',path:'webgl2.js',data:Buffer.from(glModule()),movable:false});
@@ -863,7 +876,8 @@ export function assemble(stage,dir,outputOptions={}) {
     const pathOf=key=>placement[key] || (remoteKeys.has(key)?'remote/'+byKey.get(key).path:byKey.get(key).path);
     const audio={};
     for (const item of audioKeys) audio[item.id]=pathOf(item.key);
-    const hd=hdBase ? {width:hdBase.width,height:hdBase.height,files:hdBase.keys.map(pathOf)} : null;
+    const hd=hdBase ? {width:hdBase.width,height:hdBase.height,files:hdBase.keys.map(pathOf),
+      ...(hdBase.residentLayers!==undefined?{residentLayers:hdBase.residentLayers}:{})} : null;
     const subMeta=packages.length ? {core:corePackages,loading:plan.loading,prefetch:plan.prefetch} : null;
     const config=gameConfig(opts,audio,hd,{atlas:pathOf('atlas'),atlasBytes:pathOf('atlasBytes')},subMeta,remote);
     const {project,game}=options({...opts,packages,independent,remote});
@@ -883,7 +897,7 @@ export function assemble(stage,dir,outputOptions={}) {
     if (independent) {
       const indAudio={};
       for (const [id,path] of Object.entries(audio)) indAudio[id]=relocalize(path);
-      const indHd=hd ? {width:hd.width,height:hd.height,files:hd.files.map(relocalize)} : null;
+      const indHd=hd ? {...hd,files:hd.files.map(relocalize)} : null;
       const indConfig=gameConfig(opts,indAudio,indHd,
         {atlas:relocalize(config.atlas),atlasBytes:relocalize(config.atlasBytes)},null,remote);
       for (const entry of entries) if (!remoteKeys.has(entry.key)) add('indep/'+entry.path,entry.data);

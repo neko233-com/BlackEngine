@@ -54,6 +54,7 @@ pwsh -NoProfile -File tools/mini-game.ps1 -Project $project -Platform wechat -Pr
 | `networkTimeout` | 两者 | `request`/`connectSocket`/`uploadFile`/`downloadFile`，整数 1..600000（毫秒） |
 | `projectConfig` | 仅微信 | `libVersion`（字母数字点线，1..32 位）与 `setting` 布尔白名单：`es6`（默认 false）、`enhance`、`postcss`、`minified`、`urlCheck`、`uglifyFileName`、`compileHotReLoad`、`uploadWithSourceMap`、`ignoreUploadUnusedFiles`、`checkInvalidKey`、`lazyloadPlaceholderEnable` |
 | `hd` | 两者 | 布尔值，默认 `true`；`false` 时跳过 `assets/hd/mini` 且不打包 HD 层 |
+| `hdResidentLayers` | 两者 | 可选整数 1–64（且≤真实 cooked HD 层数），限制物理纹理数组常驻层；必须启用 HD 并显式选 `webgl2` / `webgpu`（抖音仅 WebGPU）。缺省保持原全层数组。仅 canonical `tools/mini-game.ps1` 配置路径，旧 Editor MiniExport 未接入。 |
 | `ui` | 两者 | 运行时输入/触摸策略，写入 `game.js` 的 `config.ui` |
 | `remote` | 两者 | 可选 CDN 配置 `{baseUrl:"https://...",cache:boolean,assets:["atlas"\|"audio"\|"hd"]}`；`baseUrl` 必须为不带查询/片段的 https 地址（本地联调可显式使用 `http://127.0.0.1` / `localhost` / `[::1]` 回环地址），默认缓存并搬运三类资源 |
 | `devServer` | 两者 | 本地联调开关：`true`/`false` 或 `{enabled:boolean,port:1024..65535}`；启用后要求已配置 `remote`，导出时把 CDN 地址改写为 `http://127.0.0.1:<port>` 且 `cache:false`，并自动启动内置 CDN 服务器托管 `<项目>/.local-cdn-server`（导出时从 `<输出>/remote` 同步），详见 [hot-server.md](hot-server.md) |
@@ -157,6 +158,7 @@ pwsh -NoProfile -File tools/wechat-ide.ps1 -Export $pkg.output -Sha256 $pkg.sha2
 - 导出时 `mini-game.ps1` 把 `assets/hd/mini/` 复制进包的 `assets/hd/`，`game.js` 的 `config.hd` 列出各层路径；若工程存在 `assets/hd/hd.bin` 却没有烘焙包，导出直接报错，不再生成缺图的黑屏包。
 - 运行时协议与 WGL/Vulkan/Metal 一致：`tile >= 4096` 取第 `tile - 4096` 层，线性过滤另存一张 `TEXTURE_2D_ARRAY`（`hdMap`，WebGL2 `texImage3D` 先分配空层 + 按需 `texSubImage3D`；WebGPU 按需 `copyExternalImageToTexture`/`writeTexture` 写数组层），最多 64 层、单边 8..4096。没有 HD 包时绑定 1×1 白色占位层，着色器与旧包不变。
 - 微信 WebGL2 渲染兜底：精灵/粒子顶点着色器不再对常量数组做动态下标，HD 采样用 `textureLod(...,0.0)`；HD 层或图集直接用 `Image` 上传失败时，自动用 2D 离屏 Canvas `drawImage`+`getImageData` 解码为 RGBA 字节再上传（`wx.createOffscreenCanvas`，缺失时回退离屏 `createCanvas`）；窗口信息读取 `getWindowInfo` 失败回退 `getSystemInfoSync`；加载期间显示原生 `showLoading` 并在首帧后隐藏。
+- 可选常驻层模式：项目 profile 例 `"backend":"webgl2","hd":true,"hdResidentLayers":2`，真实 cooked 3 层时主包及独立包入口均输出 `config.hd.residentLayers:2`，以 2 个物理 slice 复用逻辑层；当前帧所需层不能被逐出，超容量显式停帧，不隐式回退 backend。后台 HD warming 在此模式关闭，按需加载且新映射仅在全成功后可绘制。旧默认不变。改变容量需完整重导出，assets-only 热更不改 runtime config，远程资产归档内容不变。详见 [HD residency owner and actual scope](hd-residency.md)；这是实际 Node 导出/inspect 和 WebGPU/GL mock 证据，不是微信真机/GPU 内存/FPS 实测。旧 `editor/src/MiniExport.wang` 不处理 cooked HD staging/未列键忽略，不能使用它来确保容量生效；本次只接 canonical `tools/mini-game.ps1` 的 profile 转发。
 - 导出预算仍为 16 MiB 原始本地包总量（`remote/` 目录不计入）；微信主包 4 MB / 总包 30 MB 限制由 `subpackages` 自动拆包处理，见上节。`GameGlobal.BlackEngine.stats()` 新增 `packages`（已加载/全部包）、`remote`（下载成功/失败计数）、`gpu.hdLoaded`（已上传 HD 层数）；`gpu.hdLayers` 为配置的 HD 总层数。
 - 仅支持符合引擎受信任 gameplay 源码扫描约束的项目，使用固定本地导入和可选的项目内 Framework233 副本。不支持 3D、GLB、启用的粒子发射器或平台支付；分包支持普通分包与独立分包，资源支持远程 CDN（不支持远程代码）。原始本地包导出总量不得超过 16 MiB，这是本工具的保守预算，不等同于平台压缩后限额。
 - 只发布固定目录和文件，拒绝链接、非法路径与意外加载器。导出工程中包含生成代码和场景数据，不要把私钥、口令等写入游戏逻辑和场景。

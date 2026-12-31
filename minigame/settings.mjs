@@ -386,6 +386,15 @@ export function platformHardLimits(platform) {
   };
 }
 
+// Opt-in only; profile/CLI and direct stage validation share this guard.
+export function normalizeHdResidentLayers(value,backend,hdEnabled) {
+  if (value===undefined) return undefined;
+  if (!Number.isInteger(value) || value<1 || value>64 || hdEnabled!==true ||
+      (backend!=='webgpu' && backend!=='webgl2'))
+    throw Error('Invalid hdResidentLayers: requires enabled HD and explicit WebGPU or WebGL2 backend, capacity 1..64');
+  return value;
+}
+
 function defaultProfile() {
   return {
     appid: null, title: null, backend: null, orientation: null,
@@ -422,7 +431,7 @@ export function resolveProfile(text, platform, defaults = {}, internal = {}) {
   else throw Error('Invalid ' + platform + ' settings: expected AppId string or object');
 
   const allowed = ['appid', 'title', 'backend', 'orientation', 'showStatusBar', 'resizable',
-    'networkTimeout', 'ui', 'hd', 'remote', 'devServer', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
+    'networkTimeout', 'ui', 'hd', 'hdResidentLayers', 'remote', 'devServer', 'subpackages', ...(platform === 'wechat' ? ['projectConfig'] : [])];
   for (const key of Object.keys(source)) {
     if (key === 'projectConfig' && platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
     if (!allowed.includes(key)) throw Error('Unknown ' + platform + ' setting: ' + key);
@@ -464,6 +473,9 @@ export function resolveProfile(text, platform, defaults = {}, internal = {}) {
     if (typeof source.hd !== 'boolean') throw Error('Invalid hd setting');
     out.hd = source.hd;
   }
+  const explicitBackend=own(source,'backend') ||
+    (defaults.backend!==undefined && defaults.backend!==null && defaults.backend!=='');
+  const residentLayers=normalizeHdResidentLayers(source.hdResidentLayers,explicitBackend?out.backend:undefined,out.hd);
   if (own(source, 'networkTimeout')) out.networkTimeout = normalizeNetworkTimeout(source.networkTimeout);
   if (own(source, 'projectConfig')) {
     if (platform !== 'wechat') throw Error('projectConfig is only supported on wechat');
@@ -487,6 +499,7 @@ export function resolveProfile(text, platform, defaults = {}, internal = {}) {
     projectConfig: out.projectConfig,
     ui: out.ui,
     hd: out.hd,
+    ...(residentLayers!==undefined?{hdResidentLayers:residentLayers}:{}),
     remote: out.remote,
     devServer: out.devServer,
     subpackages: out.subpackages

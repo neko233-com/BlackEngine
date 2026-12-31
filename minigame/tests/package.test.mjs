@@ -4,7 +4,9 @@ import {mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync
 import {join} from 'node:path';
 import {tmpdir} from 'node:os';
 import vm from 'node:vm';
+import {crc32,deflateSync} from 'node:zlib';
 import {assemble, inspect} from '../package.mjs';
+import {resolveProfile} from '../settings.mjs';
 
 const wxId = 'wx0123456789abcdef';
 const gameplay = `function createBlackEngineGame(){return function(){return {
@@ -478,4 +480,67 @@ test('exact full exporter refuses stale written-plan bytes before publishing fil
     assert.throws(()=>assemble(fixture.stage,fixture.out,{writePlan:planOut}),/asset plan resource size mismatch/i);
     assert.deepEqual(readdirSync(fixture.out),[]);assert.equal(existsSync(planOut),false);
   } finally {rmSync(fixture.root,{recursive:true,force:true});}
+});
+
+function tinyHdPng(color) {
+  const chunk=(tag,data)=>{
+    const b=Buffer.alloc(12+data.length);b.writeUInt32BE(data.length,0);b.write(tag,4,'latin1');data.copy(b,8);
+    b.writeUInt32BE(crc32(b.subarray(4,8+data.length))>>>0,8+data.length);return b;
+  };
+  const ihdr=Buffer.alloc(13);ihdr.writeUInt32BE(16,0);ihdr.writeUInt32BE(8,4);ihdr[8]=8;ihdr[9]=6;
+  const raw=Buffer.alloc((1+16*4)*8);
+  for(let y=0;y<8;y++)for(let x=0;x<16;x++) {
+    const at=y*(1+16*4)+1+x*4;raw[at]=color;raw[at+3]=255;
+  }
+  return Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),chunk('IHDR',ihdr),chunk('IDAT',deflateSync(raw)),chunk('IEND',Buffer.alloc(0))]);
+}
+
+test('HD resident capacity exports exact primary and independent config without changing remote archives',()=>{
+  const profile=resolveProfile(JSON.stringify({wechat:{appid:wxId,backend:'webgl2',hdResidentLayers:2,
+    subpackages:{independent:true},remote:{baseUrl:'https://cdn.example.invalid/game',assets:['hd'],bundle:true}}}),
+    'wechat',{title:'Profile Game',width:1920,height:1080});
+  const fixture=stageDir({backend:profile.backend,hdResidentLayers:profile.hdResidentLayers,
+    subpackages:profile.subpackages,remote:profile.remote});
+  try {
+    const hd=join(fixture.stage,'hd');mkdirSync(hd);
+    const names=['0.png','1.png','2.png'];
+    writeFileSync(join(hd,'manifest.json'),JSON.stringify({format:'be.hdmini/1',width:16,height:8,layers:3,files:names}));
+    names.forEach((name,i)=>writeFileSync(join(hd,name),tinyHdPng(20+i)));
+    const summary=assemble(fixture.stage,fixture.out);
+    assert.deepEqual(inspect(fixture.out,'wechat'),summary);assert.equal(summary.hdLayers,3);assert.equal(summary.independent,true);
+    const configAt=(dir,entry='game.js')=>JSON.parse(readFileSync(join(dir,entry),'utf8').match(/^const config=(.+);$/m)[1]);
+    const wanted={width:16,height:8,files:names.map(name=>'remote/assets/hd/'+name),residentLayers:2};
+    assert.deepEqual(configAt(fixture.out).hd,wanted);assert.deepEqual(configAt(fixture.out,'indep/game.js').hd,wanted);
+    const readRemote=dir=>new Map(['manifest.json','bundles/remote_hd.assetbundle'].map(name=>[name,readFileSync(join(dir,'remote',name))]));
+    const actual=readRemote(fixture.out);
+    const update=join(fixture.root,'update');mkdirSync(update);
+    assemble(fixture.stage,update,{assetsOnly:true});
+    assert.deepEqual(readRemote(update),actual);assert.equal(existsSync(join(update,'game.js')),false);
+    const baseline=join(fixture.root,'baseline-dir');mkdirSync(baseline);
+    const {hdResidentLayers,...defaultOptions}=fixture.exportOptions;
+    writeFileSync(join(fixture.stage,'export.json'),JSON.stringify(defaultOptions));
+    assemble(fixture.stage,baseline);
+    assert.deepEqual(readRemote(baseline),actual);
+    assert.equal(Object.hasOwn(configAt(baseline).hd,'residentLayers'),false);
+    assert.equal(Object.hasOwn(configAt(baseline,'indep/game.js').hd,'residentLayers'),false);
+    const entry=join(fixture.out,'game.js'),original=readFileSync(entry,'utf8');
+    writeFileSync(entry,original.replace('"residentLayers":2','"residentLayers":4'));
+    assert.throws(()=>inspect(fixture.out,'wechat'),/Invalid HD resident layer capacity/);
+    writeFileSync(entry,original);
+    const ind=join(fixture.out,'indep/game.js'),originalInd=readFileSync(ind,'utf8');
+    writeFileSync(ind,originalInd.replace('"residentLayers":2','"residentLayers":1'));
+    assert.throws(()=>inspect(fixture.out,'wechat'),/Independent entry does not match/);
+    writeFileSync(ind,originalInd);assert.deepEqual(inspect(fixture.out,'wechat'),summary);
+    for(const options of [{hdResidentLayers:4},{hdResidentLayers:0},{hdResidentLayers:null},{backend:'auto'},{backend:'metal'},{hd:false}]){
+      const invalid=join(fixture.root,'invalid-'+Object.keys(options)[0]+'-'+String(Object.values(options)[0]));mkdirSync(invalid);
+      writeFileSync(join(fixture.stage,'export.json'),JSON.stringify({...fixture.exportOptions,...options}));
+      assert.throws(()=>assemble(fixture.stage,invalid),/hdResidentLayers/);
+      assert.deepEqual(readdirSync(invalid),[]);
+    }
+    rmSync(hd,{recursive:true});
+    const missing=join(fixture.root,'missing');mkdirSync(missing);
+    writeFileSync(join(fixture.stage,'export.json'),JSON.stringify(fixture.exportOptions));
+    assert.throws(()=>assemble(fixture.stage,missing),/hdResidentLayers requires cooked HD/);
+    assert.deepEqual(readdirSync(missing),[]);
+  } finally { rmSync(fixture.root,{recursive:true,force:true}); }
 });

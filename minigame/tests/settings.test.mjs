@@ -275,3 +275,17 @@ test('named profiles select a single platform and keep each WeChat identity isol
   assert.throws(()=>profile('{"wechat":{},"wechat":{}}'),/Duplicate/);
   assert.throws(()=>profile(JSON.stringify({wechat:wxId}),{...base,appid:second.appid}),/conflicts/);
 });
+
+test('HD resident capacity profile is explicit, bounded and absent by default',()=>{
+  const settings={wechat:{appid:wxId,backend:'webgl2',hdResidentLayers:2},
+    douyin:{appid:ttId,backend:'webgpu',hdResidentLayers:64}};
+  assert.equal(resolveProfile(JSON.stringify(settings),'wechat',base).hdResidentLayers,2);
+  assert.equal(resolveProfile(JSON.stringify(settings),'douyin',base).hdResidentLayers,64);
+  assert.equal(resolveProfile(JSON.stringify({wechat:{appid:wxId,hdResidentLayers:1}}),'wechat',{...base,backend:'webgpu'}).hdResidentLayers,1);
+  assert.equal(Object.hasOwn(resolveProfile(JSON.stringify({wechat:wxId}),'wechat',base),'hdResidentLayers'),false);
+  for(const bad of [0,65,1.5,'2',null,true]) rejects(JSON.stringify({wechat:{appid:wxId,backend:'webgl2',hdResidentLayers:bad}}),'wechat',base,/Invalid hdResidentLayers/);
+  for(const backend of ['auto','metal']) rejects(JSON.stringify({wechat:{appid:wxId,backend,hdResidentLayers:2}}),'wechat',base,/Invalid hdResidentLayers/);
+  rejects(JSON.stringify({wechat:{appid:wxId,hdResidentLayers:2}}),'wechat',base,/Invalid hdResidentLayers/);
+  rejects(JSON.stringify({wechat:{appid:wxId,backend:'webgl2',hd:false,hdResidentLayers:2}}),'wechat',base,/Invalid hdResidentLayers/);
+  rejects(JSON.stringify({douyin:{appid:ttId,hdResidentLayers:2}}),'douyin',base,/Invalid hdResidentLayers/);
+});
