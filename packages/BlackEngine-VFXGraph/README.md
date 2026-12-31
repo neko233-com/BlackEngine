@@ -2,18 +2,18 @@
 
 可选 Wang 包。图文件驱动 CPU 粒子，沿用引擎 VFX1 的排队、寿命、容量和稳定顺序。输出为纯 CPU packed stream；历史 `VfxRender.VfxPrepare` 接入另行验收，当前不声明实际绘制。没有 GUI 或 GPU 计算依赖。
 
-本包自身已验收的准确下层依赖描述（上层独立消费安装尚待验证）：
+本包自身已验收的准确下层依赖描述（上层独立消费安装已实际通过）：
 
 ```toml
 [dependencies]
 GameVfx = { git_package = { origin = "https://github.com/neko233-com/BlackEngine", tag = "vfx-fixed-tick-v0.1.0", subdir = "packages/vfx" } }
 ```
 
-当前图运行时通过 `GameVfx` 使用准确不可变 [VFX1 队列](https://github.com/neko233-com/BlackEngine/releases/tag/vfx-fixed-tick-v0.1.0) Git 子目录与官方 v3 锁，而非相邻目录。当前独立命名安装待验；仓内软件绘制示例另用引擎的 `src/particles/VfxRender.wang` 和 `src/core`，本阶段明确未迁移、未运行。
+当前图运行时通过 `GameVfx` 使用准确不可变 [VFX1 队列](https://github.com/neko233-com/BlackEngine/releases/tag/vfx-fixed-tick-v0.1.0) Git 子目录与官方 v3 锁，而非相邻目录。当前独立命名安装已实际通过；仓内软件绘制示例另用引擎的 `src/particles/VfxRender.wang` 和 `src/core`，本阶段明确未迁移、未运行。
 
 [VFX1](../vfx/README.md) 使用有序整数索引复用槽位，默认 release 编译器 FB8343 上 21/21 个方法已编入 WBC。图包实测 110/111，仍受内嵌 jsonwire 的 `Scanner.digits` 阻塞。隔离候选 6CEE4E 上 111/111，WBC 实跑 42 粒子哈希 1153008816 与默认 native 一致。默认完整 WBC Player 接入待验。
 
-## 编辑和播放（上层消费别名示意，独立安装待验）
+## 编辑和播放（上层命名独立安装已实际通过）
 
 ```wang
 import GameVfxGraph;
@@ -95,4 +95,4 @@ pwsh -NoProfile -File ./tools/test-vfx-graph.ps1
 
 ## 当前 isolated CPU 源码验收 / Current isolated CPU model scope
 
-官方 Wang1.0.11 CWANG=0、BlackEngine >=0.5.0。准确独立 `GameVfx` 依赖 `vfx-fixed-tick-v0.1.0` commit `93145353d650a6f4b8ae1f3e0c19fcf71b58f543`，官方实际生成 v3 lock `17270623c6f4615532c5d6e3e4a6e4eb664e14fce156c30c1720e0757507672b`。Linux x64 developer scratch 原 Graph5 各 Source/WBC/native 通过，strict119/5；原 Asset3 初次 Source build 拒绝（误选三个嵌套 `.graph` 字段），仅恢复三处原字段；第二次直接文件 strict 因 Git package scope 拒绝，零运行；最后 ordinary-project 临时 entry 校验后完整恢复 manifest 和相同 lock，strict130/7，原 Asset3 各 Source/WBC/native 通过。合计原8个各三种模式24次实际，不重复 Graph；[原 Graph actual](https://github.com/neko233-com/BlackEngine/actions/runs/52873120322)，[直接文件检查拒绝](https://github.com/neko233-com/BlackEngine/actions/runs/52873668689)，[仅受影响 Asset final actual](https://github.com/neko233-com/BlackEngine/actions/runs/52874401350)，最终凭证 `9901de391c480dad513b26438dc8d19723cfd4f88f023cbc684f7b262a0fcad9`。六次官方 E_REFACTOR_GRAPH 拒绝记录保留；最终仅76个准确外部/局部 import declaration或 module-qualifier 字节区间（外部9，局部67），恢复的字段不是导入别名，原业务断言、Unicode字面量/注释及未迁移文件保留。`Asset.Evaluate` 原内联 JSON/哈希/事务回读只在模型内验收，不执行 CLI Main、文件提交、Replay、真实渲染、GPU、显示或设备。命名独立安装待验。
+官方 Wang1.0.11 CWANG=0、BlackEngine >=0.5.0。准确独立 `GameVfx` 依赖 `vfx-fixed-tick-v0.1.0` commit `93145353d650a6f4b8ae1f3e0c19fcf71b58f543`，官方实际生成 v3 lock `17270623c6f4615532c5d6e3e4a6e4eb664e14fce156c30c1720e0757507672b`。Linux x64 developer scratch 原 Graph5 各 Source/WBC/native 通过，strict119/5；原 Asset3 初次 Source build 拒绝（误选三个嵌套 `.graph` 字段），仅恢复三处原字段；第二次直接文件 strict 因 Git package scope 拒绝，零运行；最后 ordinary-project 临时 entry 校验后完整恢复 manifest 和相同 lock，strict130/7，原 Asset3 各 Source/WBC/native 通过。合计原8个各三种模式24次实际，不重复 Graph；[原 Graph actual](https://github.com/neko233-com/BlackEngine/actions/runs/52873120322)，[直接文件检查拒绝](https://github.com/neko233-com/BlackEngine/actions/runs/52873668689)，[仅受影响 Asset final actual](https://github.com/neko233-com/BlackEngine/actions/runs/52874401350)，最终凭证 `9901de391c480dad513b26438dc8d19723cfd4f88f023cbc684f7b262a0fcad9`。六次官方 E_REFACTOR_GRAPH 拒绝记录保留；最终仅76个准确外部/局部 import declaration或 module-qualifier 字节区间（外部9，局部67），恢复的字段不是导入别名，原业务断言、Unicode字面量/注释及未迁移文件保留。`Asset.Evaluate` 原内联 JSON/哈希/事务回读只在模型内验收，不执行 CLI Main、文件提交、Replay、真实渲染、GPU、显示或设备。独立 Linux x64 命名 `GameVfxGraph` + 不可变 `GameVfx` branch-installed strict120/6 及不同 count2 模型 Source marker 实际通过（[run52875181465](https://github.com/neko233-com/BlackEngine/actions/runs/52875181465)，v3 lock `bda73ccbbdf212426c71e39adbc2f80c0d69652025f3721cf2ea59c20b7bfbd5`）；同一准确源码 [vfxgraph-cpu-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/vfxgraph-cpu-v0.1.0) 不可变独立冻结，非另一次 tag 安装运行。
