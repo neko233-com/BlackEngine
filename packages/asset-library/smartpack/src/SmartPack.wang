@@ -819,3 +819,145 @@ pub fn PlanJson(plan: BundlePlan) -> string {
     out = out + "]\}";
     return out;
 }
+
+// Explicit, offline primary-startup metadata footprint; never an I/O or ready-state promise.
+// A local package is charged once, but merely colocated bundles do not acquire dependencies.
+pub class StartupFootprintResult {
+    Ok: bool;
+    Error: string;
+    MainBytes: int64;
+    StartupLocalBytes: int64;
+    StartupRemoteBytes: int64;
+    DeferredLocalBytes: int64;
+    DeferredRemoteBytes: int64;
+    IndependentBytes: int64;
+    RequiredBundles: List<string>;
+    StartupPackages: List<string>;
+    StartupRemoteBundles: List<string>;
+}
+
+const StartupI64Max: int64 = 9223372036854775807;
+fn StartupFailure(error: string) -> StartupFootprintResult {
+    return new StartupFootprintResult { Ok: false, Error: error, MainBytes: 0, StartupLocalBytes: 0,
+        StartupRemoteBytes: 0, DeferredLocalBytes: 0, DeferredRemoteBytes: 0, IndependentBytes: 0,
+        RequiredBundles: List.New(), StartupPackages: List.New(), StartupRemoteBundles: List.New() };
+}
+fn StartupPackageValid(name: string, kind: string) -> bool {
+    if (name == "main") { return kind == "core"; }
+    if (name == "indep") { return kind == "independent"; }
+    if (name == "remote") { return kind == "remote" || kind == "hot"; }
+    if (kind != "dlc" && kind != "stream") { return false; }
+    if (name.Len() < 4 || name.Len() > 7 || name.Substr(0, 3) != "pkg") { return false; }
+    const b = name.AsBytes();
+    var n: int32 = 0;
+    for i in 3..b.Len() {
+        const c = b[i] as int32;
+        if (c < 48 || c > 57 || (i == 3 && c == 48)) { return false; }
+        n = n * 10 + c - 48;
+    }
+    return n >= 1 && n <= 4096;
+}
+
+// Main is always charged as the primary package metadata baseline. Required roots
+// are caller-selected logical resources (e.g. chosen PNG or raw atlas, gameplay,
+// first-frame HD if known). The alternate independent executable is not deferred.
+// Grouped bundle dependency cycles are finite visited closure, not loader behavior.
+pub fn StartupFootprint(plan: BundlePlan, required: List<string>) -> StartupFootprintResult {
+    if (!plan.Ok || required.Len() < 1 || required.Len() > 64 || plan.Assets.Len() < 1 || plan.Assets.Len() > 4096 ||
+        plan.Bundles.Len() < 1 || plan.Bundles.Len() > 4096 || plan.AssetIndex.Len() != plan.Assets.Len()) { return StartupFailure("Bounds"); }
+    const bundles: Map<string,int32> = Map.New();
+    const assets: Map<string,int32> = Map.New();
+    const packages: Map<string,int64> = Map.New();
+    const packageOrder: List<string> = List.New();
+    var localBytes: int64 = 0; var remoteBytes: int64 = 0; var edges: int64 = 0;
+    for i in 0..plan.Bundles.Len() {
+        const b = plan.Bundles.Get(i);
+        if (!SafeName(b.Name) || bundles.Has(b.Name) || !StartupPackageValid(b.Package,b.Kind) || b.Assets.Len() < 1 || b.Size < 0) { return StartupFailure("Bundle"); }
+        edges += b.Assets.Len() as int64; edges += b.Deps.Len() as int64;
+        if (edges > 65536) { return StartupFailure("Bounds"); }
+        bundles.Set(b.Name,i);
+        if (b.Package == "remote") {
+            if (b.Size > StartupI64Max-remoteBytes) { return StartupFailure("Overflow"); }
+            remoteBytes += b.Size;
+        } else {
+            if (b.Size > StartupI64Max-localBytes) { return StartupFailure("Overflow"); }
+            localBytes += b.Size;
+            var prior: int64 = 0;
+            if (packages.Has(b.Package)) { prior = packages.Get(b.Package); }
+            else { packageOrder.Push(b.Package); }
+            if (b.Size > StartupI64Max-prior) { return StartupFailure("Overflow"); }
+            packages.Set(b.Package,prior+b.Size);
+        }
+    }
+    var mainBytes: int64 = 0; var independentBytes: int64 = 0;
+    if (packages.Has("main")) { mainBytes=packages.Get("main"); }
+    if (packages.Has("indep")) { independentBytes=packages.Get("indep"); }
+    if (mainBytes!=plan.MainBytes || localBytes!=plan.LocalBytes || remoteBytes!=plan.RemoteBytes || packageOrder.Len()!=plan.PackageCount) { return StartupFailure("Totals"); }
+    for i in 0..plan.Assets.Len() {
+        const a=plan.Assets.Get(i);
+        if (a.Address.Len()<1 || a.Address.Len()>128 || !SafeAddress(a.Address) || assets.Has(a.Address) || a.Size<0 || !bundles.Has(a.Bundle) ||
+            !plan.AssetIndex.Has(a.Address) || plan.AssetIndex.Get(a.Address)!=(i as int64)) { return StartupFailure("Asset"); }
+        const b=plan.Bundles.Get(bundles.Get(a.Bundle));
+        if (a.Package!=b.Package || a.Kind!=b.Kind) { return StartupFailure("Asset"); }
+        assets.Set(a.Address,i);
+    }
+    const membership: Map<string,bool> = Map.New();
+    for i in 0..plan.Bundles.Len() {
+        const b=plan.Bundles.Get(i); var subtotal:int64=0;
+        for j in 0..b.Assets.Len() {
+            const address=b.Assets.Get(j);
+            if (address.Len()<1 || address.Len()>128 || !assets.Has(address) || membership.Has(address)) { return StartupFailure("Membership"); }
+            const a=plan.Assets.Get(assets.Get(address));
+            if (a.Bundle!=b.Name) { return StartupFailure("Membership"); }
+            if (a.Size>StartupI64Max-subtotal) { return StartupFailure("Overflow"); }
+            subtotal+=a.Size; membership.Set(address,true);
+        }
+        if (subtotal!=b.Size) { return StartupFailure("Membership"); }
+        const depSet: Map<string,bool> = Map.New();
+        for j in 0..b.Deps.Len() {
+            const dep=b.Deps.Get(j);
+            if (!SafeName(dep) || !bundles.Has(dep) || depSet.Has(dep)) { return StartupFailure("Dependency"); }
+            depSet.Set(dep,true);
+        }
+    }
+    if (membership.Len()!=plan.Assets.Len()) { return StartupFailure("Membership"); }
+    const roots: Map<string,bool> = Map.New();
+    const seen: Map<string,bool> = Map.New();
+    const pending: List<string> = List.New();
+    for i in 0..required.Len() {
+        const address=required.Get(i);
+        if (address.Len()<1 || address.Len()>128 || !SafeAddress(address) || roots.Has(address) || !assets.Has(address)) { return StartupFailure("Root"); }
+        roots.Set(address,true);
+        const b=plan.Assets.Get(assets.Get(address)).Bundle;
+        if (!seen.Has(b)) { seen.Set(b,true); pending.Push(b); }
+    }
+    var at:int32=0;
+    const selectedPackages: Map<string,bool> = Map.New();
+    if (packages.Has("main")) { selectedPackages.Set("main",true); }
+    while (at<pending.Len()) {
+        const b=plan.Bundles.Get(bundles.Get(pending.Get(at))); at+=1;
+        if (b.Package=="indep") { return StartupFailure("Independent"); }
+        if (b.Package!="remote") { selectedPackages.Set(b.Package,true); }
+        for j in 0..b.Deps.Len() {
+            const d=b.Deps.Get(j);
+            if (!seen.Has(d)) { seen.Set(d,true); pending.Push(d); }
+        }
+    }
+    const selected: List<string> = List.New(); const remoteSelected: List<string> = List.New(); const localSelected: List<string> = List.New();
+    var startupRemote:int64=0; var startupLocal:int64=0;
+    for i in 0..plan.Bundles.Len() {
+        const b=plan.Bundles.Get(i);
+        if (!seen.Has(b.Name)) { continue; }
+        selected.Push(b.Name);
+        if (b.Package=="remote") { remoteSelected.Push(b.Name); startupRemote+=b.Size; }
+    }
+    for i in 0..packageOrder.Len() {
+        const name=packageOrder.Get(i);
+        if (selectedPackages.Has(name)) { localSelected.Push(name); startupLocal+=packages.Get(name); }
+    }
+    // Selected sets are subsets of already checked nonnegative totals above.
+    return new StartupFootprintResult { Ok:true, Error:"", MainBytes:mainBytes, StartupLocalBytes:startupLocal,
+        StartupRemoteBytes:startupRemote, DeferredLocalBytes:localBytes-startupLocal-independentBytes,
+        DeferredRemoteBytes:remoteBytes-startupRemote, IndependentBytes:independentBytes,
+        RequiredBundles:selected, StartupPackages:localSelected, StartupRemoteBundles:remoteSelected };
+}
