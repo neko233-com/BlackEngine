@@ -1,6 +1,6 @@
 # blackengine-asset Manager
 
-`packages/asset-library/src/Manager.wang` 是纯 Wang、宿主驱动的 YooAsset 3.0.7 风格资源包管理器；`SmartPack.wang` 是确定性的智能分包 / AB 包规划器。模块不偷偷做 I/O、网络、线程或读时钟，方便 VM、native AOT、WebGL 单线程宿主和微信小游戏共用同一套协议。
+`packages/asset-library/src/Manager.wang` 是纯 Wang、宿主驱动的 YooAsset 3.0.7 风格资源包管理器；`packages/asset-library/smartpack/src/SmartPack.wang` 是确定性的智能分包 / AB 包规划器。模块不偷偷做 I/O、网络、线程或读时钟，方便 VM、native AOT、WebGL 单线程宿主和微信小游戏共用同一套协议。
 
 ## 管理器（`Manager.wang`）
 
@@ -39,14 +39,14 @@ if (asset.CommitPending(mgr)) {
 
 边界：SHA-256 与文件读取由宿主提供（`FinishDownload` 的 `actualHash` / `MarkBundleReady`），管理器不假装访问磁盘；HTTP/TLS/CDN 重定向与断点续传字节偏移由宿主 downloader 负责。PlayMode 中没有真机运行库加载器调用，`LoadAsset` 返回稳定句柄，由宿主绑定实际 GPU/音频对象。
 
-## 智能分包（`SmartPack.wang`）
+## 智能分包（独立 SmartPack 子模块）
 
 ```wang
-import "packages/asset-library/src/SmartPack.wang" as pack;
+import "packages/asset-library/smartpack/src/SmartPack.wang" as SmartPackModel;
 
-const cfg = pack.DefaultWeChatConfig(); // Main 4 MB / 单包 4 MB / 总包 30 MB / 最多 16 包
-const plan = pack.Plan(specs, cfg);
-if (plan.Ok) { const json = pack.PlanJson(plan); }
+const cfg = SmartPackModel.DefaultWeChatConfig(); // Main 4 MB / 单包 4 MB / 总包 30 MB / 最多 16 包
+const plan = SmartPackModel.Plan(specs, cfg);
+if (plan.Ok) { const json = SmartPackModel.PlanJson(plan); }
 ```
 
 - 输入 `AssetSpec { Address, Size, Group, Kind, Order, Deps, Tags }`；`Kind` 为 `core | dlc | stream | hot | remote | independent`。
@@ -57,7 +57,7 @@ if (plan.Ok) { const json = pack.PlanJson(plan); }
 - **平台预算**：`DefaultWeChatConfig`（4/4/30 MB）、`DefaultDouyinConfig`（4/4/20 MB）、`DefaultWebConfig`、`DefaultDesktopConfig`；任意超限在 `Plan.Ok=false` 时带稳定错误，不生成半成品。
 - **确定性 JSON**：`PlanJson` 输出 `blackengine.assetplan/1`，含 packages、bundles、deps、assets 与 streamOrder，可交给工程导出器生成微信 `game.json.subpackages`、CDN 上传清单和按需加载表。
 
-实测：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native；合计 11/11。真实微信开发者工具 / CDN 断网重试仍需在工程导出器中接线后验证，本模块不冒充真机结果。
+历史实测（旧路径及旧版本，仅保留历史记录）：`Manager.test.wang` 5/5 VM+native，`SmartPack.test.wang` 4/4 VM+native，原 `Library.test.wang` 2/2 VM+native；合计 11/11。当前独立 SmartPack 的原有 5 个用例在官方 Wang 1.0.11 下分别通过 Source VM、WBC、native（15 次执行）；原规划器源文件字节不变，测试仅进行 70 处官方导入别名重构。模块测试入口及边界见 [SmartPack README](../packages/asset-library/smartpack/README.md)。真实微信开发者工具 / CDN 断网重试仍需在工程导出器中接线后验证，本模块不冒充真机结果。
 ## 导出器接线（微信小游戏）
 
 `minigame/asset-plan.mjs` 消费 `PackPlanJson` 的 `blackengine.assetplan/1`：

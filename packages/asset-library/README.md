@@ -15,3 +15,5 @@ wang test tests/ArtRuntime.test.wang --strict -j1
 ```
 
 The two exact test paths separately passed with --wbc and --native. Independent named installed primary entry Source marker actual strict19/2, official one-row v3 lock1b7944ef, exact eight direct source bytes and62 package tree custody, [run52888401478](https://github.com/neko233-com/BlackEngine/actions/runs/52888401478). Stable immutable [asset-catalog-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/asset-catalog-v0.1.0) freezes exact branch-qualified eacab204; no separate post-tag runtime or whole package qualification. Other existing owners and tests (Manager, SmartPack, SceneAssets, Retirement, FBX/Gzip/TGA/ArtImport/Unity/Unreal/PortableAsset, linked examples and cross-sibling import graphs) are outside this scope and not executed. No entire-package/full-engine, actual model import, device, renderer, or performance claim.
+
+SmartPack now has its sole independent source/test owner in [smartpack/](smartpack/README.md). That separate package is not part of the historical primary catalog qualification above; the original stable catalog tag is unchanged.

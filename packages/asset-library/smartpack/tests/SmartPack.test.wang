@@ -1,0 +1,150 @@
+import "../src/SmartPack.wang" as SmartPackModel;
+
+fn WeChatTiny() -> SmartPackModel.PackConfig {
+    const cfg = SmartPackModel.DefaultWeChatConfig();
+    cfg.MainLimit = 100;
+    cfg.PackageLimit = 100;
+    cfg.TotalLimit = 300;
+    cfg.MaxPackages = 4;
+    cfg.BundleLimit = 60;
+    return cfg;
+}
+
+fn Fixture() -> List<SmartPackModel.AssetSpec> {
+    const list: List<SmartPackModel.AssetSpec> = List.New();
+    const boot = SmartPackModel.NewSpec("boot/core", 20, "boot", "core", 0);
+    SmartPackModel.SpecAddDep(boot, "stream/s1");
+    list.Push(boot);
+    list.Push(SmartPackModel.NewSpec("boot/logo", 30, "boot", "core", 0));
+    const d1 = SmartPackModel.NewSpec("dlc/d1", 50, "dlc", "dlc", 0);
+    SmartPackModel.SpecAddDep(d1, "boot/core");
+    list.Push(d1);
+    list.Push(SmartPackModel.NewSpec("dlc/d2", 50, "dlc", "dlc", 0));
+    list.Push(SmartPackModel.NewSpec("dlc/d3", 20, "dlc", "dlc", 0));
+    list.Push(SmartPackModel.NewSpec("stream/s1", 10, "world", "stream", 2));
+    list.Push(SmartPackModel.NewSpec("stream/s2", 10, "world", "stream", 1));
+    list.Push(SmartPackModel.NewSpec("indep/main", 50, "indepcore", "independent", 0));
+    list.Push(SmartPackModel.NewSpec("remote/cinematic", 90, "cdn", "remote", 0));
+    list.Push(SmartPackModel.NewSpec("hot/hotfix", 30, "fixes", "hot", 0));
+    return list;
+}
+
+@Test
+fn wechat_plan_packages_dependencies_and_stream_order() {
+    const plan = SmartPackModel.Plan(Fixture(), WeChatTiny());
+    Assert(plan.Ok);
+    AssertEq(plan.MainBytes, 50);
+    AssertEq(plan.RemoteBytes, 120);
+    AssertEq(plan.LocalBytes, 240);
+    AssertEq(plan.PackageCount, 4);
+    AssertEq(SmartPackModel.PackageOf(plan, "boot/core"), "main");
+    AssertEq(SmartPackModel.PackageOf(plan, "indep/main"), "indep");
+    AssertEq(SmartPackModel.PackageOf(plan, "remote/cinematic"), "remote");
+    AssertEq(SmartPackModel.PackageOf(plan, "hot/hotfix"), "remote");
+    AssertEq(SmartPackModel.PackageOf(plan, "dlc/d1"), "pkg1");
+    AssertEq(SmartPackModel.PackageOf(plan, "dlc/d2"), "pkg1");
+    AssertEq(SmartPackModel.PackageOf(plan, "dlc/d3"), "pkg2");
+    AssertEq(SmartPackModel.PackageOf(plan, "stream/s1"), "pkg2");
+    AssertEq(plan.StreamOrder.Len(), 2);
+    AssertEq(plan.StreamOrder.Get(0), "stream/s2");
+    AssertEq(plan.StreamOrder.Get(1), "stream/s1");
+    AssertEq(SmartPackModel.StreamOrderOf(plan, "stream/s1"), 2);
+    AssertEq(SmartPackModel.StreamOrderOf(plan, "stream/s2"), 1);
+    const bootBundle = SmartPackModel.FindBundle(plan, "core_boot");
+    AssertEq(bootBundle.Deps.Len(), 1);
+    Assert(bootBundle.Deps.Get(0) == "stream_world");
+    const d1Bundle = SmartPackModel.FindBundle(plan, SmartPackModel.BundleOf(plan, "dlc/d1"));
+    Assert(d1Bundle.Deps.Len() >= 1);
+    Assert(d1Bundle.Deps.Get(0) == "core_boot");
+    Assert(SmartPackModel.ValidatePlan(plan, Fixture(), WeChatTiny()).Ok);
+    AssertEq(SmartPackModel.BundleCount(plan), 8);
+}
+
+@Test
+fn plan_json_roundtrip_and_package_limits() {
+    const cfg = WeChatTiny();
+    const plan = SmartPackModel.Plan(Fixture(), cfg);
+    Assert(plan.Ok);
+    const json = Json.Parse(SmartPackModel.PlanJson(plan));
+    AssertEq(Json.AsBool(Json.Get(json, "ok")), true);
+    AssertEq(Json.AsI64(Json.Get(json, "mainBytes")), 50);
+    AssertEq(Json.AsI64(Json.Get(json, "localBytes")), 240);
+    AssertEq(Json.AsI64(Json.Get(json, "remoteBytes")), 120);
+    AssertEq(Json.AsI64(Json.Get(json, "packages")), 4);
+    Assert(Json.Has(json, "streamOrder"));
+
+    const mainTooSmall = WeChatTiny();
+    mainTooSmall.MainLimit = 40;
+    const r1 = SmartPackModel.Plan(Fixture(), mainTooSmall);
+    Assert(!r1.Ok);
+    Assert(r1.Error.Contains("main package"));
+
+    const totalTight = WeChatTiny();
+    totalTight.TotalLimit = 240;
+    Assert(SmartPackModel.Plan(Fixture(), totalTight).Ok);
+    totalTight.TotalLimit = 239;
+    const r2 = SmartPackModel.Plan(Fixture(), totalTight);
+    Assert(!r2.Ok);
+    Assert(r2.Error.Contains("total local"));
+
+    const fewPackages = WeChatTiny();
+    fewPackages.MaxPackages = 3;
+    const r3 = SmartPackModel.Plan(Fixture(), fewPackages);
+    Assert(!r3.Ok);
+    Assert(r3.Error.Contains("too many packages"));
+}
+
+@Test
+fn rejects_cycles_duplicates_and_oversized_assets() {
+    const dup: List<SmartPackModel.AssetSpec> = List.New();
+    dup.Push(SmartPackModel.NewSpec("a/x", 1, "a", "core", 0));
+    dup.Push(SmartPackModel.NewSpec("a/x", 1, "a", "core", 0));
+    const r1 = SmartPackModel.Plan(dup, WeChatTiny());
+    Assert(!r1.Ok);
+    Assert(r1.Error.Contains("duplicate"));
+
+    const cyc: List<SmartPackModel.AssetSpec> = List.New();
+    const a = SmartPackModel.NewSpec("a", 1, "g", "core", 0);
+    SmartPackModel.SpecAddDep(a, "b");
+    const b = SmartPackModel.NewSpec("b", 1, "g", "core", 0);
+    SmartPackModel.SpecAddDep(b, "a");
+    cyc.Push(a);
+    cyc.Push(b);
+    const r2 = SmartPackModel.Plan(cyc, WeChatTiny());
+    Assert(!r2.Ok);
+    Assert(r2.Error.Contains("cyclic"));
+
+    const big: List<SmartPackModel.AssetSpec> = List.New();
+    big.Push(SmartPackModel.NewSpec("huge", 200, "g", "dlc", 0));
+    const r3 = SmartPackModel.Plan(big, WeChatTiny());
+    Assert(!r3.Ok);
+    Assert(r3.Error.Contains("package limit"));
+
+    const badKind = SmartPackModel.NewSpec("x", 1, "g", "weird", 0);
+    const bad: List<SmartPackModel.AssetSpec> = List.New();
+    bad.Push(badKind);
+    Assert(!SmartPackModel.Plan(bad, WeChatTiny()).Ok);
+}
+
+@Test
+fn douyin_and_web_defaults_are_platform_specific() {
+    const dy = SmartPackModel.DefaultDouyinConfig();
+    AssertEq(dy.TotalLimit, 20 * 1024 * 1024);
+    const wx = SmartPackModel.DefaultWeChatConfig();
+    AssertEq(wx.TotalLimit, 30 * 1024 * 1024);
+    const web = SmartPackModel.DefaultWebConfig();
+    AssertEq(web.Platform, "web");
+    AssertEq(SmartPackModel.DefaultDesktopConfig().Platform, "desktop");
+}
+@Test
+fn InterleavedGroupsKeepTheirOriginalMembership() {
+    const specs: List<SmartPackModel.AssetSpec> = List.New();
+    specs.Push(SmartPackModel.NewSpec("z/one", 5, "z", "core", 0));
+    specs.Push(SmartPackModel.NewSpec("a/one", 6, "a", "core", 0));
+    specs.Push(SmartPackModel.NewSpec("z/two", 7, "z", "core", 0));
+    const plan = SmartPackModel.Plan(specs, WeChatTiny());
+    Assert(plan.Ok);
+    AssertEq(SmartPackModel.BundleOf(plan, "z/one"), SmartPackModel.BundleOf(plan, "z/two"));
+    Assert(SmartPackModel.BundleOf(plan, "a/one") != SmartPackModel.BundleOf(plan, "z/two"));
+    AssertEq(SmartPackModel.FindBundle(plan, SmartPackModel.BundleOf(plan, "z/one")).Size, 12);
+}
