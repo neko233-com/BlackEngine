@@ -15,6 +15,7 @@
 // on two systems yields bit-identical bytes and identical stats strings.
 
 import "Mixer.wang" as AudioMixerAuthority;
+import Binary;
 
 @Version("1")
 
@@ -56,7 +57,7 @@ class Vec3i {
 pub class AudioClip {
     id: int64;
     sample_rate: int64;
-    pcm: List<int64>; // owned copy, int16-range Q15 samples
+    pcm: List<int64>; // owned mono Q15, or explicit interleaved stereo Q31
 }
 
 pub class AudioSource {
@@ -102,6 +103,8 @@ class AudioSystemStorage {
 }
 
 pub class AudioSystem {
+    // Zero rate is the unchanged Q15 profile. Positive rate is internal only.
+    private hiRate:int64;private hiClipFrames:int64;private hiClipCount:int64;private hiResidentFrames:int64;
     shared: Rc<AudioSystemStorage>;
     mixer: AudioMixerAuthority.Mixer;
     capacity: int64;
@@ -144,7 +147,8 @@ pub class AudioSystem {
         const data: List<int64> = List.New();
         var i: int64 = 0;
         while (i < pcm.Len()) {
-            data.Push(Clamp16(pcm.Get(i as int32)));
+            if(self.hiRate==0){data.Push(Clamp16(pcm.Get(i as int32)));}
+            else{data.Push(pcm.Get(i as int32));}
             i += 1;
         }
         if (data.Len() == 0) {
@@ -312,6 +316,10 @@ pub class AudioSystem {
         self.out_bytes.Push(u / 256);
     }
 
+    fn PushI32(v:int64){
+        var u=v;if(u<0){u+=4294967296;}
+        for i in 0..4{self.out_bytes.Push(u%256);u/=256;}
+    }
     fn MixBlock(frames:int64,mono:List<int64>,
                  music_q15:int64,sfx_q15:int64,metered:bool,
                  stems:List<int64>,peaks:List<int64>)->List<int64> {
@@ -329,6 +337,7 @@ pub class AudioSystem {
             SysErr(self, AUDIO_OK, "");
         }
         const overlay=mono.Len()>0;
+        const wide=self.hiRate>0;
         if ((overlay && mono.Len()<n) || music_q15<0 || music_q15>PCM_ONE ||
             sfx_q15<0 || sfx_q15>PCM_ONE) {
             SysErr(self,AUDIO_ERR_BAD_FRAMES,"audio: invalid overlay or track gain");
@@ -353,7 +362,8 @@ pub class AudioSystem {
                     const src = self.sources.Get(v as int32);
                     const ci = src.clip_index;
                     if (ci >= 0 && ci < self.shared.Get().clips.Len()) {
-                        const len_shift = src.pcm.Len() * POS_ONE;
+                        var len_shift = src.pcm.Len() * POS_ONE;
+                        if(wide){len_shift=(src.pcm.Len()/2)*POS_ONE;}
                         var pos = src.position;
                         if (pos < 0) { pos = 0; }
                         if (pos >= len_shift) {
@@ -368,7 +378,9 @@ pub class AudioSystem {
                         }
                         if (pos >= 0) {
                             const idx = pos / POS_ONE;
-                            const sample = src.pcm.Get(idx as int32);
+                            var sampleIndex=idx;if(wide){sampleIndex=idx*2;}
+                            const sample = src.pcm.Get(sampleIndex as int32);var rightSample=sample;
+                            if(wide){rightSample=src.pcm.Get((sampleIndex+1) as int32);}
                             const pan = EffectivePan(self, src);
                             var pl: int64 = PCM_ONE;
                             var pr: int64 = PCM_ONE;
@@ -381,7 +393,7 @@ pub class AudioSystem {
                             if (src.bus==2 && music_q15!=PCM_ONE) {g=Q15Mul(g,music_q15);}
                             if (src.bus==1 && sfx_q15!=PCM_ONE) {g=Q15Mul(g,sfx_q15);}
                             const left = sample * pl * g / (PCM_ONE * PCM_ONE);
-                            const right = sample * pr * g / (PCM_ONE * PCM_ONE);
+                            const right = rightSample * pr * g / (PCM_ONE * PCM_ONE);
                             acc_l += left;
                             acc_r += right;
                             if (metered) {
@@ -394,6 +406,11 @@ pub class AudioSystem {
                 }
                 v += 1;
             }
+            if(wide){
+                if(acc_l< -2147483648||acc_l>2147483647){self.clamped_total+=1;}
+                if(acc_r< -2147483648||acc_r>2147483647){self.clamped_total+=1;}
+                self.PushI32(Clamp31(acc_l));self.PushI32(Clamp31(acc_r));
+            }else{
             if (acc_l < PCM_MIN || acc_l > PCM_MAX) { self.clamped_total += 1; }
             if (acc_r < PCM_MIN || acc_r > PCM_MAX) { self.clamped_total += 1; }
             const out_l=Clamp16(acc_l);const out_r=Clamp16(acc_r);
@@ -411,16 +428,19 @@ pub class AudioSystem {
             }
             self.PushI16(out_l);
             self.PushI16(out_r);
+            }
             f += 1;
         }
         self.mix_calls += 1;
         self.samples_mixed += n;
-        self.bytes_written += n * 4;
+        if(wide){self.bytes_written+=n*8;}else{self.bytes_written += n * 4;}
         return self.shared.Get().out_bytes;
     }
 }
 
 fn SysErr(s: AudioSystem, code: int64, msg: string) { s.SysErr(code, msg); }
+
+fn Clamp31(v:int64)->int64{if(v< -2147483648){return -2147483648;}if(v>2147483647){return 2147483647;}return v;}
 
 fn Clamp16(v: int64) -> int64 {
     if (v < PCM_MIN) { return PCM_MIN; }
@@ -550,6 +570,7 @@ pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
 
     const audioSystemStorage = new AudioSystemStorage { clips: List.New(), silence: silence, out_bytes: out };
     return new AudioSystem { shared: Rc.New(audioSystemStorage),
+        hiRate:0,hiClipFrames:0,hiClipCount:0,hiResidentFrames:0,
         mixer: m,
         capacity: cap,
         max_frames: mf,
@@ -577,10 +598,12 @@ pub fn AudioNew(capacity: int64, max_frames: int64) -> AudioSystem {
 
 // ---- clips -----------------------------------------------------------------
 pub fn AudioLoadClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+    if(s.hiRate!=0){return -1;}
     return StoreClip(s, id, sample_rate, pcm, false);
 }
 
 pub fn AudioReplaceClip(s: AudioSystem, id: int64, sample_rate: int64, pcm: List<int64>) -> int64 {
+    if(s.hiRate!=0){return -1;}
     return StoreClip(s, id, sample_rate, pcm, true);
 }
 
@@ -617,6 +640,7 @@ pub fn AudioMix(s: AudioSystem, frames: int64) -> List<int64> {
 // multipliers apply only to this block and never overwrite saved bus gains.
 pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
                        music_q15:int64,sfx_q15:int64)->List<int64> {
+    if(s.hiRate!=0){return List.New();}
     return MixBlock(s,frames,mono,music_q15,sfx_q15,false,s.silence,s.silence);
 }
 
@@ -626,7 +650,7 @@ pub fn AudioMixOverlay(s:AudioSystem,frames:int64,mono:List<int64>,
 // music, effects, narration, voice and post-limiter master order.
 pub fn AudioMixOverlayMetered(s:AudioSystem,frames:int64,mono:List<int64>,
                               music_q15:int64,sfx_q15:int64,
-                              stems:List<int64>,peaks:List<int64>)->List<int64> { return s.AudioMixOverlayMetered(frames, mono, music_q15, sfx_q15, stems, peaks); }
+                              stems:List<int64>,peaks:List<int64>)->List<int64> { if(s.hiRate!=0){return List.New();}return s.AudioMixOverlayMetered(frames, mono, music_q15, sfx_q15, stems, peaks); }
 
 class PeakMeter {
     peaks: List<int64>;
@@ -714,7 +738,7 @@ pub fn AudioMixCalls(s: AudioSystem) -> int64 { return s.mix_calls; }
 pub fn AudioSamplesMixed(s: AudioSystem) -> int64 { return s.samples_mixed; }
 pub fn AudioClamped(s: AudioSystem) -> int64 { return s.clamped_total; }
 pub fn AudioBytesWritten(s: AudioSystem) -> int64 { return s.bytes_written; }
-pub fn AudioBytes(s: AudioSystem) -> List<int64> { return s.shared.Get().out_bytes; }
+pub fn AudioBytes(s: AudioSystem) -> List<int64> { if(s.hiRate!=0){return List.New();}return s.shared.Get().out_bytes; }
 
 pub fn AudioClipSampleRate(s: AudioSystem, id: int64) -> int64 {
     const i = FindClip(s, id);
@@ -723,12 +747,14 @@ pub fn AudioClipSampleRate(s: AudioSystem, id: int64) -> int64 {
 }
 
 pub fn AudioClipLength(s: AudioSystem, id: int64) -> int64 {
+    if(s.hiRate!=0){return 0;}
     const i = FindClip(s, id);
     if (i < 0) { return 0; }
     return s.clips.Get(i as int32).pcm.Len();
 }
 
 pub fn AudioClipSample(s: AudioSystem, id: int64, index: int64) -> int64 {
+    if(s.hiRate!=0){return 0;}
     const i = FindClip(s, id);
     if (i < 0) { return 0; }
     const clip = s.clips.Get(i as int32);
@@ -773,4 +799,78 @@ pub fn AudioStats(s: AudioSystem) -> string {
         + " frames=" + ToString(s.samples_mixed)
         + " clamped=" + ToString(s.clamped_total)
         + " bytes=" + ToString(s.bytes_written);
+}
+
+// Conservative retained-frame accounting, bounded by 128+128 entries.
+fn HiResResident(s:AudioSystem,skip:int64)->int64{
+    var resident:int64=0;
+    for i in 0..s.clips.Len(){if((i as int64)!=skip){resident+=s.clips.Get(i as int32).pcm.Len()/2;}}
+    for i in 0..s.capacity{if(SourceAlive(s,i as int64)){resident+=s.sources.Get(i as int32).pcm.Len()/2;}}
+    return resident;
+}
+// Explicit native-rate, bounded Q31 stereo profile. The wrapper owns exactly
+// one existing AudioSystem; an invalid wrapper has an empty owner list.
+pub class HiResAudio {
+    private owners:List<AudioSystem>;
+    pub fn Ready()->bool{return self.owners.Len()==1;}
+    pub fn Rate()->int64{if(!self.Ready()){return 0;}return self.owners.Get(0).hiRate;}
+    pub fn ClipFrames(id:int64)->int64{
+        if(!self.Ready()){return 0;}const s=self.owners.Get(0);const ci=FindClip(s,id);
+        if(ci<0){return 0;}return s.clips.Get(ci as int32).pcm.Len()/2;
+    }
+    fn Store(id:int64,rate:int64,channels:int32,bits:int32,raw:bytes,replace:bool)->int64{
+        if(!self.Ready()){return -1;}const s=self.owners.Get(0);
+        if(id<0||rate!=s.hiRate||(channels!=1&&channels!=2)||(bits!=24&&bits!=32)||raw.Len()<1||raw.Len()>67108864){return -1;}
+        const stride=channels*4;if(raw.Len()%stride!=0){return -1;}const frames=raw.Len()/stride;
+        if(frames<1||frames as int64>s.hiClipFrames){return -1;}
+        const ci=FindClip(s,id);
+        if((replace&&ci<0)||(!replace&&(ci>=0||s.clips.Len() as int64>=s.hiClipCount))){return -1;}
+        // Replacement retires the table reference only; all active pins
+        // remain counted even if they alias a current or old clip.
+        var skip:int64=-1;if(replace){skip=ci;}
+        const resident=HiResResident(s,skip);
+        if(resident>s.hiResidentFrames||frames as int64>s.hiResidentFrames-resident){return -1;}
+        if(bits==24){
+            for i in 0..raw.Len()/4{if(Binary.read_signed_le(raw,(i as int32)*4,4)%256!=0){return -1;}}
+        }
+        const data:List<int64> = List.New();
+        for i in 0..frames{
+            const at=(i as int32)*stride;const left=Binary.read_signed_le(raw,at,4);
+            data.Push(left);if(channels==2){data.Push(Binary.read_signed_le(raw,at+4,4));}else{data.Push(left);}
+        }
+        return s.StoreClip(id,rate,data,replace);
+    }
+    pub fn Load(id:int64,rate:int64,channels:int32,bits:int32,raw:bytes)->int64{return self.Store(id,rate,channels,bits,raw,false);}
+    pub fn Replace(id:int64,rate:int64,channels:int32,bits:int32,raw:bytes)->int64{return self.Store(id,rate,channels,bits,raw,true);}
+    pub fn Play(id:int64,bus:int64,looping:bool)->int64{
+        if(!self.Ready()){return -1;}const s=self.owners.Get(0);const ci=FindClip(s,id);if(ci<0){return -1;}
+        const resident=HiResResident(s,-1);const frames=s.clips.Get(ci as int32).pcm.Len()/2;
+        if(resident>s.hiResidentFrames||frames as int64>s.hiResidentFrames-resident){return -1;}
+        return AudioPlay(s,id,bus,looping);
+    }
+    pub fn Stop(id:int64)->bool{if(!self.Ready()){return false;}return AudioStop(self.owners.Get(0),id);}
+    pub fn Stopped(id:int64)->bool{if(!self.Ready()){return true;}return AudioSourceIsStopped(self.owners.Get(0),id);}
+    pub fn SetVolume(id:int64,gain:int64)->bool{if(!self.Ready()||gain<0||gain>PCM_ONE){return false;}return AudioSourceSetVolume(self.owners.Get(0),id,gain);}
+    pub fn SetPan(id:int64,pan:int64)->bool{if(!self.Ready()||pan<PCM_NEG_ONE||pan>PCM_ONE){return false;}return AudioSourceSetPan(self.owners.Get(0),id,pan);}
+    pub fn SetBusGain(bus:int64,gain:int64)->bool{if(!self.Ready()||gain<0||gain>PCM_ONE){return false;}return AudioSetBusGain(self.owners.Get(0),bus,gain);}
+    pub fn Render(frames:int64)->bytes{
+        if(!self.Ready()){return Bytes.New(0);}const s=self.owners.Get(0);
+        if(frames<1||frames>s.max_frames){return Bytes.New(0);}
+        const list=MixBlock(s,frames,s.silence,PCM_ONE,PCM_ONE,false,s.silence,s.silence);
+        const data=Bytes.New(list.Len());
+        for i in 0..list.Len(){data[i as int32]=list.Get(i as int32) as int32;}
+        return data;
+    }
+}
+pub fn HiResNew(rate:int64,voices:int64,renderFrames:int64,clipFrames:int64,clipCount:int64,residentFrames:int64)->HiResAudio{
+    const owners:List<AudioSystem> = List.New();
+    if((rate==44100||rate==48000||rate==88200||rate==96000||rate==176400||rate==192000)&&
+        voices>=1&&voices<=128&&renderFrames>=1&&renderFrames<=8192&&clipFrames>=1&&clipFrames<=8388608&&
+        clipCount>=1&&clipCount<=128&&residentFrames>=clipFrames&&residentFrames<=8388608){
+        // The old constructor preallocates exactly 4 bytes/frame; request 2x
+        // only for the new profile, then publish its actual frame capacity.
+        const s=AudioNew(voices,renderFrames*2);s.max_frames=renderFrames;
+        s.hiRate=rate;s.hiClipFrames=clipFrames;s.hiClipCount=clipCount;s.hiResidentFrames=residentFrames;owners.Push(s);
+    }
+    return new HiResAudio{owners:owners};
 }
