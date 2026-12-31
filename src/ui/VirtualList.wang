@@ -199,26 +199,34 @@ pub class VirtualList {
         var py: float64 = self.first_top - self.scroll;
         while (idx <= self.last) {
             const h = HeightAt(self, idx);
-            var slotIndex = PoolFind(self, idx) as int32;
-            if (slotIndex < 0) {
-                slotIndex = self.TakeRecycled(self.first, self.last);
-                const slot = self.pool.Get(slotIndex);
-                slot.label = self.source.Label(idx);
-                slot.color = RowColor(idx);
-                self.refilled += 1;
-                slot.index = idx;
-            }
-            if(self.retained_fixed){self.pool.Get(slotIndex).LayoutRetained(self.view.x,self.view.y+py,self.view.w,h);}
-            else {self.pool.Get(slotIndex).Layout(self.view.x, self.view.y + py, self.view.w, h);}
+            self.BindVisibleRow(idx, self.first, self.last, py, h, self.retained_fixed);
             py += h + self.spacing;
             idx += 1;
         }
 
-        // Release slots that no longer belong to the visible interval.
+        self.ReleaseOutside(self.first,self.last);
+    }
+
+    // Shared stock row pool/binding and painter geometry authority.
+    fn BindVisibleRow(idx:int64,lo:int64,hi:int64,py:float64,h:float64,retain:bool){
+        var slotIndex = PoolFind(self, idx) as int32;
+        if (slotIndex < 0) {
+            slotIndex = self.TakeRecycled(lo, hi);
+            const slot = self.pool.Get(slotIndex);
+            slot.label = self.source.Label(idx);
+            slot.color = RowColor(idx);
+            self.refilled += 1;
+            slot.index = idx;
+        }
+        if(retain){self.pool.Get(slotIndex).LayoutRetained(self.view.x,self.view.y+py,self.view.w,h);}
+        else {self.pool.Get(slotIndex).Layout(self.view.x, self.view.y + py, self.view.w, h);}
+    }
+
+    fn ReleaseOutside(lo:int64,hi:int64){
         var p: int64 = 0;
         while (p < self.pool.Len()) {
             const r = self.pool.Get(p as int32);
-            if (r.index >= 0 && (r.index < self.first || r.index > self.last)) {
+            if (r.index >= 0 && (r.index < lo || r.index > hi)) {
                 r.index = -1;
             }
             p += 1;
@@ -585,3 +593,169 @@ pub fn VlDraw(vl: VirtualList, b: VirtualListBatch.BatchBuilder) {
         p += 1;
     }
 }
+
+// Explicit sparse variable profile. Measured entries are sorted, unmeasured
+// rows retain the estimate. Logical row top and total are exact integers for
+// that model, not claims about unmeasured source heights.
+class SparseHeightPlan {
+    indices:List<int64>; heights:List<int64>; touched:List<int64>; visible:List<int64>;
+    count:int64; estimate:int64; gap:int64; maxMeasured:int64; maxVisible:int64;
+    first:int64; last:int64; scroll2:int64; top:int64;
+    reads:int64; probes:int64; calls:int64;
+    fn Lower(i:int64)->int32 {
+        var lo:int32=0;var hi=self.indices.Len();
+        while(lo<hi){const mid=lo+(hi-lo)/2;self.reads+=1;if(self.indices.Get(mid)<i){lo=mid+1;}else{hi=mid;}}
+        return lo;
+    }
+    fn Height(i:int64)->int64 {
+        const p=self.Lower(i);if(p<self.indices.Len()){self.reads+=1;if(self.indices.Get(p)==i){return self.heights.Get(p);}}
+        return self.estimate;
+    }
+    fn TopValue(i:int64,track:bool)->int64 {
+        var value=i*(self.estimate+self.gap);var p:int32=0;
+        while(p<self.indices.Len()){if(track){self.reads+=1;}if(self.indices.Get(p)>=i){break;}value+=self.heights.Get(p)-self.estimate;p+=1;}
+        return value;
+    }
+    fn Top(i:int64)->int64{return self.TopValue(i,true);}
+    fn Total()->int64 {if(self.count==0){return 0;}return self.Top(self.count)-self.gap;}
+    fn Clamp2(scroll2:int64,viewHeight:int64)->int64 {
+        var limit=(self.Total()-viewHeight)*2;if(limit<0){limit=0;}
+        if(scroll2<0){return 0;}if(scroll2>limit){return limit;}return scroll2;
+    }
+    fn MeasureOnce(i:int64,source:VirtualSource)->int64 {
+        for k in 0..self.touched.Len(){if(self.touched.Get(k as int32)==i){return self.Height(i);}}
+        if(self.calls>=self.maxVisible*4){return -1;}
+        const p=self.Lower(i);var found=false;
+        if(p<self.indices.Len()){self.reads+=1;found=self.indices.Get(p)==i;}
+        if(!found && self.indices.Len()>=self.maxMeasured){return -1;}
+        var v=source.RowHeight(i);self.calls+=1;
+        if(!VirtualListEvent.IsFinite(v)){v=self.estimate as float64;}
+        else if(v<0.0){v=self.estimate as float64;}
+        if(v<1.0||v>1000000.0){return -1;}const height=v as int64;if(height as float64!=v){return -1;}
+        if(found){self.heights.Set(p,height);}
+        else {
+            self.indices.Push(i);self.heights.Push(height);var k=self.indices.Len()-1;
+            while(k>p){self.indices.Set(k,self.indices.Get(k-1));self.heights.Set(k,self.heights.Get(k-1));k-=1;}
+            self.indices.Set(p,i);self.heights.Set(p,height);
+        }
+        self.touched.Push(i);return height;
+    }
+    fn MeasureSide(i:int64,direction:int64,needed2:int64,source:VirtualSource)->bool {
+        var next=i+direction;var covered:int64=0;var count:int64=0;
+        while(next>=0&&next<self.count&&covered<needed2){
+            if(count>=self.maxVisible){return false;}const h=self.MeasureOnce(next,source);if(h<0){return false;}
+            covered+=(h+self.gap)*2;count+=1;next+=direction;
+        }
+        return true;
+    }
+    fn FirstAt(scroll2:int64)->int64 {
+        var lo:int64=0;var hi=self.count-1;
+        while(lo<hi){const mid=lo+(hi-lo+1)/2;self.probes+=1;if(self.Top(mid)*2<=scroll2){lo=mid;}else{hi=mid-1;}}
+        return lo;
+    }
+    fn AdmitVisible(source:VirtualSource,viewHeight:int64)->bool {
+        if(self.count==0){self.first=-1;self.last=-1;self.top=0;self.scroll2=0;return true;}
+        // A measurement can shrink the known end. At most one re-clamp/replan;
+        // failure cannot retire prior visible rows or publish a partial index.
+        for attempt in 0..2 {
+            self.visible.Clear();self.scroll2=self.Clamp2(self.scroll2,viewHeight);
+            self.first=self.FirstAt(self.scroll2);self.top=self.Top(self.first);var y=self.top*2;var i=self.first;
+            const bottom=self.scroll2+viewHeight*2;
+            while(i<self.count&&y<bottom){
+                if(self.visible.Len()>=self.maxVisible){return false;}
+                const h=self.MeasureOnce(i,source);if(h<0){return false;}
+                self.visible.Push(h);y+=(h+self.gap)*2;i+=1;
+            }
+            self.last=i-1;
+            if(self.visible.Len()<1){return false;}
+            if(self.Clamp2(self.scroll2,viewHeight)==self.scroll2){return true;}
+        }
+        return false;
+    }
+}
+fn NewSparsePlan(n:int64,estimate:int64,gap:int64,maxVisible:int64,maxMeasured:int64)->SparseHeightPlan {
+    return new SparseHeightPlan{indices:List.New(),heights:List.New(),touched:List.New(),visible:List.New(),
+        count:n,estimate:estimate,gap:gap,maxMeasured:maxMeasured,maxVisible:maxVisible,first:-1,last:-1,scroll2:0,top:0,reads:0,probes:0,calls:0};
+}
+
+pub class SparseVirtualList {
+    private base:VirtualList;private live:VirtualLayoutMath.Rect;private active:SparseHeightPlan;private ready:bool;
+    private estimate:int64;private gap:int64;private maxVisible:int64;private maxMeasured:int64;
+    private total:int64;private reads:int64;private probes:int64;private calls:int64;
+    fn Try(mode:int64,amount:int64,align:string)->bool {
+        const n=self.base.source.Count();const x=self.live.x;const y=self.live.y;const w=self.live.w;const h=self.live.h;
+        if(n<0||n>1000000000||self.estimate<1||self.estimate>1000000||self.gap<0||self.gap>1000000||
+           self.maxVisible<1||self.maxVisible>128||self.maxMeasured<1||self.maxMeasured>1024){return false;}
+        if(!VirtualListEvent.RectIsFinite(x,y,w,h)){return false;}
+        if(x< -1000000.0||x>1000000.0||y< -1000000.0||y>1000000.0||w<1.0||w>1000000.0||h<1.0||h>1000000.0){return false;}
+        if((x as int64) as float64!=x||(y as int64) as float64!=y||(w as int64) as float64!=w||(h as int64) as float64!=h){return false;}
+        const height=h as int64;const plan=NewSparsePlan(n,self.estimate,self.gap,self.maxVisible,self.maxMeasured);
+        // Shrink and all measurements stay in a new bounded private plan.
+        for k in 0..self.active.indices.Len(){const i=self.active.indices.Get(k as int32);if(i<n){plan.indices.Push(i);plan.heights.Push(self.active.heights.Get(k as int32));}}
+        if(mode==0){
+            if(amount< -2000000000000000||amount>2000000000000000){return false;}
+            plan.scroll2=self.active.scroll2+amount*2;
+        }else if(mode==1){
+            if(align!="top"&&align!="center"&&align!="bottom"){return false;}
+            if(n>0){
+                var idx=amount;if(idx<0){idx=0;}if(idx>=n){idx=n-1;}
+                const rh=plan.MeasureOnce(idx,self.base.source);if(rh<0){return false;}
+                var before2:int64=0;if(align=="center"){before2=height-rh;}else if(align=="bottom"){before2=(height-rh)*2;}
+                if(!plan.MeasureSide(idx,-1,before2,self.base.source)||!plan.MeasureSide(idx,1,(height-rh)*2-before2,self.base.source)){return false;}
+                plan.scroll2=plan.Top(idx)*2-before2;
+            }
+        }else{return false;}
+        if(!plan.AdmitVisible(self.base.source,height)){return false;}
+        const total=plan.Total();
+        if(self.base.source.Count()!=n||!VirtualListEvent.RectIsFinite(self.live.x,self.live.y,self.live.w,self.live.h)){return false;}
+        if(self.live.x!=x||self.live.y!=y||self.live.w!=w||self.live.h!=h){return false;}
+        // Only now publish visible rows with the original pool/recycle/color and
+        // painter authority. The committed viewport is detached from live input.
+        self.base.view.x=x;self.base.view.y=y;self.base.view.w=w;self.base.view.h=h;
+        self.base.first=plan.first;self.base.last=plan.last;self.base.first_top=plan.top as float64;self.base.scroll=(plan.scroll2 as float64)/2.0;
+        if(n==0){self.base.ReleaseRows();}
+        else {
+            var py=(plan.top as float64)-self.base.scroll;var k:int32=0;
+            while(k<plan.visible.Len()){
+                const rh=plan.visible.Get(k) as float64;const idx=plan.first+k as int64;
+                self.base.BindVisibleRow(idx,plan.first,plan.last,py,rh,true);py+=rh+self.gap as float64;k+=1;
+            }
+            self.base.ReleaseOutside(plan.first,plan.last);
+        }
+        self.total=total;self.reads=plan.reads;self.probes=plan.probes;self.calls=plan.calls;self.active=plan;self.ready=true;return true;
+    }
+}
+
+class HeldSparseList { owner:Rc<SparseVirtualList>; }
+
+pub fn VlNewSparseVariable(view:VirtualLayoutMath.Rect,source:VirtualSource,estimate:int64,spacing:int64,maxVisible:int64,maxMeasured:int64)->SparseVirtualList {
+    const held=new HeldSparseList{owner:Rc.New(new SparseVirtualList{base:new VirtualList{view:new VirtualLayoutMath.Rect{x:0.0,y:0.0,w:0.0,h:0.0},source:source,variable:false,
+        fixed_h:0.0,spacing:0.0,estimate_h:0.0,scroll:0.0,velocity:0.0,pool:List.New(),first:-1,last:-1,cache:List.New(),first_top:0.0,refilled:0,
+        retained_fixed:false,visible_cap:0,row_rect_constructions:0},live:view,active:NewSparsePlan(0,estimate,spacing,maxVisible,maxMeasured),ready:false,
+        estimate:estimate,gap:spacing,maxVisible:maxVisible,maxMeasured:maxMeasured,total:0,reads:0,probes:0,calls:0})};
+    const list=held.owner.Get();list.Try(0,0,"");return list;
+}
+pub fn SparseTryScrollBy(list:SparseVirtualList,delta:int64)->bool{return list.Try(0,delta,"");}
+pub fn SparseTryJump(list:SparseVirtualList,index:int64,align:string)->bool{return list.Try(1,index,align);}
+pub fn SparseReady(list:SparseVirtualList)->bool{return list.ready;}
+pub fn SparseMeasuredCount(list:SparseVirtualList)->int64{return list.active.indices.Len();}
+pub fn SparseBoundCount(list:SparseVirtualList)->int64{return VlBoundCount(list.base);}
+pub fn SparsePoolSize(list:SparseVirtualList)->int64{return VlPoolSize(list.base);}
+pub fn SparseFirst(list:SparseVirtualList)->int64{return list.base.first;}
+pub fn SparseLast(list:SparseVirtualList)->int64{return list.base.last;}
+pub fn SparseTotalHeight(list:SparseVirtualList)->int64{return list.total;}
+pub fn SparseScroll2(list:SparseVirtualList)->int64{return list.active.scroll2;}
+pub fn SparseMeasureCalls(list:SparseVirtualList)->int64{return list.calls;}
+pub fn SparseBinaryProbes(list:SparseVirtualList)->int64{return list.probes;}
+pub fn SparseIndexReads(list:SparseVirtualList)->int64{return list.reads;}
+pub fn SparseRowTop(list:SparseVirtualList,index:int64)->int64{
+    if(!list.ready||index<0||index>=list.active.count){return -1;}
+    // Detached read-only lookup, not part of last successful admission counters.
+    return list.active.TopValue(index,false);
+}
+pub fn SparseRowRect(list:SparseVirtualList,index:int64)->VirtualLayoutMath.Rect {
+    if(list.ready&&index>=0){const slot=PoolFind(list.base,index);if(slot>=0){const r=list.base.pool.Get(slot as int32).rect;
+        return new VirtualLayoutMath.Rect{x:r.x,y:r.y,w:r.w,h:r.h};}}
+    return new VirtualLayoutMath.Rect{x:0.0,y:0.0,w:0.0,h:0.0};
+}
+pub fn SparseDraw(list:SparseVirtualList,b:VirtualListBatch.BatchBuilder){if(list.ready){VlDraw(list.base,b);}}
