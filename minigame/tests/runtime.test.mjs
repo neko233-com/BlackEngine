@@ -1,6 +1,8 @@
 import test from 'node:test';
 import {readFileSync} from 'node:fs';
 import assert from 'node:assert/strict';
+import {createHash} from 'node:crypto';
+import {buildRemoteManifest} from '../package.mjs';
 import {platform} from './host.mjs';
 import runtime from '../runtime/runtime.js';
 
@@ -1100,4 +1102,67 @@ test('startup footprint mock: required PNG fallback failure never creates a play
   assert.equal(calls.length,2);assert.equal(initialized,0);assert.equal(created,0);
   assert.deepEqual(frames,[]);assert.deepEqual(host.draws,[]);assert.deepEqual(host.played,[]);
   assert.equal(game.destroyed,undefined);assert.equal(game.freed,undefined);host.clean();
+});
+
+test('manifest cache refuses offline authority from another configured endpoint',async()=>{
+  const A='https://cdn.example.invalid/game/a',B='https://cdn.example.invalid/game/b',C='https://other.example.invalid/game/a';
+  const path='assets/sprites.bin',dataA=Buffer.alloc(512*512*4),dataB=Buffer.alloc(512*512*4);
+  dataA[0]=17;dataB[0]=83;
+  const manifest=data=>Buffer.from(JSON.stringify(buildRemoteManifest(new Map([['remote/'+path,data]]))));
+  const ma=manifest(dataA),mb=manifest(dataB);
+  const files=new Map(),get=q=>{if(!files.has(q)) throw Error('ENOENT '+q);return files.get(q);};
+  let sequence=0;
+  async function session(endpoint,online) {
+    const requests=[];
+    const {host,game,frames,run}=fixture({binary:true,binaryView:true,load:get});
+    let app,error,initialized=0,created=0;
+    game._BEGameInit=()=>{initialized++;};game._BEGameCreate=()=>{created++;return 7;};
+    host.api.env={USER_DATA_PATH:'ud'};
+    host.api.getFileSystemManager=()=>({
+      accessSync(q){get(q);},readFileSync(q){return get(q);},
+      readFile({filePath,success,fail}){queueMicrotask(()=>{try{success({data:Uint8Array.from(get(filePath))});}catch(e){fail(e);}});},
+      copyFileSync(from,to){files.set(to,Buffer.from(get(from)));},
+      unlinkSync(q){files.delete(q);}
+    });
+    host.api.downloadFile=({url,success,fail})=>{
+      assert(url.startsWith(endpoint+'/'));const rel=url.slice(endpoint.length+1).split('?')[0];requests.push(rel);
+      if(!online) {fail({errMsg:'owned offline'});return;}
+      const bytes=rel==='manifest.json'?online.manifest:rel===path?online.data:null;assert(bytes,'unexpected '+rel);
+      const temp='tmp/'+(++sequence);files.set(temp,bytes);
+      success({statusCode:200,tempFilePath:temp});
+    };
+    let stats;
+    try{
+      try{app=await run({backend:'webgpu',atlas:'remote/assets/sprites.png',atlasBytes:'remote/'+path,audio:{},
+        remote:{baseUrl:endpoint,cache:true,manifest:true,assets:['atlas']}});}
+      catch(e){error=String(e);}
+      if(app){host.pump(0);stats=app.stats();}
+      return {error,requests,initialized,created,frames:[...frames],draws:host.draws.length,stats};
+    }finally{if(app)app.close();host.clean();}
+  }
+  const first=await session(A,{manifest:ma,data:dataA});
+  assert.equal(first.error,undefined);assert.equal(first.initialized,1);assert.equal(first.draws,1);
+  assert.deepEqual(first.requests,['manifest.json',path]);assert.deepEqual(get('ud/be_remote_assets_sprites.bin'),dataA);
+  // Explicit old generic cache from a prior deployment cannot prove endpoint identity.
+  files.set('ud/be_remote_manifest.json',ma);
+  for(const endpoint of [B,C]){
+    const other=await session(endpoint,null);
+    assert.match(other.error||'',/Cannot download remote\/manifest.json/, 'wrong endpoint accepted offline cache');
+    assert.deepEqual(other.requests,['manifest.json','manifest.json']);
+    assert.equal(other.initialized,0);assert.equal(other.created,0);assert.deepEqual(other.frames,[]);assert.equal(other.draws,0);
+  }
+  const aAgain=await session(A,null);
+  assert.equal(aAgain.error,undefined);assert.equal(aAgain.draws,1);assert.equal(aAgain.stats.remote.manifestOffline,true);
+  assert.deepEqual(aAgain.requests,['manifest.json','manifest.json']);assert.deepEqual(get('ud/be_remote_assets_sprites.bin'),dataA);
+  const bFirst=await session(B,{manifest:mb,data:dataB});
+  assert.equal(bFirst.error,undefined);assert.equal(bFirst.draws,1);
+  assert.deepEqual(bFirst.requests,['manifest.json',path]);assert.deepEqual(get('ud/be_remote_assets_sprites.bin'),dataB);
+  const bAgain=await session(B,null);
+  assert.equal(bAgain.error,undefined);assert.equal(bAgain.draws,1);assert.equal(bAgain.stats.remote.manifestOffline,true);
+  assert.deepEqual(bAgain.requests,['manifest.json','manifest.json']);
+  const key=endpoint=>'ud/be_remote_manifest_'+createHash('sha256').update(Buffer.from(endpoint,'utf16le')).digest('hex')+'.json';
+  assert.deepEqual(get(key(A)),ma);assert.deepEqual(get(key(B)),mb);assert.notEqual(key(A),key(B));
+  assert.equal(files.has(key(C)),false);assert.deepEqual(get('ud/be_remote_manifest.json'),ma);
+  const long=await session('https://cdn.example.invalid/'+('x'.repeat(512)),null);
+  assert.match(long.error||'',/Invalid remote configuration/);assert.deepEqual(long.requests,[]);assert.equal(long.initialized,0);
 });

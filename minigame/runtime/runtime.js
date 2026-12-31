@@ -19,7 +19,7 @@ function validateRemote(remote) {
   if (remote===undefined || remote===null) return null;
   const keys=remote && typeof remote==='object' && !Array.isArray(remote) ? Object.keys(remote) : [];
   if (keys.length<3 || keys.length>5 || !keys.every(k=>k==='baseUrl'||k==='cache'||k==='assets'||k==='manifest'||k==='bundle') ||
-      typeof remote.baseUrl!=='string' ||
+      typeof remote.baseUrl!=='string' || remote.baseUrl.length>512 ||
       !(/^https:\/\/[^/]+(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl) ||
         /^http:\/\/(?:127\.0\.0\.1|localhost|\[::1\])(?::[0-9]{1,5})?(?:\/[A-Za-z0-9._~-]+)*$/.test(remote.baseUrl)) ||
       typeof remote.cache!=='boolean' || !Array.isArray(remote.assets) || remote.assets.length<1 ||
@@ -92,6 +92,18 @@ function createRemote(api,remote) {
   function cachePath(path) {
     if (!userData) return null;
     return userData+'/be_remote_'+path.slice(7).replace(/[^A-Za-z0-9._-]/g,'_');
+  }
+  // Offline authority belongs to the entire configured normalized endpoint,
+  // not its hostname alone. Encode exact code units explicitly (no host
+  // TextEncoder/crypto dependency). Never trust the old unscoped manifest.
+  function manifestCachePath() {
+    if (!userData) return null;
+    const endpoint=remote.baseUrl;
+    const bytes=new Uint8Array(endpoint.length*2);
+    for (let i=0;i<endpoint.length;i++) {
+      const unit=endpoint.charCodeAt(i);bytes[i*2]=unit&255;bytes[i*2+1]=unit>>>8;
+    }
+    return userData+'/be_remote_manifest_'+sha256Hex(bytes)+'.json';
   }
   function fsManager() {
     return typeof api.getFileSystemManager==='function' ? api.getFileSystemManager() : null;
@@ -179,7 +191,7 @@ function createRemote(api,remote) {
     if (manifest) return manifest;
     if (manifestTask) return manifestTask;
     manifestTask=(async()=>{
-      const dest=remote.cache ? cachePath('remote/manifest.json') : null;
+      const dest=remote.cache ? manifestCachePath() : null;
       let fetchError=null,temp=null;
       try { temp=await download('manifest.json','',true); } catch (error) { fetchError=error; }
       if (temp!==null) {

@@ -105,6 +105,10 @@ export async function launch({config, remoteDir, cacheDir, tmpDir, offline, fail
   await new Promise(r=>server.listen(0,'127.0.0.1',r));
   const port=server.address().port;
   const baseUrl='http://127.0.0.1:'+port;
+  // Keep the exported logical endpoint stable across ephemeral local servers.
+  // Only the mock host transport maps that exact authority to localhost.
+  const configured=new URL(config.remote.baseUrl);
+  const prefix=configured.pathname.replace(/\/$/,'');
   const {fs,real}=makeVirtualFs(cacheDir,tmpDir);
   const host=platform({load:path=>{
     const file=real(path);
@@ -117,7 +121,8 @@ export async function launch({config, remoteDir, cacheDir, tmpDir, offline, fail
   host.api.showLoading=()=>{}; host.api.hideLoading=()=>{};
   host.api.downloadFile=({url,timeout,success,fail})=>{
     const urlObj=new URL(url);
-    const key=decodeURIComponent(urlObj.pathname.replace(/^\/+/, ''));
+    assert(urlObj.origin===configured.origin && urlObj.pathname.startsWith(prefix+'/'));
+    const key=decodeURIComponent(urlObj.pathname.slice(prefix.length+1));
     const req=httpGet(baseUrl+'/'+key, timeout, (status, body)=>{
       if (status!==200) { fail({errMsg:'HTTP '+status}); return; }
       const tmpPath='/wxtmp/'+key.replace(/[^A-Za-z0-9._-]/g,'_');
@@ -127,7 +132,7 @@ export async function launch({config, remoteDir, cacheDir, tmpDir, offline, fail
     }, error=>fail({errMsg:String(error&&error.message||error)}));
     return req;
   };
-  const cfg={...config,backend:'webgpu',remote:{...config.remote,baseUrl}};
+  const cfg={...config,backend:'webgpu'};
   let app,error,closed=false;
   try { app=await runtime.start(host.api,gameStub(),cfg); }
   catch (e) { error=e; }

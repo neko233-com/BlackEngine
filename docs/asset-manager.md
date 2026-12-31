@@ -81,7 +81,9 @@ if (plan.Ok) { const json = SmartPackModel.PlanJson(plan); }
 
 - `minigame/settings.mjs`：`remote` 新增 `manifest` 布尔项，默认 `true`；导出配置写入 `{baseUrl, cache, assets, manifest}`。
 - `minigame/package.mjs`：导出时在 `remote/manifest.json` 生成 `be.remote-manifest/1`（`version` 为全部文件 `path\0size\0sha256\n` 的 SHA-256，`files[name] = {size, sha256}`）；`inspect` 强制校验清单与远端文件逐一匹配，漂移/缺漏即拒绝。
-- `minigame/runtime/runtime.js` + `runtime/sha256.js`（纯 JS，无 Node/WebCrypto 依赖）：启动先取 `manifest.json`（失败时回退本地缓存的上一版清单并标记 `manifestOffline`），资源按 `entry.sha256` 校验缓存命中；命中直接复用，过期/损坏则带 `?v=<hash前12位>` 重新下载并做大小+SHA-256 双重校验（不一致重试一次后失败），写回缓存并统计 `updated/cacheHits/downloads/errors/manifestVersion/manifestOffline`。`manifest:false` 保持旧逻辑与旧统计形状；历史 `{baseUrl,cache,assets}` 三键配置仍兼容。
+- `minigame/runtime/runtime.js` + `runtime/sha256.js`（纯 JS，无 Node/WebCrypto 依赖）：启动先取 `manifest.json`（失败时仅回退同一个完整 configured `baseUrl` 对应的本地上一版清单并标记 `manifestOffline`），资源按 `entry.sha256` 校验缓存命中；命中直接复用，过期/损坏则带 `?v=<hash前12位>` 重新下载并做大小+SHA-256 双重校验（不一致重试一次后失败），写回缓存并统计 `updated/cacheHits/downloads/errors/manifestVersion/manifestOffline`。`manifest:false` 保持旧逻辑与旧统计形状；历史 `{baseUrl,cache,assets}` 三键配置仍兼容。
+- 当前清单缓存身份：`baseUrl` 运行时同导出器上限 512 个 code units，使用其完整已正规化配置字符串的 UTF-16LE 明确字节序（不依赖宿主 TextEncoder/WebCrypto），现有 SHA-256 得出的 `be_remote_manifest_<64hex>.json` 区分 origin AND path。旧通用 `be_remote_manifest.json` 不再读、不迁移、不删除；首次更新若只有旧缓存，需同一 endpoint 成功在线取得清单后才能断网启动。资源/归档缓存文件名及既有 size/hash 复核不变，同内容仍可以复用；不同端点替换同路径资源以后，另一端点断网可能需要重取其对象，不承诺多端点全部缓存常驻。不是服务端签名、密码学信任或真实网络保证。
+- 实际：原始 runtime 新命名合成用例在同一 origin 不同路径 B 断网时错误接受 A 的已缓存清单，expected-red 回执 `238d8fafc1da10b06897eb79e4c64cf727b845b604226e3e8ed8996171cfacff`。唯一修复后该原始新增用例与现有 BEAB 本地 loopback 缓存重启用例分别 1/1，通过回执 `2f0cd971dfd14a4f619a903dd46b2cd64eaac40c7ac9497f269c8a09cb227a1c`。同一 host 不同 path 和不同 origin 都拒绝旧未授权缓存且无 init/frame；A 同 endpoint 离线复用，B 自身在线取得后离线复用，不同真实 SHA 与对象字节复核；超长 endpoint 在请求前拒绝。现有 loopback 测试只将逻辑配置与短命本地 TCP 地址分开，保持原断言、仅路由到本地 127.0.0.1，未访问外部服务。不宣称真机、平台、启动耗时、网络安全或全量套件资格。
 - 验收 `minigame/tests/verify-hot-update.mjs`：在线 503 重试 → 断网重启 0 下载（仅尝试清单，回退离线缓存）→ 发布新版 HD + 新清单后 CDN 热更新（atlas 缓存命中、HD 重新下载校验）→ 篡改资源哈希被拒绝 → 空缓存断网失败。`node --test minigame/tests/*.test.mjs` 87/87。
 
 
