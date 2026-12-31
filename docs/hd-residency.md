@@ -1,0 +1,14 @@
+# HD layer residency: pure owner boundary (developer phase 1)
+
+Existing HD download/upload is lazy, but the stock WebGPU and WebGL2 array allocations still reserve all logical slices up front. Declared RGBA8 geometry arithmetic: 64 slices × 1024 × 1024 × 4 = 256 MiB; 64 × 4096 × 4096 × 4 = 4 GiB before atlas/post-processing/driver overhead. These are nominal byte counts, not measured GPU memory, capacity claims, FPS or device results.
+
+`minigame/runtime/hd-residency.js` is a pure deterministic logical-ID → physical-slot owner, not yet imported by the runtime or included in exported host code. `createHdResidency(logicalCount, capacity)` accepts 1–64 logical layers, 1..logicalCount physical slots. At most 1024 required logical occurrences per submission, duplicate IDs coalesced for allocation; caller ordering retained for resolve. Invalid/over-cap/busy preflight refuses without changing prior mappings.
+
+- `begin(required)` returns an opaque identity ticket and detached upload assignments. Retain every currently required resident logical ID; assign missing IDs in ascending order to lowest free slots first, then lowest non-required slots. New mappings invisible during pending transaction; evicted non-required identities invalidated before possible physical writes.
+- Only `startUpload(ticket,logical,slot)` accepted once per exact assignment authorizes an upload. `finishUpload(ticket,logical,slot,ok)` records exactly one terminal result after the physical write is truly terminal. A failure refuses new starts. `commit(ticket)` publishes the whole new mapping only after every assignment is successful.
+- `abort(ticket)` refuses while any started upload remains in-flight; callers must drain all issued work, not infer that cancellation undid a GPU write. After abort all reserved slots stay invalid, untouched old slots stay resident. No false rollback of possibly overwritten content and no stale/foreign ticket reuse.
+- `resolve(required)` only returns detached physical indices in the caller's original order when no transaction is pending and all requested logical IDs are resident; otherwise null. `snapshot()` is detached and diagnostic.
+
+Actual Node v26.15.1, three pure named tests first-run 3/3, zero failed/skipped. Determinism/duplicate ordering, detached plans/results, preflight bounds and current required preservation, failed/partial upload drain and stale ticket/reuse. Receipt `ad5b01ffcd4e64633da5d42bc52d68e62b589e6820a9ae21f4881c3d9ab94e67`. Run `node --test minigame/tests/hd-residency.test.mjs`.
+
+No production runtime/renderer/host integration, no actual GPU allocation change, no texture/codec/asset transfer, no physical platform or performance claim. Existing full-residency default unchanged. Subsequent explicit opt-in WebGPU/WebGL2 integration needs separate review and runtime mock verification before exporter wiring; unsupported Metal bounded mode held.
