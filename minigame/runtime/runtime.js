@@ -464,7 +464,7 @@ async function readAtlas(api,config,resolvePath) {
 
 function sounds(api,bank,loader,materialize) {
   const voices=new Map();
-  let played=0,failed=0,disposed=false;
+  let played=0,failed=0,disposed=false,playbackGeneration={};
   function report(error) {
     failed++;
     console.warn('Mini-game audio:',error && (error.errMsg || error.message || error));
@@ -484,13 +484,15 @@ function sounds(api,bank,loader,materialize) {
   }
   return {
     play(id) {
-      if (!bank || !bank[id]) return;
+      if (disposed || !bank || !bank[id]) return;
+      const generation=playbackGeneration;
+      const current=()=>!disposed && generation===playbackGeneration;
       const path=bank[id], pkg=pkgOf(path);
       if (isRemote(path)) {
         let pending;
         try { pending=materialize ? materialize(path) : Promise.reject(Error('Remote asset without resolver')); }
         catch (error) { report(error); return; }
-        Promise.resolve(pending).then(local=>playNow(id,local),report);
+        Promise.resolve(pending).then(local=>{if(current())playNow(id,local);},error=>{if(current())report(error);});
         return;
       }
       if (!pkg || !loader || typeof loader.load!=='function' ||
@@ -500,13 +502,14 @@ function sounds(api,bank,loader,materialize) {
       }
       let pending;
       try { pending=loader.load(pkg); } catch (error) { report(error); return; }
-      Promise.resolve(pending).then(()=>playNow(id,path),report);
+      Promise.resolve(pending).then(()=>{if(current())playNow(id,path);},error=>{if(current())report(error);});
     },
     stop() {
+      playbackGeneration={}; // expire pending play intents, never shared asset loads
       voices.forEach(voice=>{try {voice.stop();} catch(error) {report(error);}});
     },
     close() {
-      disposed=true;
+      disposed=true;playbackGeneration={};
       voices.forEach(voice=>{try {voice.destroy();} catch(error) {report(error);}});
       voices.clear();
     },

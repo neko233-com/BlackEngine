@@ -1357,3 +1357,53 @@ test('one physical HD slot reuses repeated A and switches to B but refuses A+B',
     assert.deepEqual(host.draws,[2,2,2]);assert.equal(host.uploads.length,uploads);assert.equal(host.hdLayers.length,2);assert.equal(app.stats().closed,true);
   } finally {if(app)app.close();host.clean();}
 });
+
+
+test('deferred audio requests from before hide never resume stale playback',async()=>{
+  // A remote download remains shared/cacheable, but the old playback intent expires.
+  {
+    const calls=[],files=new Set();
+    const {host,game,frames,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):wavBytes()});
+    game.state=1;host.api.env={USER_DATA_PATH:'userdata'};
+    host.api.getFileSystemManager=()=>({
+      accessSync(path){if(!files.has(path))throw Error('ENOENT');},
+      copyFileSync(from,to){assert.equal(from,'tmp/tap.wav');files.add(to);}
+    });
+    host.api.downloadFile=call=>calls.push(call);
+    let app;
+    try {
+      app=await run({audio:{1:'remote/assets/tap.wav'},remote:{baseUrl:'https://audio.invalid/game',cache:true,assets:['audio']}});
+      host.pump(0);host.touch('Start',100,300);host.touch('End',100,300);
+      assert.deepEqual(calls.map(c=>c.url),['https://audio.invalid/game/assets/tap.wav']);assert.deepEqual(host.played,[]);
+      host.emit('Hide');host.stopped();
+      calls[0].success({statusCode:200,tempFilePath:'tmp/tap.wav'});await flush();
+      assert.equal(files.has('userdata/be_remote_assets_tap.wav'),true);
+      assert.deepEqual(host.played,[],'hidden deferred remote audio must not play');
+      assert.equal(host.voices.size,0);assert.deepEqual(app.stats().audio,{requested:0,errors:0});
+      host.emit('Show');host.pump(1);assert.deepEqual(frames.at(-1),[0,0]);
+      host.touch('Start',100,300);host.touch('End',100,300);host.pump(18);await flush();
+      assert.deepEqual(frames.at(-1),[1,16]);assert.deepEqual(host.played,['userdata/be_remote_assets_tap.wav']);
+      assert.equal(calls.length,1);assert.deepEqual(app.stats().audio,{requested:1,errors:0});
+    }finally{if(app)app.close();host.clean();}
+  }
+  // A shared subpackage completed after hide/show also cannot replay old intent.
+  {
+    const loader=fakeLoader(['pkg1']);const ordinaryLoad=loader.load.bind(loader);
+    let release,requests=0;
+    loader.load=name=>{assert.equal(name,'pkg1');requests++;return new Promise(resolve=>{release=()=>ordinaryLoad(name).then(resolve);});};
+    const {host,game,frames,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):wavBytes()});game.state=1;
+    let app;
+    try {
+      app=await run({audio:{1:'pkg1/assets/tap.wav'},subpackages:{core:[],loading:'lazy',prefetch:false}},undefined,loader);
+      host.pump(0);host.touch('Start',100,300);host.touch('End',100,300);
+      assert.equal(requests,1);assert.equal(typeof release,'function');
+      host.emit('Hide');host.stopped();host.emit('Show');host.pump(1);assert.deepEqual(frames.at(-1),[0,0]);
+      release();await flush();
+      assert.equal(loader.isLoaded('pkg1'),true);assert.deepEqual(host.played,[],'resumed app cannot play pre-hide subpackage audio');
+      assert.equal(host.voices.size,0);assert.deepEqual(app.stats().audio,{requested:0,errors:0});
+      host.touch('Start',100,300);host.touch('End',100,300);host.pump(18);
+      assert.deepEqual(frames.at(-1),[1,16]);assert.deepEqual(host.played,['pkg1/assets/tap.wav']);
+      assert.equal(requests,1);assert.deepEqual(app.stats().audio,{requested:1,errors:0});
+    }finally{if(app)app.close();host.clean();}
+  }
+});
