@@ -5,6 +5,7 @@
 // emitter itself owns only scalar config + a fractional accumulator + RNG state.
 
 import "Pool.wang" as ParticlePool;
+import Binary;
 
 @Version("1")
 
@@ -108,3 +109,59 @@ fn Refused()->EmissionReceipt{return new EmissionReceipt{Ok:false,Attempted:0,Sp
 // One detached receipt per call, never a particle object. Full drops advance RNG.
 pub fn EmitterUpdate(e:Emitter,p:ParticlePool.Pool,dt:float64)->EmissionReceipt{return e.Update(p,dt);}
 pub fn EmitterBurst(e:Emitter,p:ParticlePool.Pool,count:int64)->EmissionReceipt{return e.Burst(p,count);}
+
+// Explicit independent fixed-tick burst schedule. The schedule owns a scalar
+// copy of its keys, not an emitter/pool or historical simulation state.
+pub class BurstKey {Tick:int64;Count:int32;}
+pub class BurstTimelineReceipt {Ok:bool;PreviousTick:int64;Tick:int64;Events:int64;Attempted:int64;Spawned:int64;Dropped:int64;}
+fn RefusedTimeline()->BurstTimelineReceipt{
+    return new BurstTimelineReceipt{Ok:false,PreviousTick:-1,Tick:-1,Events:0,Attempted:0,Spawned:0,Dropped:0};
+}
+fn DueAt(tick:int64,offset:int64,period:int64)->int64{
+    if(tick<offset){return 0;}
+    if(period==0){return 1;}
+    return 1+(tick-offset)/period;
+}
+pub class BurstTimeline {
+    private valid:bool;private keys:bytes;private count:int32;private period:int64;private lastTick:int64;
+    pub fn Ready()->bool{return self.valid;}
+    pub fn KeyCount()->int32{return self.count;}
+    pub fn PeriodTicks()->int64{return self.period;}
+    pub fn LastTick()->int64{return self.lastTick;}
+    // Initial last=-1 includes tick zero. An advance aggregates due events at
+    // the caller's current emitter state; it is not historical integration.
+    pub fn Advance(e:Emitter,p:ParticlePool.Pool,expectedLastTick:int64,targetTick:int64,maxAttempts:int64)->BurstTimelineReceipt{
+        if(!self.valid||expectedLastTick!=self.lastTick||targetTick<=self.lastTick||targetTick<0||targetTick>1000000000000||maxAttempts<0||maxAttempts>131072){return RefusedTimeline();}
+        var events:int64=0;var attempts:int64=0;
+        for i in 0..self.count{
+            const at=(i as int32)*12;const offset=Binary.read_signed_le(self.keys,at,8);const n=Binary.read_le(self.keys,at+8,4);
+            const due=DueAt(targetTick,offset,self.period)-DueAt(self.lastTick,offset,self.period);
+            if(n<1||n>131072||due<0||due>(maxAttempts-attempts)/n){return RefusedTimeline();}
+            attempts+=due*n;events+=due;
+        }
+        const result=EmitterBurst(e,p,attempts);
+        if(!result.Ok){return RefusedTimeline();}
+        const previous=self.lastTick;self.lastTick=targetTick;
+        return new BurstTimelineReceipt{Ok:true,PreviousTick:previous,Tick:targetTick,Events:events,Attempted:result.Attempted,Spawned:result.Spawned,Dropped:result.Dropped};
+    }
+}
+fn InvalidTimeline()->BurstTimeline{return new BurstTimeline{valid:false,keys:Bytes.New(0),count:0,period:0,lastTick:-1};}
+// period=0 means one shot; otherwise keys are unique offsets inside a cycle.
+// Bounds checked before the exact immutable 12-byte-per-key snapshot.
+pub fn BurstTimelineNew(keys:List<BurstKey>,periodTicks:int64)->BurstTimeline{
+    const n=keys.Len();if(n>32||periodTicks<0||periodTicks>1000000000000){return InvalidTimeline();}
+    var prior:int64= -1;
+    for i in 0..n{
+        const key=keys.Get(i as int32);
+        if(key.Tick<=prior||key.Tick>1000000000000||key.Count<1||key.Count>131072||(periodTicks>0&&key.Tick>=periodTicks)){return InvalidTimeline();}
+        prior=key.Tick;
+    }
+    const data=Bytes.New((n as int32)*12);
+    for i in 0..n{const key=keys.Get(i as int32);const at=(i as int32)*12;
+        Binary.write_signed_le(data,at,8,key.Tick);Binary.write_le(data,at+8,4,key.Count);
+    }
+    return new BurstTimeline{valid:true,keys:data,count:n as int32,period:periodTicks,lastTick:-1};
+}
+pub fn BurstTimelineAdvance(timeline:BurstTimeline,e:Emitter,p:ParticlePool.Pool,expectedLastTick:int64,targetTick:int64,maxAttempts:int64)->BurstTimelineReceipt{
+    return timeline.Advance(e,p,expectedLastTick,targetTick,maxAttempts);
+}
