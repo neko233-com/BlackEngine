@@ -1,0 +1,91 @@
+import "../../src/particles/ParticleEffect.wang" as EffectPixelRuntime;
+import "../../src/particles/Emit.wang" as EffectPixelEmission;
+import "../../src/ui/ParticleEffectBinding.wang" as EffectPixelBinding;
+import "../../src/ui/CanvasSystem.wang" as EffectPixelCanvas;
+import "../../src/ui/Canvas.wang" as EffectPixelLayout;
+import "../../src/core/Bmath.wang" as EffectPixelMath;
+import "../../src/core/Image.wang" as EffectPixelImage;
+import Binary;
+
+fn Rect(x:int64,y:int64,right:int64,bottom:int64)->EffectPixelLayout.RectTransform{
+    return EffectPixelLayout.RtAnchored(EffectPixelMath.V2(0.0,0.0),EffectPixelMath.V2(0.0,0.0),EffectPixelMath.V2(x as float64,y as float64),EffectPixelMath.V2(right as float64,bottom as float64));
+}
+fn Settings(target:bool)->EffectPixelRuntime.ParticleEffectSettings{
+    const s=EffectPixelRuntime.ParticleEffectSettingsDefault();s.Capacity=2;s.Rate=2.0;s.LifeMin=2.0;s.LifeMax=2.0;s.TargetPixels=target;s.Additive=target;
+    s.X=3.0;s.Y=3.0;if(target){s.X=5.0;s.Y=4.0;}
+    s.Style.cr0=254.0;s.Style.cg0=0.0;s.Style.cb0=0.0;s.Style.ca0=128.0;s.Style.cr1=254.0;s.Style.cg1=0.0;s.Style.cb1=0.0;s.Style.ca1=128.0;
+    if(target){s.Style.cr0=0.0;s.Style.cb0=254.0;s.Style.cr1=0.0;s.Style.cb1=254.0;}
+    s.BurstKeys.Push(new EffectPixelEmission.BurstKey{Tick:0,Count:1});return s;
+}
+// Bind *before* emitting and leave this scope before caller paints. Canvas
+// must pin the same live pool, while the temporary effect is not retained.
+fn BindAndPlay(sys:EffectPixelCanvas.CanvasSystem,target:bool,expected:int64){
+    const s=Settings(target);const fx=EffectPixelRuntime.ParticleEffectNew(s);Assert(fx.Ready());
+    AssertEq(EffectPixelBinding.CanvasAddParticleEffect(sys,0,1,EffectPixelLayout.RtFill(),fx),expected);AssertEq(fx.Active(),0);
+    s.TargetPixels=!target;s.Additive=!target;s.Style.ca0=0.0;s.BurstKeys.Clear();
+    Assert(fx.EmitRate(0.5).Ok);const b=fx.AdvanceBursts(-1,0,1);Assert(b.Ok&&b.Attempted==1&&fx.Active()==2);
+    var x:float64=1.0;var y:float64=3.0;if(target){x=3.0;y=4.0;}
+    const hit=fx.ImpulseCircle(x,y,4.0,4.0,2,4);Assert(hit.Ok&&hit.Affected==2&&hit.ScannedSlots==4);AssertEq(fx.Step(0.5),2);
+    AssertEq(fx.Source().active,2);
+}
+fn Setup(sys:EffectPixelCanvas.CanvasSystem){
+    AssertEq(EffectPixelCanvas.CanvasAddElement(sys,0,-1,EffectPixelLayout.RtFill(),"button",0x102030,"",true),0);
+    AssertEq(EffectPixelCanvas.CanvasAddElement(sys,0,-1,Rect(1,1,9,7),"group",0,"",true),1);
+    BindAndPlay(sys,false,2);BindAndPlay(sys,true,3);
+}
+fn Rgb(img:EffectPixelImage.Image)->bytes{const out=Bytes.New(288);for i in 0..288{out[i]=img.rgb.Get(i) as int32;}return out;}
+class ExpectedRow {Left:int32;Top:int32;Right:int32;Bottom:int32;Color:int64;Alpha:int32;Slot:int64;Source:int64;Blend:int32;}
+fn Expected(moved:bool)->List<ExpectedRow>{
+    const rows:List<ExpectedRow> = List.New();rows.Push(new ExpectedRow{Left:0,Top:0,Right:12,Bottom:8,Color:0x102030,Alpha:255,Slot:4294967295,Source:4294967295,Blend:0});
+    var left:int32=4;if(moved){left=6;}
+    for i in 0..2{rows.Push(new ExpectedRow{Left:left,Top:3,Right:left+2,Bottom:5,Color:0xfe0000,Alpha:128,Slot:i,Source:2,Blend:0});}
+    for i in 0..2{rows.Push(new ExpectedRow{Left:5,Top:3,Right:7,Bottom:5,Color:0x0000fe,Alpha:128,Slot:i,Source:3,Blend:1});}
+    return rows;
+}
+fn ExpectedPacket(rows:List<ExpectedRow>,frame:int64)->bytes{
+    const out=Bytes.New(200);Binary.copy(out,0,b"CMP1",0,4);Binary.write_le(out,4,4,12);Binary.write_le(out,8,4,8);Binary.write_le(out,12,4,5);Binary.write_le(out,16,4,4);Binary.write_le(out,20,4,1);Binary.write_le(out,24,4,3);Binary.write_le(out,28,4,32);Binary.write_signed_le(out,32,8,frame);
+    for i in 0..rows.Len(){const q=rows.Get(i as int32);const at=40+(i as int32)*32;
+        Binary.write_le(out,at,4,q.Left);Binary.write_le(out,at+4,4,q.Top);Binary.write_le(out,at+8,4,q.Right);Binary.write_le(out,at+12,4,q.Bottom);
+        out[at+16]=(q.Color/65536%256) as int32;out[at+17]=(q.Color/256%256) as int32;out[at+18]=(q.Color%256) as int32;out[at+19]=q.Alpha;
+        Binary.write_le(out,at+20,4,q.Slot);Binary.write_le(out,at+24,4,q.Source);Binary.write_le(out,at+28,4,q.Blend);
+    }return out;
+}
+// Independent integer fixture computation; no production layout/raster/packet calls.
+fn ExpectedRgb(rows:List<ExpectedRow>)->bytes{
+    const out=Bytes.New(288);
+    for y in 0..8{for x in 0..12{for q in rows{
+        if(x<q.Left||x>=q.Right||y<q.Top||y>=q.Bottom){continue;}
+        var divisor:int64=65536;for c in 0..3{const at=((y*12+x)*3+c) as int32;const color=q.Color/divisor%256;const alpha=q.Alpha as int64;divisor/=256;
+            var n:int64=0;if(q.Blend==1){n=out[at] as int64+(color*alpha+127)/255;}else{n=(color*alpha+(out[at] as int64)*(255-alpha)+127)/255;}
+            if(n>255){n=255;}out[at]=n as int32;
+        }
+    }}}return out;
+}
+fn Check(normal:EffectPixelCanvas.CanvasSystem,quad:EffectPixelCanvas.CanvasSystem,img:EffectPixelImage.Image,frame:int64,moved:bool)->EffectPixelCanvas.CanvasPixelPacket{
+    const rows=Expected(moved);EffectPixelImage.Clear(img,0,0,0);Assert(EffectPixelCanvas.CanvasRender(normal,img)>0);
+    const p=EffectPixelCanvas.CanvasPreparePixelPacket(quad,frame-1,5,4);Assert(p.Ok&&p.Quads==5&&p.Particles==4&&p.Ordinary==1&&p.Runs==3&&p.Scans==4&&p.Frame==frame);
+    AssertEq(Crypto.HexEncode(p.Data),Crypto.HexEncode(ExpectedPacket(rows,frame)));AssertEq(Crypto.HexEncode(Rgb(img)),Crypto.HexEncode(ExpectedRgb(rows)));
+    AssertEq(normal.batch.verts.Len(),20);AssertEq(quad.batch.verts.Len(),0);AssertEq(quad.effects.Get(0).source.active,2);AssertEq(quad.effects.Get(1).source.active,2);
+    for y in 0..8{for x in 0..12{AssertEq(EffectPixelCanvas.CanvasHitTest(normal,x,y),0);AssertEq(EffectPixelCanvas.CanvasHitTest(quad,x,y),0);}}
+    AssertEq(EffectPixelCanvas.CanvasHitTest(quad,12,4),-1);return p;
+}
+@Test fn EffectLiveSourceLifetimeAndBothSpacesMatchCompletePixels(){
+    const normal=EffectPixelCanvas.CanvasNew(12,8,1.0,0,"WorldSpace");const quad=EffectPixelCanvas.CanvasNewPixelQuads(12,8);
+    Setup(normal);Setup(quad);const img=EffectPixelImage.ImageNew(12,8);
+    Assert(!quad.effects.Get(0).TargetPixels()&&quad.effects.Get(1).TargetPixels());Assert(!quad.effects.Get(0).additive&&quad.effects.Get(1).additive);
+    const first=Check(normal,quad,img,1,false);const old=Crypto.HexEncode(first.Data);
+    const n=normal.elements.Get(1).rt;n.offset_min.x+=2.0;n.offset_max.x+=2.0;normal.layout_dirty=true;
+    const q=quad.elements.Get(1).rt;q.offset_min.x+=2.0;q.offset_max.x+=2.0;quad.layout_dirty=true;
+    const moved=Check(normal,quad,img,2,true);AssertEq(Crypto.HexEncode(first.Data),old);AssertEq(quad.effects.Get(0).source.px.Get(0),4.0);AssertEq(quad.effects.Get(1).source.px.Get(0),6.0);
+    first.Data[40]=255;AssertEq(moved.Data[40],0);
+}
+@Test fn BindRefusesInvalidAndNeverImplicitlyEmitsOrSteps(){
+    const quad=EffectPixelCanvas.CanvasNewPixelQuads(12,8);
+    const s=Settings(true);s.Capacity=131073;const invalid=EffectPixelRuntime.ParticleEffectNew(s);
+    AssertEq(EffectPixelBinding.CanvasAddParticleEffect(quad,0,-1,EffectPixelLayout.RtFill(),invalid),-1);AssertEq(quad.effects.Len(),0);AssertEq(quad.elements.Len(),0);
+    const preset=Settings(true);const fx=EffectPixelRuntime.ParticleEffectNew(preset);const seed=fx.RandomState();
+    AssertEq(EffectPixelBinding.CanvasAddParticleEffect(quad,1,-1,EffectPixelLayout.RtFill(),fx),-1);AssertEq(EffectPixelBinding.CanvasAddParticleEffect(quad,0,99,EffectPixelLayout.RtFill(),fx),-1);
+    AssertEq(EffectPixelBinding.CanvasAddParticleEffect(quad,0,-1,EffectPixelLayout.RtFill(),fx),0);AssertEq(fx.Active(),0);AssertEq(fx.RandomState(),seed);AssertEq(fx.LastBurstTick(),-1);
+    const empty=EffectPixelCanvas.CanvasPreparePixelPacket(quad,0,2,2);Assert(empty.Ok&&empty.Quads==0&&empty.Scans==2&&empty.Data.Len()==40);AssertEq(fx.RandomState(),seed);AssertEq(fx.Active(),0);
+    Assert(fx.EmitBurst(1).Ok);const ready=EffectPixelCanvas.CanvasPreparePixelPacket(quad,1,2,2);Assert(ready.Ok&&ready.Quads==1&&ready.Particles==1&&ready.Scans==2);AssertEq(quad.effects.Get(0).source.active,1);AssertEq(fx.Source().active,1);AssertEq(fx.Source().life.Get(1),2.0);
+}
