@@ -812,6 +812,7 @@ fn HiResResident(s:AudioSystem,skip:int64)->int64{
 // one existing AudioSystem; an invalid wrapper has an empty owner list.
 pub class HiResAudio {
     private owners:List<AudioSystem>;
+    private renderScratch:bytes; // preallocated only for the admitted native-rate owner
     pub fn Ready()->bool{return self.owners.Len()==1;}
     pub fn Rate()->int64{if(!self.Ready()){return 0;}return self.owners.Get(0).hiRate;}
     pub fn ClipFrames(id:int64)->int64{
@@ -853,6 +854,20 @@ pub class HiResAudio {
     pub fn SetVolume(id:int64,gain:int64)->bool{if(!self.Ready()||gain<0||gain>PCM_ONE){return false;}return AudioSourceSetVolume(self.owners.Get(0),id,gain);}
     pub fn SetPan(id:int64,pan:int64)->bool{if(!self.Ready()||pan<PCM_NEG_ONE||pan>PCM_ONE){return false;}return AudioSourceSetPan(self.owners.Get(0),id,pan);}
     pub fn SetBusGain(bus:int64,gain:int64)->bool{if(!self.Ready()||gain<0||gain>PCM_ONE){return false;}return AudioSetBusGain(self.owners.Get(0),bus,gain);}
+    // Reuse one caller-owned stereo Q31LE buffer/ring window. Invalid
+    // geometry refuses before the stock mixer can advance any playback.
+    // No new detached output bytes; stock scratch/gain/voice behavior unchanged.
+    pub fn RenderInto(frames:int64,destination:bytes,byteOffset:int64)->bool{
+        if(!self.Ready()){return false;}const s=self.owners.Get(0);
+        if(frames<1||frames>s.max_frames||byteOffset<0||byteOffset%8!=0){return false;}
+        const count=frames*8;const extent=destination.Len() as int64;
+        if(byteOffset>extent||count>extent-byteOffset||count>self.renderScratch.Len() as int64){return false;}
+        const list=MixBlock(s,frames,s.silence,PCM_ONE,PCM_ONE,false,s.silence,s.silence);
+        for i in 0..count{self.renderScratch[i as int32]=list.Get(i as int32) as int32;}
+        // Standard checked buffer-copy is the existing sanctioned caller mutation path.
+        // All of its bounds have been proved above; scratch never escapes the owner.
+        return Binary.copy(destination,byteOffset as int32,self.renderScratch,0,count as int32);
+    }
     pub fn Render(frames:int64)->bytes{
         if(!self.Ready()){return Bytes.New(0);}const s=self.owners.Get(0);
         if(frames<1||frames>s.max_frames){return Bytes.New(0);}
@@ -864,6 +879,7 @@ pub class HiResAudio {
 }
 pub fn HiResNew(rate:int64,voices:int64,renderFrames:int64,clipFrames:int64,clipCount:int64,residentFrames:int64)->HiResAudio{
     const owners:List<AudioSystem> = List.New();
+    var scratchBytes:int32=0;
     if((rate==44100||rate==48000||rate==88200||rate==96000||rate==176400||rate==192000)&&
         voices>=1&&voices<=128&&renderFrames>=1&&renderFrames<=8192&&clipFrames>=1&&clipFrames<=8388608&&
         clipCount>=1&&clipCount<=128&&residentFrames>=clipFrames&&residentFrames<=8388608){
@@ -871,6 +887,7 @@ pub fn HiResNew(rate:int64,voices:int64,renderFrames:int64,clipFrames:int64,clip
         // only for the new profile, then publish its actual frame capacity.
         const s=AudioNew(voices,renderFrames*2);s.max_frames=renderFrames;
         s.hiRate=rate;s.hiClipFrames=clipFrames;s.hiClipCount=clipCount;s.hiResidentFrames=residentFrames;owners.Push(s);
+        scratchBytes=(renderFrames*8) as int32;
     }
-    return new HiResAudio{owners:owners};
+    return new HiResAudio{owners:owners,renderScratch:Bytes.New(scratchBytes)};
 }
