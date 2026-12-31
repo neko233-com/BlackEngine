@@ -1036,3 +1036,68 @@ test('remote RGBA atlas bytes download and read through the file system',async()
   assert.deepEqual(app.stats().remote,{downloads:1,errors:0});
   app.close();host.clean();
 });
+
+// Synthetic local callback authority only: no remote service, real graphics or device.
+test('startup footprint mock: selected raw atlas gates first input, optional audio does not',async()=>{
+  const calls=[];
+  const loader=fakeLoader(['pkg1']);
+  const {host,game,frames,run}=fixture({binary:true,binaryView:true,load:path=>{
+    if(path==='tmp/selected.bin') return Buffer.alloc(512*512*4);
+    if(path==='tmp/tap.wav') return wavBytes();
+    throw Error('unexpected '+path);
+  }});
+  let initialized=0,created=0,completed=false;
+  game._BEGameInit=()=>{initialized++;};
+  game._BEGameCreate=()=>{created++;return 7;};
+  game.state=1;
+  host.api.downloadFile=call=>calls.push(call);
+  const start=run({backend:'webgpu',atlas:'remote/assets/sprites.png',atlasBytes:'remote/assets/sprites.bin',
+    hd:{width:16,height:8,files:['remote/assets/hd/0.png']},audio:{1:'remote/assets/tap.wav'},
+    subpackages:{core:[],loading:'lazy',prefetch:false},
+    remote:{baseUrl:'https://startup.invalid/game',cache:false,assets:['atlas','hd','audio']}},undefined,loader)
+    .then(app=>{completed=true;return app;});
+  await flush();
+  assert.deepEqual(calls.map(c=>c.url),['https://startup.invalid/game/assets/sprites.bin']);
+  assert.equal(completed,false);assert.equal(initialized,0);assert.equal(created,0);
+  assert.deepEqual(frames,[]);assert.deepEqual(host.draws,[]);host.stopped();
+  host.touch('Start',100,300);host.touch('End',100,300); // pending startup must not retain this tap
+  assert.deepEqual(frames,[]);
+  calls[0].success({statusCode:200,tempFilePath:'tmp/selected.bin'});
+  const app=await start;
+  assert.equal(completed,true);assert.equal(initialized,1);assert.equal(created,1);
+  assert.deepEqual(host.draws,[]);host.pump(0);
+  assert.equal(host.draws.length,1);assert.deepEqual(frames,[[0,0]]);
+  assert.equal(calls.length,1);assert.deepEqual(loader.prefetchCalls,[]);
+  host.touch('Start',100,300);host.touch('End',100,300);
+  assert.deepEqual(calls.map(c=>c.url),['https://startup.invalid/game/assets/sprites.bin','https://startup.invalid/game/assets/tap.wav']);
+  assert.deepEqual(host.played,[]); // audio request deliberately unresolved
+  host.pump(17);
+  assert.deepEqual(frames.at(-1),[1,16]);assert.equal(host.draws.length,2);
+  assert.deepEqual(host.played,[]);assert.equal(calls.length,2);
+  assert.equal(app.stats().gpu.hdLoaded,0);assert.deepEqual(loader.calls,[]);
+  calls[1].success({statusCode:200,tempFilePath:'tmp/tap.wav'});await flush();
+  assert.deepEqual(host.played,['tmp/tap.wav']);assert.equal(app.stats().audio.requested,1);
+  app.close();host.clean();assert.equal(game.destroyed,1);assert.equal(game.freed,1);
+});
+
+test('startup footprint mock: required PNG fallback failure never creates a playable frame',async()=>{
+  const calls=[];
+  const {host,game,frames,run}=fixture({load:path=>{throw Error('unexpected '+path);}});
+  let initialized=0,created=0;
+  game._BEGameInit=()=>{initialized++;};game._BEGameCreate=()=>{created++;return 7;};
+  host.api.downloadFile=call=>calls.push(call); // no filesystem API: selected atlas is PNG fallback
+  const start=run({backend:'webgpu',atlas:'remote/assets/sprites.png',atlasBytes:'remote/assets/sprites.bin',audio:{},
+    remote:{baseUrl:'https://startup.invalid/game',cache:false,assets:['atlas']}});
+  const failed=assert.rejects(start,/Cannot download remote\/assets\/sprites.png/);
+  await flush();
+  assert.deepEqual(calls.map(c=>c.url),['https://startup.invalid/game/assets/sprites.png']);
+  assert.equal(initialized,0);assert.equal(created,0);assert.deepEqual(frames,[]);assert.deepEqual(host.draws,[]);host.stopped();
+  host.touch('Start',100,300);host.touch('End',100,300);
+  calls[0].fail({errMsg:'owned required unavailable'});
+  assert.deepEqual(calls.map(c=>c.url),['https://startup.invalid/game/assets/sprites.png','https://startup.invalid/game/assets/sprites.png']);
+  assert.equal(initialized,0);assert.equal(created,0);assert.deepEqual(frames,[]);assert.deepEqual(host.draws,[]);
+  calls[1].fail({errMsg:'owned required unavailable'});await failed;
+  assert.equal(calls.length,2);assert.equal(initialized,0);assert.equal(created,0);
+  assert.deepEqual(frames,[]);assert.deepEqual(host.draws,[]);assert.deepEqual(host.played,[]);
+  assert.equal(game.destroyed,undefined);assert.equal(game.freed,undefined);host.clean();
+});

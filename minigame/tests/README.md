@@ -28,3 +28,17 @@ node minigame/tests/verify-package.mjs $wxDir wechat --webgl2 "$pwd/build/wx-$([
 4. 比较同一项目关闭和开启 `assets/post.json` 的两次导出。关闭时 `gpu.postDraws` 为 0，开启后与 `gpu.draws` 同步增加。检查 HUD 和主画面一起调色，横竖屏以及后台恢复后的黑边保持纯黑。
 
 平台接口参考：[微信小游戏官方 API 类型库](https://github.com/wechat-miniprogram/minigame-api-typings)、[抖音小游戏开发指南](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/guide/dev-guide/bytedance-mini-game)、[抖音图片对象](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/api/javascript-api/drawing/picture/tt-create-image)、[抖音 JS API](https://developer.open-douyin.com/docs/resource/zh-CN/mini-game/develop/api/javascript-api/overview)。
+
+
+## 首段启动资源与输入的本地合成回归
+
+已有运行时和测试 host 的两个追加用例，不生成/执行真实平台包。Node v26.15.1 本地实际 2/2（无失败/跳过），用例仅通过受控的 mock 下载回调和既有假图形 host：
+
+```text
+node --test --test-name-pattern="^startup footprint mock:" minigame/tests/runtime.test.mjs
+```
+
+- 选中 raw RGBA atlas 的下载未完成时，不初始化游戏、不产生游戏帧/绘制，先前触摸不保留；完成必需 atlas 回调后，首帧及首次普通选择触摸的 bit16 进入已有 `_BEGameFrame` mock，第二帧可绘制，音频下载仍未完成，未请求可选 HD。再完成该音频并关闭，检查清理。
+- 无文件系统接口时选中 PNG atlas；必需下载未完成仍无游戏帧，既有两次失败回调后拒绝启动，无游戏实例/游戏帧/绘制；检查清理。
+
+本次仅执行上述两个命名测试；62ms 是小型本地测试运行器时间，不是启动时间、FPS 或真实设备指标。没有真实网络、GPU、平台提交/运行、实际可玩包体积、真实游戏体验或粒子 ABI 宣称。冻结 runtime、host 和依赖源码共 12 路径；实际回执 SHA256 `4b833578869d761136d4c73afb6c814fdf58cae9941f76595419c62b35b0ff15`。
