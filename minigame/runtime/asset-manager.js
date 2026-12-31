@@ -299,9 +299,8 @@ function createManager(mode, deps = {}) {
         else if (task.hash && String(actualHash || '').toLowerCase() !== task.hash) { ok = false; err = 'checksum mismatch'; }
       }
       if (ok) {
-        const manifest = state.pending || state.active;
-        const bundle = manifest.bundles.get(task.name);
-        state.ready.set(key(task.name, bundle.hash), 'ready');
+        // The downloader captured this content identity before any manifest switch.
+        state.ready.set(key(task.name, task.hash), 'ready');
         task.state = 'done';
         emit('download-done', task.name);
         return true;

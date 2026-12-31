@@ -66,13 +66,14 @@ if (plan.Ok) { const json = SmartPackModel.PlanJson(plan); }
 - 依赖图放项目 `assets/asset-plan.graph.json`（可选，≤1 MiB 普通文件），条目为 `{address, group, kind, order, deps}`；`buildSmartPlan` 校验地址、重复、未知依赖和环，按 `(kind, group)` 聚合、超包上限切 chunk、FFD 装入 `pkgN`，`core` 优先进 `main`，`remote/hot` 进 `remote`，`independent` 进 `indep`，并输出稳定 `streamOrder` 与 bundle `deps`。
 - `minigame/package.mjs` 一旦读到 `assetPlan`，使用计划内 `pkgN/main/remote` 分配覆盖默认 FFD；导出 key 映射：`atlas`、`atlasBytes`、`gameplay`、`scene` → 同名地址，`audio:<id>` → `audio/<id>`，`hd:<i>` → `hd/<i>`，`host:<name>` → `host/<name>`。
 - 计划必须覆盖所有可移动导出资源；`remote` 配置与计划 `package=remote` 双向一致，否则导出直接失败。`wechatSubpackages()` 可生成 `game.json.subpackages`，`streamSchedule()` 给出 `streamOrder` 的边玩边下顺序。
-- 回归：`node --test minigame/tests/*.test.mjs`，当前 minigame 全量 98/98 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
+- 回归：`node --test minigame/tests/*.test.mjs`，历史该阶段 minigame 全量 98/98 通过；`tools/test-mini-game.ps1` Windows 实跑通过（26 项拒绝用例，含默认自动生成 plan 摘要一致校验）。
 
 ## 小游戏运行时 Manager（JS 桥接）
 
 - `minigame/runtime/asset-manager.js`：`packages/asset-library/src/Manager.wang` 的 JS 对应实现，导出 `createManager/compareVersion/normalizeManifest/PLAY_MODES`；支持四种 PlayMode、`be.remote-manifest/1` 与扩展 manifest、版本比较、Pending/CommitPending、bundle 依赖闭包与引用计数、标签下载器（并发/重试/大小+SHA-256 校验）、RawFile、事件日志、`MarkFileReady/MarkFileInvalid` 宿主桥。
 - 已接入 `minigame/runtime/runtime.js`：`createRemote` 创建 Manager，清单加载时初始化，缓存命中/下载成功后 `MarkFileReady`，校验失败/过期 `MarkFileInvalid`；`start()` 返回对象新增 `manager` 字段（`stats()` 保持原形状兼容）。
-- 已随 `hosts` 打包到导出包，`minigame/tests/asset-manager.test.mjs` 覆盖 7 项单测；`verify-package.mjs` 白名单同步允许 `asset-manager.js` 与 `pkgN/assets` 音频。
+- 已随 `hosts` 打包到导出包，`minigame/tests/asset-manager.test.mjs` 当前覆盖 9 项本地合成单测；`verify-package.mjs` 白名单同步允许 `asset-manager.js` 与 `pkgN/assets` 音频。
+- 当前修复：`FinishDownload` 成功校验后只按下载任务创建时捕获的 bundle name/hash 标记就绪，不从变化后的 Pending/Active manifest 重新取 hash。V2 下载完成时若 V3 同名 bundle 内容已更改，不得把 V2 校验通过误当 V3 可用；V3 若移除了旧名称，也不应抛异常。旧的已验证 hash 保留为自己的缓存标记，只有 V3 自己校验通过才能提交。旧源两个命名回归实际复现（错误提交成功，以及读取未定义 bundle 的 hash 抛出 TypeError），回执 `952d0188d178a7a2e9c194f6b7168290153907f25486fcf80dc0bd9ff6d3c9d9`；同一测试文件原 7 + 新 2 在唯一修复后 Node v26.15.1 实际 9/9，回执 `f1d77d0beda334f0329e1bef77221f769ef5a13fc5ea4fc7a3f4a5fae44cf916`。运行 `node --test minigame/tests/asset-manager.test.mjs`。仅合成已验证 hash/size 下载任务，不含真实 CDN/网络、平台打包/提交或实际游戏；无 hash 的历史语义、重试 attempt 身份和跨版本 asset handle 引用归属另行处理，未宣称修复。
 
 ## 小游戏远端清单与 CDN 热更新（P2 增强）
 
