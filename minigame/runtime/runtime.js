@@ -876,7 +876,7 @@ async function start(api,game,config,createWebGL2,loader) {
       remote:remoteConfig?remoteIO.stats():null};
   }
   function touch(event,phase) {
-    if (hidden || !ready || closed) return;
+    if (hidden || !ready || closed || !firstDrawn) return;
     if (game.debugConsole && phase==='start' && event.touches && event.touches.length>=3) {
       resetInput();
       game.debugConsole.show(api);

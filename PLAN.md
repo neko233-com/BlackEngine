@@ -109,3 +109,6 @@ Target: stable **v0.5.0** on exact officially released Wang **v1.0.11**, then 0.
 
 
 - [x] Mini-game fixed-step held touch-zone catch-up: original Mac ARM64 Node26.15.1 actual expected-red `d82a011d` held right was [[1,2],[2,0]] not [[3,2]] at synthetic 50ms/3 ticks. Continuous drag|zone mask retained across all ticks; only distinct pending pulse first tick. Isolated Linux x64 exact official Node26.15.1 corrected same-source fixture + original three named input regressions4/4, no skip/fail, receipt `ffe5e55b5cb26d4b3b8e2a702152998789c6accedadba588172e61d44f06c643`; exact 33-source authority and path-only runner difference. No actual device/platform/FPS or full suite claim.
+
+
+- [x] Mini-game first successful draw input gate: required HD mock pending, zero draws, old code accepted hidden menu audio `back.wav` expected-red `c2b1a0ca`; sole `!firstDrawn` touch guard. Exact isolated Linux x64 official Node26.15.1 corrected six named actual (2 new +4 original), receipt `f1a37eb054c834590022f8d1fa5b85e7c72ad18b8d8e2fe66849c2a288900df1`, no failure/skip. Pre-first menu/choice/zone/debug have no input/audio effect and first real mock draw followed by ordinary tap ABI bit16. Additional hard one-slot HD test repeated A single upload, B slot0 reuse and A+B refuses before extra upload/draw; not a quality fallback. No device/physical/GPU memory/FPS or Full claim.

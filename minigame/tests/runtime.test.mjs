@@ -1300,3 +1300,60 @@ test('continuously held UI zones survive all delayed-frame simulation ticks',asy
     assert.deepEqual(host.played,[]);
   }finally{app.close();host.clean();}
 });
+
+
+test('touch input waits for first successful visible draw while required HD is pending',async()=>{
+  const loader=fakeLoader(['pkg1']);
+  let releaseHd,requested=0,debugShows=0;
+  const ordinaryLoad=loader.load.bind(loader);
+  loader.load=name=>{
+    assert.equal(name,'pkg1');requested++;
+    return new Promise(resolve=>{releaseHd=()=>ordinaryLoad(name).then(resolve);});
+  };
+  const {host,game,frames,run}=fixture({load:path=>path==='atlas.png'?pngHeader(512,512):path.endsWith('.wav')?wavBytes():pngHeader(16,8)});
+  game.state=1;
+  game.batch=new Float32Array([.5,.5,1,1,4096,0,1,0]);
+  game.debugConsole={show(){debugShows++;},write(){}};
+  let app;
+  try {
+    app=await run({backend:'webgpu',hd:{width:16,height:8,files:['pkg1/assets/hd/0.png']},
+      subpackages:{core:[],loading:'lazy',prefetch:false},
+      ui:{input:'touch',touch:{zones:[{key:'right',x:0.6,y:0.6,w:0.2,h:0.2}]}}},undefined,loader);
+    assert.equal(app.stats().frames,0);host.pump(0);host.stopped();
+    assert.equal(requested,1);assert.equal(typeof releaseHd,'function');assert.deepEqual(host.draws,[]);
+    assert.deepEqual(frames,[[0,0]]);
+    host.touch('Start',780,80,1);host.touch('End',780,80,1);
+    assert.deepEqual(host.played,[],'no menu audio before first successful draw');
+    host.touch('Start',100,300,2);host.touch('End',100,300,2);
+    host.touch('Start',520,420,3);
+    host.emit('TouchStart',{touches:[{identifier:4,clientX:100,clientY:300},{identifier:5,clientX:200,clientY:300},{identifier:6,clientX:300,clientY:300}]});
+    assert.equal(debugShows,0);assert.deepEqual(host.played,[]);assert.equal(app.stats().audio.requested,0);
+    assert.deepEqual(host.draws,[]);assert.deepEqual(frames,[[0,0]]);
+    releaseHd();await flush();host.pump(1);
+    assert.deepEqual(host.draws,[1]);assert.equal(app.stats().frames,1);assert.deepEqual(frames,[[0,0],[0,0]]);
+    host.touch('End',520,420,3);host.pump(18);
+    assert.deepEqual(frames.at(-1),[1,0]);assert.deepEqual(host.played,[]);
+    host.touch('Start',100,300,7);host.touch('End',100,300,7);host.pump(35);
+    assert.deepEqual(frames.at(-1),[1,16]);assert.deepEqual(host.played,['tap.wav']);
+    assert.equal(app.stats().audio.requested,1);assert.equal(debugShows,0);
+  } finally {if(app)app.close();host.clean();}
+  assert.equal(game.destroyed,1);assert.equal(game.freed,1);
+});
+
+test('one physical HD slot reuses repeated A and switches to B but refuses A+B',async()=>{
+  const {host,game,run}=fixture({load:hdImage});
+  let app;
+  try {
+    game.batch=residencyBatch([4096,4096]);
+    app=await run({backend:'webgpu',hd:{...hdPack,residentLayers:1}});
+    host.pump(0);host.stopped();await flush();host.pump(1);
+    assert.deepEqual(host.draws,[2]);assert.deepEqual(host.hdLayers.map(x=>x.layer),[0]);assert.equal(app.stats().gpu.hdResidentCapacity,1);
+    host.pump(18);assert.deepEqual(host.draws,[2,2]);assert.equal(host.hdLayers.length,1);
+    game.batch=residencyBatch([4097,4097]);host.pump(35);host.stopped();assert.deepEqual(host.draws,[2,2]);
+    await flush();host.pump(36);assert.deepEqual(host.draws,[2,2,2]);assert.deepEqual(host.hdLayers.map(x=>x.layer),[0,0]);
+    assert.deepEqual(host.uploads.at(-1),new Uint8Array(remappedWitness(game.batch,[4096,4096]).buffer));
+    const uploads=host.uploads.length;
+    game.batch=residencyBatch([4096,4097]);assert.throws(()=>host.pump(53),/HD resident layer capacity exceeded/);
+    assert.deepEqual(host.draws,[2,2,2]);assert.equal(host.uploads.length,uploads);assert.equal(host.hdLayers.length,2);assert.equal(app.stats().closed,true);
+  } finally {if(app)app.close();host.clean();}
+});
