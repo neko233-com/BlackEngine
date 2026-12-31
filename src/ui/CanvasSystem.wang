@@ -152,6 +152,8 @@ fn BadPixelPacket()->CanvasPixelPacket{
 // of 16-byte entries and detached contiguous straight RGBA8 payload.
 pub class CanvasGlyphPacket {Ok:bool;Frame:int64;Quads:int32;Particles:int32;Solids:int32;Glyphs:int32;Runs:int32;Scans:int64;Data:bytes;}
 fn BadGlyphPacket()->CanvasGlyphPacket{return new CanvasGlyphPacket{Ok:false,Frame:0,Quads:0,Particles:0,Solids:0,Glyphs:0,Runs:0,Scans:0,Data:Bytes.New(0)};}
+pub class CanvasMixedTextureGlyphPacket {Ok:bool;Frame:int64;Quads:int32;Particles:int32;Solids:int32;Images:int32;Glyphs:int32;Runs:int32;Scans:int64;Data:bytes;}
+fn BadMixedTextureGlyphPacket()->CanvasMixedTextureGlyphPacket{return new CanvasMixedTextureGlyphPacket{Ok:false,Frame:0,Quads:0,Particles:0,Solids:0,Images:0,Glyphs:0,Runs:0,Scans:0,Data:Bytes.New(0)};}
 pub class CanvasTexturePacket {Ok:bool;Frame:int64;Quads:int32;Particles:int32;Solids:int32;Images:int32;Runs:int32;Scans:int64;Data:bytes;}
 fn BadTexturePacket()->CanvasTexturePacket{
     return new CanvasTexturePacket{Ok:false,Frame:0,Quads:0,Particles:0,Solids:0,Images:0,Runs:0,Scans:0,Data:Bytes.New(0)};
@@ -171,7 +173,7 @@ pub class CanvasPixelWorkspace{
     pub fn PrepareAttempts()->int64{return self.Attempts;}
     pub fn PreparedFrames()->int64{return self.Successes;}
     pub fn Prepare(sys:CanvasSystem,frame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
-        if(!self.Ready()||maxQuads<0||maxQuads>self.Cap||maxScans<0||maxScans>self.ScanCap){return BadTexturePacket();}
+        if(sys.pixel_glyphs||!self.Ready()||maxQuads<0||maxQuads>self.Cap||maxScans<0||maxScans>self.ScanCap){return BadTexturePacket();}
         self.Busy=true;if(self.Attempts<9223372036854775807){self.Attempts+=1;}
         const result=sys.PrepareScaledScratch(frame,maxQuads,maxScans,self.Builder);
         // Even failed admission cannot leave pending scratch or busy ownership.
@@ -1279,17 +1281,26 @@ pub class CanvasSystem {
             const pic=self.pictures.Get(e.imageIndex).owner.Get();imageCount+=1;textureBytes+=pic.rgba.Len();
         }
         if(imageCount>4||imageCount>plan.Ordinary||textureBytes<0||textureBytes>65536){return BadTexturePacket();}
-        var stride:int32=48;if(scaled){stride=64;}
-        const tableStart=48+stride*total;const payloadStart=tableStart+16*imageCount;
+        const mixed=self.pixel_glyphs;
+        if(mixed&&(!scaled||!self.pixel_textured)){return BadTexturePacket();}
+        var stride:int32=48;if(scaled){stride=64;}var header:int32=48;if(mixed){header=56;}
+        const tableStart=header+stride*total;const payloadStart=tableStart+16*imageCount;
         const out=Bytes.New(payloadStart+textureBytes);
         const layer=self.canvases.Get(0);
-        var cursor:int32=0;var particleCursor:int32=0;var solids:int32=0;var images:int32=0;var copied:int32=0;var runs:int32=0;
+        var cursor:int32=0;var particleCursor:int32=0;var solids:int32=0;var images:int32=0;var copied:int32=0;var runs:int32=0;var glyphCursor:int32=0;
         for i in 0..self.order.Len(){
             const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
             if(e.kind=="group"||!e.eff_visible||r.w<=0.0||r.h<=0.0){continue;}
             if(e.effect<0){
+                if(mixed&&e.kind=="text"){
+                    const tableBase=self.elements.Len()*8;const span=(e.id as int32)*8;
+                    const first=Binary.read_le(plan.Ranges,span,4) as int32-1;const count=Binary.read_le(plan.Ranges,span+4,4) as int32;
+                    if(first!=glyphCursor||count<0||count>total-cursor||count>(plan.Ranges.Len()-tableBase)/48-glyphCursor){return BadTexturePacket();}
+                    for j in 0..count{if(!Binary.copy(out,header+stride*(cursor+j),plan.Ranges,tableBase+48*(first+j),48)){return BadTexturePacket();}}
+                    if(count>0){runs+=1;}glyphCursor+=count;cursor+=count;continue;
+                }
                 if(cursor>=total){return BadTexturePacket();}
-                const at=48+stride*cursor;const x=r.x as int32;const y=r.y as int32;
+                const at=header+stride*cursor;const x=r.x as int32;const y=r.y as int32;
                 Binary.write_le(out,at,4,x);Binary.write_le(out,at+4,4,y);
                 Binary.write_le(out,at+8,4,x+r.w as int32);Binary.write_le(out,at+12,4,y+r.h as int32);
                 out[at+19]=255;Binary.write_le(out,at+20,4,4294967295);
@@ -1319,18 +1330,19 @@ pub class CanvasSystem {
                 const span=(e.id as int32)*8;const first=Binary.read_le(plan.Ranges,span,4) as int32-1;const count=Binary.read_le(plan.Ranges,span+4,4) as int32;
                 if(first!=particleCursor||count<0||count>plan.Particles-particleCursor||count>total-cursor){return BadTexturePacket();}
                 for j in 0..count{
-                    const at=48+stride*(cursor+j);
+                    const at=header+stride*(cursor+j);
                     if(!Binary.copy(out,at,plan.Data,32+32*(first+j),32)){return BadTexturePacket();}
                     Binary.write_le(out,at+32,4,1);Binary.write_le(out,at+36,4,4294967295);
                 }
                 if(count>0){runs+=1;}particleCursor+=count;cursor+=count;
             }
         }
-        if(cursor!=total||particleCursor!=plan.Particles||solids+images!=plan.Ordinary||images!=imageCount||copied!=textureBytes){return BadTexturePacket();}
-        if(scaled){Binary.copy(out,0,b"CPT2",0,4);}else{Binary.copy(out,0,b"CPT1",0,4);}
+        if(cursor!=total||particleCursor!=plan.Particles||solids+images+glyphCursor!=plan.Ordinary||images!=imageCount||copied!=textureBytes){return BadTexturePacket();}
+        if(mixed){Binary.copy(out,0,b"CPT3",0,4);}else if(scaled){Binary.copy(out,0,b"CPT2",0,4);}else{Binary.copy(out,0,b"CPT1",0,4);}
         Binary.write_le(out,4,4,layer.w);Binary.write_le(out,8,4,layer.h);
         Binary.write_le(out,12,4,total);Binary.write_le(out,16,4,plan.Particles);Binary.write_le(out,20,4,solids);Binary.write_le(out,24,4,images);
-        Binary.write_le(out,28,4,runs);Binary.write_le(out,32,4,stride);Binary.write_signed_le(out,36,8,plan.Frame);Binary.write_le(out,44,4,textureBytes);
+        if(mixed){Binary.write_le(out,28,4,glyphCursor);Binary.write_le(out,32,4,runs);Binary.write_le(out,36,4,stride);Binary.write_signed_le(out,40,8,plan.Frame);Binary.write_le(out,48,4,textureBytes);}
+        else{Binary.write_le(out,28,4,runs);Binary.write_le(out,32,4,stride);Binary.write_signed_le(out,36,8,plan.Frame);Binary.write_le(out,44,4,textureBytes);}
         return new CanvasTexturePacket{Ok:true,Frame:plan.Frame,Quads:total,Particles:plan.Particles,Solids:solids,Images:images,Runs:runs,Scans:plan.Scans,Data:out};
     }
     pub fn PreparePixelTexturePacket(frame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
@@ -1344,7 +1356,7 @@ pub class CanvasSystem {
     // Same-module workspace call borrows only the scratch builder for this
     // synchronous admission. It is neither exposed nor retained by Canvas.
     fn PrepareScaledScratch(frame:int64,maxQuads:int32,maxScans:int64,instances:CanvasSystemPixelInstances.PixelInstanceBuilder)->CanvasTexturePacket{
-        if(!self.pixel_scaled||!self.pixel_textured||!instances.IsScratch()||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
+        if(self.pixel_glyphs||!self.pixel_scaled||!self.pixel_textured||!instances.IsScratch()||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
         self.paint_dirty=true;
         const admission=self.AdmitPixelScratch(maxQuads,maxScans,instances);
         if(!admission.Ok){return BadTexturePacket();}
@@ -1353,13 +1365,23 @@ pub class CanvasSystem {
         return packet;
     }
     fn PrepareTextureProfile(frame:int64,maxQuads:int32,maxScans:int64,scaled:bool)->CanvasTexturePacket{
-        if(!self.pixel_textured||self.pixel_scaled!=scaled||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
+        if(self.pixel_glyphs||!self.pixel_textured||self.pixel_scaled!=scaled||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
         self.paint_dirty=true;
         const admission=self.AdmitPixelQuads(maxQuads,maxScans,true);
         if(!admission.Ok){return BadTexturePacket();}
         const packet=self.BuildTexturePacket(admission,scaled);
         if(!packet.Ok||!self.ReplayAdmittedPixels(admission,true)){return BadTexturePacket();}
         return packet;
+    }
+    pub fn PreparePixelMixedTextureGlyphPacket(frame:int64,maxQuads:int32,maxScans:int64)->CanvasMixedTextureGlyphPacket{
+        if(!self.pixel_glyphs||!self.pixel_textured||!self.pixel_scaled||!self.PixelReady(frame,maxQuads,maxScans)){return BadMixedTextureGlyphPacket();}
+        self.paint_dirty=true;
+        const admission=self.AdmitPixelQuads(maxQuads,maxScans,true);if(!admission.Ok){return BadMixedTextureGlyphPacket();}
+        const packet=self.BuildTexturePacket(admission,true);if(!packet.Ok||packet.Data.Len()<56){return BadMixedTextureGlyphPacket();}
+        const glyphs=Binary.read_le(packet.Data,28,4);if(glyphs<0||glyphs+packet.Particles+packet.Solids+packet.Images!=packet.Quads||Binary.read_le(packet.Data,52,4)!=0){return BadMixedTextureGlyphPacket();}
+        if(!self.ReplayAdmittedPixels(admission,true)){return BadMixedTextureGlyphPacket();}
+        return new CanvasMixedTextureGlyphPacket{Ok:true,Frame:packet.Frame,Quads:packet.Quads,Particles:packet.Particles,Solids:packet.Solids,
+            Images:packet.Images,Glyphs:glyphs as int32,Runs:packet.Runs,Scans:packet.Scans,Data:packet.Data};
     }
     fn Prepare() -> int64 {
         self.BuildMarks();
@@ -1503,6 +1525,9 @@ pub fn CanvasNewPixelScaledTextureQuads(w:int64,h:int64)->CanvasSystem{
 }
 pub fn CanvasNewPixelGlyphQuads(w:int64,h:int64)->CanvasSystem{
     return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,false,false,true);
+}
+pub fn CanvasNewPixelMixedTextureGlyphQuads(w:int64,h:int64)->CanvasSystem{
+    return CanvasNewCore(w,h,1.0,0,"WorldSpace",true,true,true,true,true);
 }
 fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool,pixelBounded:bool,pixelTextured:bool,pixelScaled:bool,pixelGlyphs:bool)->CanvasSystem {
     const sys = new CanvasSystem {
@@ -1690,6 +1715,9 @@ pub fn CanvasPreparePixelTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQ
 }
 pub fn CanvasPreparePixelScaledTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
     return sys.PreparePixelScaledTexturePacket(expectedFrame,maxQuads,maxScans);
+}
+pub fn CanvasPreparePixelMixedTextureGlyphPacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasMixedTextureGlyphPacket{
+    return sys.PreparePixelMixedTextureGlyphPacket(expectedFrame,maxQuads,maxScans);
 }
 pub fn CanvasPreparePixelScaledTexturePacketWithWorkspace(sys:CanvasSystem,workspace:CanvasPixelWorkspace,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
     return workspace.Prepare(sys,expectedFrame,maxQuads,maxScans);
