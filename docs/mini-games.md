@@ -262,3 +262,10 @@ cli auto-preview --project <export> --auto-preview-type mobile --info-output <js
 - `minigame/runtime/metal.js`：仅微信 iOS 高性能+ iPhone 生效，校验完整纹理上传 API，缺接口/坏 atlas/启用后处理均显式报错；MSL 经 `-std=ios-metal1.2` 编译为 7861 B metallib。
 - 回归：`minigame/tests` 111/111（含团结链与 devtools fallback）；`tools/test-wechat-backends.ps1` 双端导出 + 包体运行时（`webgl2` 真 GL 像素 `[36,87,88,255]`、`iosMetal` 3 帧/atlas）与 `metal` 包在 devtools 下回退 WebGL2 全绿；测试前 `cli quit` 清旧窗口，默认不跑 `auto-preview`（不向手机同步）。
 - 已知宿主限制：微信开发者工具模拟器 app service 未连自动化端口时，需 IDE「编译」或 deskdive；旧缓存包会复现历史报错，必须以新导出包路径编译。
+
+
+## 固定步长追帧：持续触区与单次输入（2026-12-31）
+
+`minigame/runtime/runtime.js` 每次渲染帧先合并持续拖拽与已按住的触区（`held | zoneHeld`），然后加入单次待处理输入（`pending`）。追帧需要多个逻辑 tick 时，仅当单次输入改变持续位掩码才拆分；后续 tick 一直保留持续触区。短按脉冲仍只用于第一个 tick，释放触区后后续 tick 不再保留该位。不改变固定步时钟、绘制、音频或手势映射。
+
+实际对应本地合成回调测试：初始 Mac ARM64 Node26.15.1 预期失败，50ms 模拟追帧实际调用 `[[1,2],[2,0]]`，而持续按住右键应为 `[[3,2]]`（证据 `d82a011d29ea6bcb2a9d88d09e8c788fc8897be9d91a72f12ac6e04b86a5e088`）。修复后同一源代码快照及测试，在隔离 Linux x64 官方 Node26.15.1（安装包 SHA-256 `382e7f8a496c242fcfa2063d23d7904cb5b0629a6cb059e26548f047511e41ae`）实际 4/4 通过：新增持续右键、短按 K 脉冲、双触区、分别释放与拖拽合并，以及原三个单次输入、拖拽生命周期、触区策略用例；证据 `ffe5e55b5cb26d4b3b8e2a702152998789c6accedadba588172e61d44f06c643`。Mac 与 Linux 使用相同 33 项原始文件及同一 patch，测试 runner 只改 Node 可执行路径。非真机、无平台上线或物理 FPS/延迟收益、未运行完整回归。

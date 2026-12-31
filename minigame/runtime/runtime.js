@@ -956,10 +956,11 @@ async function start(api,game,config,createWebGL2,loader) {
       last=now;
       const ticks=Math.floor(carry/1000);
       carry-=ticks*1000;
-      buttons=held|zoneHeld|pending;
-      const split=ticks>1 && buttons!==held;
+      const continuous=held|zoneHeld;
+      buttons=continuous|pending;
+      const split=ticks>1 && buttons!==continuous;
       advance(split ? 1 : ticks,buttons);
-      if (split) advance(ticks-1,held);
+      if (split) advance(ticks-1,continuous);
       if (ticks) pending=0;
       const refresh=!count || ticks>0;
       if (refresh) {

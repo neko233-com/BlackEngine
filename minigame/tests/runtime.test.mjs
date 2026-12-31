@@ -1272,3 +1272,31 @@ test('bounded WebGL2 HD residency preserves physical slots and fails closed on u
     assert.equal(destroyed,1);
   } finally {if(app)app.close();host.clean();}
 });
+
+test('continuously held UI zones survive all delayed-frame simulation ticks',async()=>{
+  const ui={input:'touch',touch:{tap:false,drag:true,menu:false,choice:'off',
+    zones:[{key:'right',x:0.6,y:0.6,w:0.2,h:0.2},{key:'K',x:0.8,y:0.6,w:0.2,h:0.2}]}};
+  const {host,frames,run}=fixture();
+  const app=await run({ui});
+  try {
+    host.pump(0);let at=frames.length;
+    host.touch('Start',520,420,1);host.pump(50);
+    assert.deepEqual(frames.slice(at),[[3,2]],'held UI right must survive all three catch-up ticks');
+    at=frames.length;host.touch('Start',700,420,2);host.touch('End',700,420,2);host.pump(100);
+    assert.deepEqual(frames.slice(at),[[1,34],[2,2]],'brief K pulse only first tick, right remains held');
+    at=frames.length;host.touch('Start',700,420,2);host.pump(150);
+    assert.deepEqual(frames.slice(at),[[3,34]],'two held zones survive all three ticks');
+    at=frames.length;host.touch('End',520,420,1);host.pump(200);
+    assert.deepEqual(frames.slice(at),[[3,32]]);
+    at=frames.length;host.touch('End',700,420,2);host.pump(250);
+    assert.deepEqual(frames.slice(at),[[3,0]]);
+    // A continuous drag and held zone are combined for every simulation tick.
+    at=frames.length;host.touch('Start',520,420,1);host.touch('Start',200,300,3);host.touch('Move',200,250,3);host.pump(300);
+    assert.deepEqual(frames.slice(at),[[3,6]]);
+    at=frames.length;host.touch('End',200,250,3);host.pump(350);
+    assert.deepEqual(frames.slice(at),[[3,2]]);
+    at=frames.length;host.touch('End',520,420,1);host.pump(400);
+    assert.deepEqual(frames.slice(at),[[3,0]]);
+    assert.deepEqual(host.played,[]);
+  }finally{app.close();host.clean();}
+});
