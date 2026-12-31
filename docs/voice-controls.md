@@ -7,7 +7,7 @@
 以下代码使用合成样本，导入路径相对于 `src/tools/`。本地玩家 11 按键发言，玩家 22 的声音按一半音量播放。立体声输出中不包含本机麦克风，待发送的单声道数据中不包含远端声音。
 
 ```wang
-import "../audio/AudioSystem.wang" as audio;
+import "../../packages/blackengine-audio-runtime/src/AudioSystem.wang" as audio;
 import "../audio/Duplex.wang" as duplex;
 import "../audio/VoiceControls.wang" as voice;
 @Version("1")

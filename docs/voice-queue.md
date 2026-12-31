@@ -11,7 +11,7 @@
 ```wang
 import "../audio/VoiceQueue.wang" as voice;
 import "../audio/Duplex.wang" as duplex;
-import "../audio/AudioSystem.wang" as audio;
+import "../../packages/blackengine-audio-runtime/src/AudioSystem.wang" as audio;
 @Version("1")
 
 fn main(){

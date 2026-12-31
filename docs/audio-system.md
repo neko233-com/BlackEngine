@@ -1,6 +1,6 @@
-# BlackEngine audio system (`src/audio/AudioSystem.wang`)
+# BlackEngine audio system (`packages/blackengine-audio-runtime/src/AudioSystem.wang`)
 
-Deterministic, fixed-point PCM mixer layered on `src/audio/Mixer.wang`.
+Deterministic, fixed-point PCM mixer layered on `packages/blackengine-audio-runtime/src/Mixer.wang`.
 Public API is PascalCase. Mutable state lives only in an `AudioSystem` instance:
 **zero mutable globals**. Module-level `const` bindings are immutable constants.
 
@@ -117,8 +117,8 @@ the table above describes device backends, none of which is opened here.
 ```powershell
 . ./tools/wang.ps1
 $w = Get-Wang
-& $w test tests\AudioSystem.test.wang          # interpreter
-& $w test tests\AudioSystem.test.wang --native # native AOT
+& $w test packages\blackengine-audio-runtime\tests\AudioSystem.test.wang          # interpreter
+& $w test packages\blackengine-audio-runtime\tests\AudioSystem.test.wang --native # native AOT
 ```
 
 Test coverage: single/multi source addition, pan routing, pitch (2.0 and 0.5),
@@ -132,4 +132,9 @@ file round trip, double-run byte identity).
 
 This lane did not run the full `be test` suite and did not touch
 `docs/interface-lock.md` (read-only for this lane); integrator should add the
-`src/audio/AudioSystem.wang` entry to the frozen API section.
+`packages/blackengine-audio-runtime/src/AudioSystem.wang` entry to the frozen API section.
+## Independently nameable audio runtime
+
+The canonical source owner is now `packages/blackengine-audio-runtime` (Wang 1.0.11; BlackEngine >=0.5.0). The package entry `AudioRuntime.wang` exposes direct clip creation, Q15 and explicit decoded-Q31 load/replace, play/stop/mix, clip length/rate, source stop state, last code and policy getters. The stock Mixer, AudioSystem and ClipIngress files retain their exact bytes, with no duplicate owner or compatibility shim. The package does not export all low-level mixer operations through its entry. The clip sample rate is still metadata; no implicit resampling, host clock or device.
+
+Private moved-graph qualification on the official Apple ARM64 Wang 1.0.11 compiler: local named dependency marker 1/1 each Source/WBC/native; 81 existing core/duplex/safe tests pass Source/native and 78 pass WBC; the 3 WinmmPlan WBC cases remain unexecuted with the same pre-existing E_WBC_INCOMPLETE diagnostic. The immutable WangAudio rate experiment passed its 3 cases each Source/WBC/native with the unchanged lock. Existing business and developer-tool graphs (7 roots) were checked, not run, before and after the path-only move; all seven retained identical E_MODULE_ALIAS_CASE/E_LEGACY_MODULE_NAME code/message multisets. Those graphs are **not runtime-qualified**; no legacy compatibility layer or unrelated source alias migration is included. Actual private receipt `b08a0ab0ef94d3ca71a50d46e9a19e1ae3fd5553a579b99b9ffb698abe70a56c`. No physical device, realtime performance, general hardware or full Engine release claim.

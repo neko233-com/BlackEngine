@@ -94,7 +94,7 @@ file's native rate.
 - No mp3 / ogg / FLAC / AAC / any compressed decode: `[planned]`, not implemented.
 - No WAVE_FORMAT_EXTENSIBLE decode (channel mask, sub-format GUID): `[planned]`.
 - No real audio device capture or playback from this module; that remains a
-  platform-backend concern in `AudioSystem.wang`.
+  platform-backend concern in `packages/blackengine-audio-runtime/src/AudioSystem.wang`.
 - 24/32-bit scaling discards low bits by design; it is not dithered.
 - No resampling, no sample-rate conversion between file and mixer.
 

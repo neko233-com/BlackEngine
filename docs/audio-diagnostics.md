@@ -8,7 +8,7 @@
 
 ```wang
 import "../audio/Duplex.wang" as duplex;
-import "../audio/AudioSystem.wang" as audio;
+import "../../packages/blackengine-audio-runtime/src/AudioSystem.wang" as audio;
 import "../audio/VoiceSession.wang" as session;
 import "../audio/VoiceControls.wang" as voice;
 import "../audio/Diagnostics.wang" as diagnostics;

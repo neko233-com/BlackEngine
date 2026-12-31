@@ -7,7 +7,7 @@
 以下示例从 `src/tools/` 导入。先在混音线程读取数值，再用宿主已有的同步方式将十个整数交给 UI。调用方应串行执行输入写入、混音、计量读取和关闭。
 
 ```wang
-import "../audio/AudioSystem.wang" as audio;
+import "../../packages/blackengine-audio-runtime/src/AudioSystem.wang" as audio;
 import "../audio/Duplex.wang" as duplex;
 @Version("1")
 
@@ -52,7 +52,7 @@ fn main(){
 
 创建有效的 Duplex 实例时为计量预留 `4 × block + 10` 个 `int64` 槽位。开关、峰值累积与读取不新建容器。各帧的四轨临时样本在混音后擦除，避免短块复用长块残余。
 
-[AudioMixOverlayMetered](../src/audio/AudioSystem.wang) 与原有 `AudioMixOverlay` 共用一次混音。参数依次为 `system, frames, mono, music_q15, sfx_q15, stems, peaks`。通常只需调用上层 `duplex.Mix`。自行接入时需遵循以下约定。
+[AudioMixOverlayMetered](../packages/blackengine-audio-runtime/src/AudioSystem.wang) 与原有 `AudioMixOverlay` 共用一次混音。参数依次为 `system, frames, mono, music_q15, sfx_q15, stems, peaks`。通常只需调用上层 `duplex.Mix`。自行接入时需遵循以下约定。
 
 - `frames` 在 1 到 `system.max_frames` 之间，`mono` 至少包含这么多个已合成的单声道样本。两项增益范围为 0 至 32768。
 - `stems` 至少包含 `4 × frames` 个值。每帧依次为音乐、音效、旁白、语音的已处理单声道贡献，取值符合 Duplex 的最多 32 路 PCM16 输入限制。该数据只用于测量，实际叠加使用 `mono`。

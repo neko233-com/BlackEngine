@@ -20,4 +20,6 @@ Audio = { git = "https://github.com/neko233-com/wang-audio", tag = "v0.23.0" }
 
 Use a separate sibling WANG_HOME outside that application root. Official Wang1.0.11 immutable Audio tag `6981798a2a7d9dfd0c6ae8bf452fdaa454408d34`, tree `c2edfa7557b6c9199a3056e96d0267b05f51b311`; official generated v3 lock SHA256 `7d1bfb78fcb2f88b5c4d8f7f829376d65cbebc212d3845b3e649ba05aeb92dd6`, transitive ByteCodec `e5fda831df8bcdfb8f518cdf58fb2223ad042fce`. Exact previously verified ByteCodec generation seeded into fresh cache, Audio itself freshly acquired at exact tag, all113 source/test bytes and clean Git tree checked before locked offline strict/test and afterwards. Initial same-root cache path refusal retained; corrected sibling projection actually passed official Mac ARM64 CWANG=0 strict823/38 zero and original3 each Source/WBC/native (9 actual), receipt `2a1763c3892cfe0b5c1946dd58d01906a369059e0b877138ed86be962ef76b45`.
 
+The three authoritative runtime files now live under `packages/blackengine-audio-runtime/src/`; the original exact commit and qualification paths above remain historical evidence. After the sole-owner move, the same private immutable lock and three tests again passed Source/WBC/native.
+
 No actual audio hardware, real clock, realtime performance, playback device, arbitrary-rate filter, automatic root integration or general audio quality claim.

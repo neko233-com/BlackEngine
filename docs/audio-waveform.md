@@ -24,7 +24,7 @@ pwsh -NoProfile -File ./tools/test-wave-preview.ps1
 
 ```wang
 import "../audio/Waveform.wang" as wave;
-import "../audio/AudioSystem.wang" as audio;
+import "../../packages/blackengine-audio-runtime/src/AudioSystem.wang" as audio;
 import "../core/Image.wang" as image;
 @Version("1")
 

@@ -19,7 +19,7 @@ metadata:
 
 | 能力 | 入口 | 文档 |
 | --- | --- | --- |
-| 确定性 PCM 混音（总线/片段/音量/淡入淡出/叠加） | `src/audio/AudioSystem.wang`、`src/audio/Mixer.wang` | `docs/audio-system.md` |
+| 确定性 PCM 混音（总线/片段/音量/淡入淡出/叠加） | `packages/blackengine-audio-runtime/src/AudioSystem.wang`、`packages/blackengine-audio-runtime/src/Mixer.wang` | `docs/audio-system.md` |
 | 多路 48 kHz 单声道 PCM16 输入混音（10 ms = 480 样本，限幅，交错立体声输出） | `src/audio/Duplex.wang` | `docs/audio-duplex.md` |
 | 音量表 / 诊断 | `src/audio/*`、`docs/audio-meters.md`、`docs/audio-diagnostics.md` | `tools/audio-import.mjs`、`tests/AudioMeters.test.wang` |
 | AudioMixer 官方库 | `packages/blackengine-audiomixer`、`BlackEngine-AudioMixer` | 包内 `README.md` |
@@ -50,10 +50,10 @@ metadata:
 ## 4. 常用命令
 
 ```powershell
-wang test tests/AudioSystem.test.wang -j 2
-wang test tests/AudioSystem.test.wang -j 2 --native
+wang test packages/blackengine-audio-runtime/tests/AudioSystem.test.wang -j 2
+wang test packages/blackengine-audio-runtime/tests/AudioSystem.test.wang -j 2 --native
 wang test tests/AudioDuplex.test.wang -j 2
-wang test tests/AudioMixer.test.wang -j 2
+wang test packages/blackengine-audio-runtime/tests/AudioMixer.test.wang -j 2
 pwsh -NoProfile -File tools/test-audio-studio.ps1
 pwsh -NoProfile -File tools/test-audio-monitor.ps1
 pwsh -NoProfile -File tools/test-team-voice.ps1
