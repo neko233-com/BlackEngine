@@ -4,7 +4,7 @@
 
 专为 BlackEngine 打造的游戏引擎级补间运行时。SoA 槽位、预分配容量、世代句柄、缓动函数、循环模式、按 owner/tag 批量销毁与完成监听器，面向每帧游戏循环，避免逐补间堆分配。
 
-属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`wjson`）。
+属于 `BlackEngine-*` 游戏引擎专属库家族。资源校验依赖 `wang-json`（`WangJson`）。
 
 ## 特性
 
@@ -14,7 +14,7 @@
 - `Kill`、`KillByOwner`、`KillByTag`、`Pause`、`Resume`、`Complete`
 - `Update(dt)` 与固定步长 `UpdateFixed(step, count)`
 - `Listener` 接口：`OnTweenComplete`、`OnTweenLoop`
-- 通过 `wjson` 校验 JSON manifest 与默认缓动资源
+- 通过 `WangJson` 校验 JSON manifest 与默认缓动资源
 
 ## 目录结构
 
@@ -23,7 +23,7 @@ BlackEngine-Tween/
 ├── wang.toml
 ├── src/
 │   ├── Lib.wang          # 运行时 API（入口）
-│   ├── Resources.wang    # 资源校验（wjson）
+│   ├── Resources.wang    # 资源校验（WangJson）
 │   └── resources/        # 库默认资源
 │       ├── manifest.json
 └── tests/
@@ -72,3 +72,7 @@ wang test --native tests/Fixture.test.wang
 ## 许可证
 
 见 `LICENSE`。
+
+## Wang 1.0.11 范围验收
+
+仅迁移 5 个源码/测试文件的导入别名，使用官方 v3 WangJson 锁固定 773cb30；全局原子 UID 发号器与操作顺序、原断言、JSON 资源字节不变。官方语义工具 7 项实际返回 E_REFACTOR_GRAPH，仅按已审核的精确受保护别名范围调整。Mac ARM64 官方编译器 CWANG=0，strict 76/2 无诊断，原 13 项 Source VM / Native 各 13 通过。WBC 原完整图实际 12 通过、1 失败，不是跳过：independent_workers_use_distinct_uids，子进程 E_WBC_TEST_CHILD，4 个任务 E_WBC_COROUTINE_BLOCKING: unsupported cooperative instruction CallBuiltin/38。保留原始证据 93631625 与验收 6d7c92ba；编译器协程限制待处理，不重试、不改发号器或断言。不宣称多线程吞吐、真实并行加速、WBC 全量一致、渲染或设备验收。独立命名 Source 验收待完成。
