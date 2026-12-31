@@ -10,7 +10,7 @@ import {encodeAssetBundle} from './asset-bundle.mjs';
 import {fromPng} from '../tools/texture-import.mjs';
 import {decodeBank} from '../web/audio.mjs';
 import {buildPlatformFiles, normalizeUi, normalizeRemote, normalizeDevServer, subpackagePlanLimits, platformHardLimits} from './settings.mjs';
-import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey, validateExactExportPlan} from './asset-plan.mjs';
+import {buildAssetPlan, buildSmartPlan, placementFor, parseAssetPlan, addressForKey, validateExactExportPlan, defaultAssetGroup} from './asset-plan.mjs';
 const requireRuntime = createRequire(import.meta.url);
 const {openAssetBundle} = requireRuntime('./runtime/asset-bundle.js');
 import postFX from './runtime/post.js';
@@ -349,6 +349,19 @@ function applyRemoteBundles(files, entries, remoteKeys, activePlan) {
         for (let i=2;groups.has(name);i++) name=base.slice(0,60)+'_'+i;
         groups.set(name,members.sort());
       }
+    }
+  }
+  // No authoritative plan: separate boot from deferred audio/HD. Use the
+  // same default classification as SmartPack, on the actual exporter keys.
+  if (!activePlan) {
+    for (const [address,entry] of entryByAddress) {
+      const group=defaultAssetGroup(address);
+      if (!['boot','audio','hd'].includes(group)) continue;
+      const path='remote/'+entry.path;
+      if (!logical.has(path) || assigned.has(path)) continue;
+      const name='remote_'+group;
+      if (!groups.has(name)) groups.set(name,[]);
+      groups.get(name).push(path); assigned.add(path);
     }
   }
   const extra=[...logical.keys()].filter(path=>!assigned.has(path)).sort();

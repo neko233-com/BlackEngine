@@ -91,10 +91,11 @@ if (plan.Ok) { const json = SmartPackModel.PlanJson(plan); }
 
 - 格式：`BEAB` 魔数 + u32 版本 1 + u32 头长度 + ASCII JSON 头 + 拼接 payload；头内按路径排序记录 `offset/size/sha256`，`hash` 为 `path\0size\0sha256\n` 的 SHA-256，解析时立即复算并拒绝篡改、越界、重复或未引用字节。
 - `minigame/asset-bundle.mjs` 负责打包；`minigame/runtime/asset-bundle.js` 纯 JS 运行时解析/校验/按条读取，并随 `hosts` 自动进入导出物。
-- 导出：按 SmartPack 的 `remote` bundle 分别产出 `remote/bundles/<bundle>.assetbundle`（无 plan 时合并为 `remote_bundle`），`remote/manifest.json` 仍保留逻辑 `files` 并新增 `bundles:[{name,path,size,sha256,files}]`；`version` 同时覆盖归档摘要，发布新归档即失效旧清单。`inspect` 离线复核归档大小、SHA-256、条目与清单一致。
+- 导出：按 SmartPack 的 `remote` bundle 分别产出 `remote/bundles/<bundle>.assetbundle`（无 active plan 时复用 SmartPack 默认分类：`remote_boot` 放 atlas PNG/raw，`remote_audio` 放音频，`remote_hd` 放 HD；未分类的剩余文件仍为 `remote_bundle`，显式/生成 active plan 的 bundle 分配不变），`remote/manifest.json` 仍保留逻辑 `files` 并新增 `bundles:[{name,path,size,sha256,files}]`；`version` 同时覆盖归档摘要，发布新归档即失效旧清单。`inspect` 离线复核归档大小、SHA-256、条目与清单一致。
 - 运行时：`runtime.js` 按清单定位成员所在 AB，先缓存/下载并校验整个归档（同包并发只下一次），再按成员 SHA-256 解出到用户目录供图片/音频使用；成员缓存命中跳过解包；归档或成员损坏自动重下/重解，断网可用已缓存归档恢复缺失成员。`stats().remote` 形状保持兼容，下载计数按归档计一次。
 - 子包/边玩边下：本地分包继续走 `wx.loadSubpackage(pkgN)`，远端与 AB 共用同一 manifest 和 Manager；`remote.cache:false` 仍支持解到临时用户目录。
 - 回归：`minigame/tests/asset-bundle.test.mjs` 覆盖格式确定性/篡改拒绝、导出与 `inspect` round-trip、在线一次下载 + 离线缓存重启；全量 `node --test minigame/tests/*.test.mjs` 98/98。
+- 当前无 active plan 的 BEAB 分组实际验证：完整导出与同一输入的 `assetsOnly` 热更新产出的 manifest 和三个归档逐字节一致，真实导出器 `inspect` 严格通过、每个归档及成员大小/SHA256 符合真实 manifest。现有显式计划两个测试只把旧 placeholder 元数据换为实际 baseline 文件长度，原归档/篡改拒绝/本地 loopback 在线+离线缓存断言不变，初次运行两项均通过。新增真实导出归档/本地 host mock：manifest+boot 到达后完成首帧，首次普通点击的 bit16 推进下一帧，音频和 HD 回调都未完成；stock HD warm 在首帧绘制后可以请求（首个 fixture 错误期待没有这次请求，保留 raw `ecb27fba05ebc107ec1c39eab17ddf317d6f812a5b22bb58ba2154973658e9e7`）。单独修正 fixture 后新增测试通过，回执 `112eaa9b68fb75aa251f7de618ba951d223bb749dfd1984bae13b703ceeb65a2`，旧两项不重复，总计3个不同的命名测试成功。两可选回调后依次验证原始成员字节及音频/HD ready。未改 runtime；这不是网络/CDN 实际吞吐、首玩时间或尺寸、平台提交、真机/GPU 或全量套件验证。旧无 plan 单一归档的部署若升级需要发布新 manifest 及匹配归档；不变更 explicit bundle 名称和 BEAB 格式。
 
 ## Android 设备验证
 

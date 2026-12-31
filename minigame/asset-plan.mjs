@@ -67,6 +67,12 @@ export function addressForKey(key) {
   return '';
 }
 
+// Shared default classification for generated plans and plan-free BEAB grouping.
+export function defaultAssetGroup(address) {
+  return address === 'atlas' || address === 'atlasBytes' || address === 'gameplay' ? 'boot'
+    : address.startsWith('audio/') ? 'audio' : address.startsWith('hd/') ? 'hd' : address.split('/')[0] || 'misc';
+}
+
 // Build a deterministic blackengine.assetplan/1 from the exporter's final
 // placement. Package names come from placement paths (main/pkgN/indep/remote).
 export function buildAssetPlan(entries, remoteKeys = new Set(), placement = {}, options = {}) {
@@ -165,7 +171,7 @@ export function buildSmartPlan(entries, remoteKeys = new Set(), options = {}) {
     } else {
       const core = address === 'atlas' || address === 'atlasBytes' || address === 'gameplay';
       const kind = remote ? 'remote' : core ? 'core' : 'dlc';
-      const group = core ? 'boot' : address.startsWith('audio/') ? 'audio' : address.startsWith('hd/') ? 'hd' : address.split('/')[0] || 'misc';
+      const group = defaultAssetGroup(address);
       specs.push({address, kind, group, order: 0, deps: [], size});
     }
   }
