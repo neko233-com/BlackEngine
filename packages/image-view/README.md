@@ -59,3 +59,9 @@ pwsh -NoProfile -File ./packages/image-view/test.ps1 -WithWglStaging
 ```
 
 本机带暂存测试解释器和 native 各 5 项通过。原生示例向 `build/shots/image-view.png` 输出 792×464 预览，两次真实场景渲染展示已保存的透视图和俯视图的四种遮罩，RGB 帧哈希为 `-2773775950054263`。已核对 RGBA 通道顺序、透明度、暂存复用和释放。另通过[编辑器首帧测量](../../editor/docs/editor-bench.md)验证了 WGL 首次上传、同纹理更新与遮罩像素。其他 GPU 后端未验证。
+
+## Wang 1.0.11 当前 CPU 模型验收
+
+本次仅现有 View 源码与原 4 项 CPU 测试的导入别名，通过官方语义工具迁移 111 处：源码 ImageBuffer 21，测试 ViewImageBuffer 42、ImageViewModel 48。首次测试别名重名的 E_REFACTOR_NAME 原始证据保留，改为唯一别名后两项官方预览及应用均成功。原有断言、模型逻辑、相对根目录 Image/Png/Deflate 所有者和所有包/根清单字节不变。
+
+官方 Wang1.0.11 Mac ARM64 CWANG=0，私有无依赖根目录验收图保留原相对路径（非产品清单修改）；strict 所有权模型86/4、测试92/5 均零诊断。原 4 项双缓冲/暂停/快照、形状交集、RGBA/亮度、采样裁切用例 Source/WBC/Native 各4/4（12次），验收 SHA256 343693ba82049635b24963fd5ec2c9f168b5adcb9965326600e867dc9bfcc8e4。未运行上文旧 test.ps1（其默认亦构建 Island）、Island/Pipeline、WGL 或窗口路径。上文此前本机示例及暂存测试属历史记录，与本次当前 CPU 验收不同。命名独立 Git 子目录安装是否允许根目录相对引用尚未验收；不宣称独立包/发布、实际 GPU/设备、完整渲染或性能。
