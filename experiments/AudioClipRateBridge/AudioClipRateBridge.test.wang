@@ -1,0 +1,69 @@
+import Audio;
+import Binary;
+import "AudioClipRateBridge.wang" as RateProofBridge;
+import "../../src/audio/AudioSystem.wang" as RateProofMixer;
+import "../../src/audio/ClipIngress.wang" as RateProofIngress;
+
+// Independent tiny PCM16 RIFF fixture builder, no recording/music.
+fn Wav441Constant()->bytes{
+    const data=Bytes.New(44+441*2);Binary.copy(data,0,b"RIFF",0,4);Binary.write_le(data,4,4,data.Len()-8);Binary.copy(data,8,b"WAVEfmt ",0,8);
+    Binary.write_le(data,16,4,16);Binary.write_le(data,20,2,1);Binary.write_le(data,22,2,1);Binary.write_le(data,24,4,44100);
+    Binary.write_le(data,28,4,88200);Binary.write_le(data,32,2,2);Binary.write_le(data,34,2,16);Binary.copy(data,36,b"data",0,4);Binary.write_le(data,40,4,882);
+    for i in 0..441{Binary.write_signed_le(data,44+(i as int32)*2,2,100);}return data;
+}
+fn Constant(n:int32,ch:int32,left:int64,right:int64)->bytes{
+    const b=Bytes.New(n*ch*4);for i in 0..n{
+        const at=(i as int32)*ch*4;Binary.write_signed_le(b,at,4,left*65536);if(ch==2){Binary.write_signed_le(b,at+4,4,right*65536);}
+    }return b;
+}
+fn MixHex(s:RateProofMixer.AudioSystem,frames:int64)->string{
+    const l=RateProofMixer.AudioMix(s,frames);const b=Bytes.New(l.Len());for i in 0..l.Len(){b[i as int32]=l.Get(i as int32) as int32;}return Crypto.HexEncode(b);
+}
+fn ConstantMix(s:RateProofMixer.AudioSystem,frames:int32,expected:int64){
+    const l=RateProofMixer.AudioMix(s,frames as int64);AssertEq(l.Len(),frames*4);const b=Bytes.New(l.Len());const witness=Bytes.New(l.Len());
+    for i in 0..l.Len(){b[i as int32]=l.Get(i as int32) as int32;}
+    for i in 0..frames{Binary.write_signed_le(witness,(i as int32)*4,2,expected);Binary.write_signed_le(witness,(i as int32)*4+2,2,expected);}
+    AssertEq(Crypto.HexEncode(b),Crypto.HexEncode(witness));
+}
+@Test fn Decoded441FramesBecome480LogicalOutputFrames(){
+    const wav=Wav441Constant();const m=Audio.InspectWav(wav,wav.Len());Assert(m.Ok&&m.SampleRate==44100&&m.Frames==441&&m.Channels==1);
+    const decoded=Audio.DecodeWavQ31(wav,0,m.Frames,wav.Len(),1764);Assert(decoded.Ok&&decoded.Data.Len()==1764);
+    AssertEq(Crypto.HexEncode(decoded.Data),Crypto.HexEncode(Constant(441,1,100,0)));
+    const naive=RateProofMixer.AudioNew(1,480);AssertEq(RateProofIngress.ClipLoadDecodedQ31(naive,7,44100,1,0,decoded.Data,441),7);AssertEq(RateProofMixer.AudioClipLength(naive,7),441);
+    const nv=RateProofMixer.AudioPlay(naive,7,1,false);Assert(nv>=0);ConstantMix(naive,441,100);ConstantMix(naive,1,0);Assert(RateProofMixer.AudioSourceIsStopped(naive,nv));
+    const s=RateProofMixer.AudioNew(1,480);AssertEq(RateProofBridge.ClipLoadAtOutputRate(s,7,44100,48000,1,0,decoded.Data,441,480),7);
+    AssertEq(RateProofMixer.AudioClipLength(s,7),480);AssertEq(RateProofMixer.AudioClipSampleRate(s,7),48000);
+    const id=RateProofMixer.AudioPlay(s,7,1,false);Assert(id>=0);ConstantMix(s,480,100);Assert(!RateProofMixer.AudioSourceIsStopped(s,id));ConstantMix(s,1,0);Assert(RateProofMixer.AudioSourceIsStopped(s,id));
+}
+@Test fn IdentityStereoPoliciesAndPinnedReplacement(){
+    const a=Constant(480,1,100,0);const b=Constant(480,2,200,-100);
+    const s=RateProofMixer.AudioNew(2,4);AssertEq(RateProofBridge.ClipLoadAtOutputRate(s,7,48000,48000,1,0,a,480,480),7);
+    const old=RateProofMixer.AudioPlay(s,7,1,true);ConstantMix(s,1,100);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,44100,2,3,b,480,480),-1);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,32000,48000,2,3,b,480,480),-1);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,48000,2,0,b,480,480),-1);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,48000,2,3,b,479,480),-1);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,48000,2,3,b,480,479),-1);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,48000,2,3,b.Slice(0,b.Len()-1),480,480),-1);
+    AssertEq(RateProofMixer.AudioClipSample(s,7,0),100);AssertEq(RateProofMixer.AudioClipLength(s,7),480);ConstantMix(s,1,100);
+    AssertEq(RateProofBridge.ClipReplaceAtOutputRate(s,7,48000,48000,2,3,b,480,480),7);
+    b[2]=0;AssertEq(RateProofMixer.AudioClipSample(s,7,0),50);AssertEq(RateProofMixer.AudioClipLength(s,7),480);
+    const latest=RateProofMixer.AudioPlay(s,7,1,false);Assert(latest>=0&&latest!=old);ConstantMix(s,2,150);
+    Assert(RateProofMixer.AudioStop(s,old));Assert(RateProofMixer.AudioStop(s,latest));Assert(RateProofMixer.AudioPlay(s,7,1,false)>=0);ConstantMix(s,1,50);
+    const left=RateProofMixer.AudioNew(1,2);const right=RateProofMixer.AudioNew(1,2);const pair=Constant(2,2,200,-100);
+    AssertEq(RateProofBridge.ClipLoadAtOutputRate(left,1,48000,48000,2,1,pair,2,2),1);AssertEq(RateProofBridge.ClipLoadAtOutputRate(right,1,48000,48000,2,2,pair,2,2),1);
+    Assert(RateProofMixer.AudioPlay(left,1,1,false)>=0&&RateProofMixer.AudioPlay(right,1,1,false)>=0);
+    ConstantMix(left,2,200);ConstantMix(right,2,-100);
+}
+@Test fn NonconstantImpulseMatchesIndependentVerifiedQ15Vector(){
+    // WangAudio v0.23.0 original 64-frame Q31 test impulse at index31.
+    // Independent ResampleReference.py exact Q31 output, independently
+    // truncated to Q15 and duplicated into stereo (69 complete frames).
+    const input=Bytes.New(256);Binary.write_signed_le(input,31*4,4,1073741824);
+    const s=RateProofMixer.AudioNew(1,69);
+    AssertEq(RateProofBridge.ClipLoadAtOutputRate(s,3,44100,48000,1,0,input,64,68),-1);
+    AssertEq(RateProofMixer.AudioClipCount(s),0);
+    AssertEq(RateProofBridge.ClipLoadAtOutputRate(s,3,44100,48000,1,0,input,64,69),3);AssertEq(RateProofMixer.AudioClipLength(s,3),69);
+    Assert(RateProofMixer.AudioPlay(s,3,1,false)>=0);
+    AssertEq(MixHex(s,69),"0000000000000000000000000000000000000000000000000000000000000000000000000000000001000100fdfffdff04000400fdfffdfffefffeff0e000e00e0ffe0ff34003400bcffbcff46004600ceffceffffffffff570057003bff3bff390139016efe6efea901a901adfeadfe690069003301330161fc61fc130713077ff37ff3f41af41a533753374cfb4cfb87fe87fe850385030afc0afc8b038b0354fd54fda901a90149ff49fffcfffcff7b007b0051ff51ffad00ad0076ff76ff5a005a00d5ffd5ff070007000d000d00ebffebff14001400f2fff2ff08000800fdfffdff000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000");
+}
