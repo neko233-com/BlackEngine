@@ -8,11 +8,14 @@ import Binary;
 // Record x0/y0/x1/y1 i32, RGBA8, slot/sourceId/additive u32.
 pub class PixelInstanceBuilder {
     private Valid:bool;private Cap:int32;private ScanCap:int64;
+    private ScratchOnly:bool;private CallCap:int32;private CallScanCap:int64;private ScratchUses:int64;
     private Stage:bytes;private Active:bytes;
     private Pending:bool;private W:int32;private H:int32;private Generation:int64;
     private Count:int32;private Runs:int32;private LastBlend:int32;private Scans:int64;
     private PublishedGeneration:int64;private PublishedCount:int32;private PublishedRuns:int32;private PublishedScans:int64;
     pub fn Ready()->bool{return self.Valid;}
+    pub fn IsScratch()->bool{return self.ScratchOnly;}
+    pub fn ScratchBegins()->int64{return self.ScratchUses;}
     pub fn IsPending()->bool{return self.Pending;}
     pub fn ActiveGeneration()->int64{return self.PublishedGeneration;}
     pub fn ActiveCount()->int32{return self.PublishedCount;}
@@ -21,9 +24,21 @@ pub class PixelInstanceBuilder {
     pub fn StagedCount()->int32{return self.Count;}
     pub fn StagedScans()->int64{return self.Scans;}
     pub fn Begin(width:int32,height:int32,generation:int64)->bool{
-        if(!self.Valid||self.Pending||width<1||height<1||width>4096||height>4096||generation<=self.PublishedGeneration){return false;}
+        if(!self.Valid||self.ScratchOnly||self.Pending||width<1||height<1||width>4096||height>4096||generation<=self.PublishedGeneration){return false;}
         self.W=width;self.H=height;self.Generation=generation;
         self.Count=0;self.Runs=0;self.LastBlend= -1;self.Scans=0;self.Pending=true;return true;
+    }
+    // Explicit scratch-only profile. Validate every logical call bound
+    // before invalidating prior scratch metadata. No old builder reset.
+    // Already-detached Snapshot bytes cannot be changed by this begin.
+    pub fn BeginScratch(width:int32,height:int32,generation:int64,maxInstances:int32,maxScans:int64)->bool{
+        if(!self.Valid||!self.ScratchOnly||self.Pending||width<1||height<1||width>4096||height>4096||generation<=0||
+           maxInstances<0||maxInstances>self.Cap||maxScans<0||maxScans>self.ScanCap){return false;}
+        self.PublishedGeneration=0;self.PublishedCount=0;self.PublishedRuns=0;self.PublishedScans=0;
+        self.CallCap=maxInstances;self.CallScanCap=maxScans;
+        self.W=width;self.H=height;self.Generation=generation;
+        self.Count=0;self.Runs=0;self.LastBlend= -1;self.Scans=0;self.Pending=true;
+        if(self.ScratchUses<9223372036854775807){self.ScratchUses+=1;}return true;
     }
     pub fn Abort()->bool{
         if(!self.Pending){return false;}
@@ -43,7 +58,7 @@ pub class PixelInstanceBuilder {
     pub fn Append(p:ParticlePool.Pool,sourceId:int32,originX:int32,originY:int32,clipX0:int32,clipY0:int32,clipX1:int32,clipY1:int32,additive:bool)->bool{
         if(!self.Pending||sourceId<0||originX< -1000000||originX>1000000||originY< -1000000||originY>1000000||
            clipX0<0||clipY0<0||clipX1>self.W||clipY1>self.H||clipX1<=clipX0||clipY1<=clipY0||!Shape(p)){return false;}
-        if(p.capacity>self.ScanCap-self.Scans){return false;}
+        if(p.capacity>self.CallScanCap-self.Scans){return false;}
         var count=self.Count;var runs=self.Runs;var last=self.LastBlend;var alive:int64=0;
         var blend:int32=0;if(additive){blend=1;}
         var i:int32=0;while(i<p.capacity){
@@ -62,7 +77,7 @@ pub class PixelInstanceBuilder {
             // Restricted pixel-aligned cohort, no fractional coverage claim.
             // Visible bounds are now inside the 4096x4096 target.
             const x0=x as int32;const y0=y as int32;const x1=right as int32;const y1=bottom as int32;
-            if(x!=x0 as float64||y!=y0 as float64||right!=x1 as float64||bottom!=y1 as float64||count>=self.Cap){return false;}
+            if(x!=x0 as float64||y!=y0 as float64||right!=x1 as float64||bottom!=y1 as float64||count>=self.CallCap){return false;}
             const color=(Channel(Simulation.CurveR(p,slot as int64)) as int64)*65536+
                 (Channel(Simulation.CurveG(p,slot as int64)) as int64)*256+Channel(Simulation.CurveB(p,slot as int64)) as int64;
             self.Write(count,x0,y0,x1,y1,color,alpha,slot,sourceId,blend);count+=1;
@@ -104,8 +119,14 @@ fn SlotValid(p:ParticlePool.Pool,i:int32)->bool{
 }
 fn Channel(value:float64)->int32{if(value>=255.0){return 255;}if(value>0.0){return value as int32;}return 0;}
 pub fn NewPixelInstanceBuilder(maxInstances:int32,maxScans:int64)->PixelInstanceBuilder{
+    return NewBuilderCore(maxInstances,maxScans,false);
+}
+pub fn NewPixelInstanceScratch(maxInstances:int32,maxScans:int64)->PixelInstanceBuilder{
+    return NewBuilderCore(maxInstances,maxScans,true);
+}
+fn NewBuilderCore(maxInstances:int32,maxScans:int64,scratch:bool)->PixelInstanceBuilder{
     const valid=maxInstances>=0&&maxInstances<=131072&&maxScans>=0&&maxScans<=524288;
     var cap:int32=0;var scans:int64=0;var bytesCount:int32=0;if(valid){cap=maxInstances;scans=maxScans;bytesCount=32+cap*32;}
-    return new PixelInstanceBuilder{Valid:valid,Cap:cap,ScanCap:scans,Stage:Bytes.New(bytesCount),Active:Bytes.New(bytesCount),
+    return new PixelInstanceBuilder{Valid:valid,Cap:cap,ScanCap:scans,ScratchOnly:scratch,CallCap:cap,CallScanCap:scans,ScratchUses:0,Stage:Bytes.New(bytesCount),Active:Bytes.New(bytesCount),
         Pending:false,W:0,H:0,Generation:0,Count:0,Runs:0,LastBlend:-1,Scans:0,PublishedGeneration:0,PublishedCount:0,PublishedRuns:0,PublishedScans:0};
 }

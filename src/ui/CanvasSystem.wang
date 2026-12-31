@@ -154,15 +154,43 @@ pub class CanvasTexturePacket {Ok:bool;Frame:int64;Quads:int32;Particles:int32;S
 fn BadTexturePacket()->CanvasTexturePacket{
     return new CanvasTexturePacket{Ok:false,Frame:0,Quads:0,Particles:0,Solids:0,Images:0,Runs:0,Scans:0,Data:Bytes.New(0)};
 }
+// Explicit scratch-only owner. No external packet or Canvas authority is
+// retained. The physical BPI buffers are private and reused synchronously.
+pub class CanvasPixelWorkspace{
+    private Valid:bool;private Cap:int32;private ScanCap:int64;private Busy:bool;
+    private Builder:CanvasSystemPixelInstances.PixelInstanceBuilder;
+    private Attempts:int64;private Successes:int64;
+    pub fn Ready()->bool{return self.Valid&&!self.Busy;}
+    pub fn BufferPairs()->int32{if(self.Valid){return 1;}return 0;}
+    pub fn Begins()->int64{return self.Builder.ScratchBegins();}
+    pub fn PrepareAttempts()->int64{return self.Attempts;}
+    pub fn PreparedFrames()->int64{return self.Successes;}
+    pub fn Prepare(sys:CanvasSystem,frame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
+        if(!self.Ready()||maxQuads<0||maxQuads>self.Cap||maxScans<0||maxScans>self.ScanCap){return BadTexturePacket();}
+        self.Busy=true;if(self.Attempts<9223372036854775807){self.Attempts+=1;}
+        const result=sys.PrepareScaledScratch(frame,maxQuads,maxScans,self.Builder);
+        // Even failed admission cannot leave pending scratch or busy ownership.
+        if(self.Builder.IsPending()){self.Builder.Abort();}
+        self.Busy=false;
+        if(result.Ok&&self.Successes<9223372036854775807){self.Successes+=1;}
+        return result;
+    }
+}
+pub fn CanvasPixelWorkspaceNew(maxQuads:int32,maxScans:int64)->CanvasPixelWorkspace{
+    const valid=maxQuads>=0&&maxQuads<=1024&&maxScans>=0&&maxScans<=8192;
+    var cap:int32= -1;var scans:int64= -1;if(valid){cap=maxQuads;scans=maxScans;}
+    return new CanvasPixelWorkspace{Valid:valid,Cap:cap,ScanCap:scans,Busy:false,Builder:CanvasSystemPixelInstances.NewPixelInstanceScratch(cap,scans),Attempts:0,Successes:0};
+}
 pub class CanvasSystem {
     private pixel_only:bool;private pixel_bounded:bool;private pixel_textured:bool;private pixel_scaled:bool;
-    private pixel_scans:int64;private pixel_records:int32;
+    private pixel_scans:int64;private pixel_records:int32;private pixel_fresh_pairs:int64;
     pub fn PixelQuadsOnly()->bool{return self.pixel_only;}
     fn PixelQuadCap()->int32{if(self.pixel_bounded){return 1024;}return 64;}
     fn PixelScanCap()->int64{if(self.pixel_bounded){return 8192;}return 512;}
     fn PixelDimensionCap()->int64{if(self.pixel_bounded){return 4096;}return 64;}
     pub fn PixelScannedSlots()->int64{return self.pixel_scans;}
     pub fn PixelEmittedRecords()->int32{return self.pixel_records;}
+    pub fn PixelFreshBufferPairs()->int64{return self.pixel_fresh_pairs;}
     pointerIds:List<int64>; pointerRects:List<CanvasSystemMath.Rect>;
     pressed_id:int64; focus_id:int64;input_root:int64;
     panels:List<CanvasSystemFeedback.Panel>;panelOrder:List<int32>;capturedPanel:int32;
@@ -795,49 +823,66 @@ pub class CanvasSystem {
     // Existing BPI1 producer is the geometry/color authority: one slot scan.
     // Structural/layout admission and all bounded record/range checks happen
     // before any Batch retaining/writes; no external packet is accepted.
-    fn AdmitPixelQuads(maxQuads:int32,maxScans:int64,textured:bool)->PixelAdmission{
+    fn PreflightPixelLayout(textured:bool)->bool{
         const layers=self.canvases.Len();
         if(layers<1||layers>4||(!self.pixel_bounded&&layers!=1)||self.elements.Len()>128||self.siblings.Len()!=self.elements.Len()||
            self.effects.Len()>64||self.panels.Len()!=0||self.focus_id!= -1||self.pressed_id!= -1||
-           self.capturedPanel!= -1||self.models.Len()!=0||(!textured&&self.pictures.Len()!=0)||self.pictures.Len()>4||self.bars.Len()!=0){return BadPixelAdmission();}
+           self.capturedPanel!= -1||self.models.Len()!=0||(!textured&&self.pictures.Len()!=0)||self.pictures.Len()>4||self.bars.Len()!=0){return false;}
         const layer=self.canvases.Get(0);
-        if(layer.w<1||layer.w>self.PixelDimensionCap()||layer.h<1||layer.h>self.PixelDimensionCap()){return BadPixelAdmission();}
+        if(layer.w<1||layer.w>self.PixelDimensionCap()||layer.h<1||layer.h>self.PixelDimensionCap()){return false;}
         // Existing stable Layout layer order remains the sole sorting authority.
         // All admitted layers share the same target, mode and exact unit transform.
         for i in 0..layers{
             const c=self.canvases.Get(i);
             if(c.id!=i||!c.enabled||c.w!=layer.w||c.h!=layer.h||c.mode!=layer.mode||
-               c.scale!=1.0||c.origin_x!=0.0||c.origin_y!=0.0){return BadPixelAdmission();}
+               c.scale!=1.0||c.origin_x!=0.0||c.origin_y!=0.0){return false;}
         }
         const seen=Bytes.New(self.elements.Len());
         var pictureMask:int32=0;var imageCount:int32=0;var imageBytes:int64=0;
         for i in 0..self.elements.Len(){
             const e=self.elements.Get(i);const id=self.siblings.Get(i);
-            if(id<0||id>=self.elements.Len()||seen[id as int32]!=0){return BadPixelAdmission();}seen[id as int32]=1;
+            if(id<0||id>=self.elements.Len()||seen[id as int32]!=0){return false;}seen[id as int32]=1;
             if(e.id!=i||e.canvas_id<0||e.canvas_id>=layers||e.parent_id< -1||e.parent_id>=i||e.panel>=0||e.bar>=0||e.modelIndex>=0||
                (e.kind!="group"&&e.kind!="button"&&e.kind!="panel"&&e.kind!="particles"&&!(textured&&e.kind=="image"))||
-               (e.kind=="particles")!=(e.effect>=0)||e.color<0||e.color>16777215){return BadPixelAdmission();}
-            if(e.parent_id>=0&&self.elements.Get(e.parent_id as int32).canvas_id!=e.canvas_id){return BadPixelAdmission();}
+               (e.kind=="particles")!=(e.effect>=0)||e.color<0||e.color>16777215){return false;}
+            if(e.parent_id>=0&&self.elements.Get(e.parent_id as int32).canvas_id!=e.canvas_id){return false;}
             if(e.kind=="image"){
-                if(!textured||e.color!=16777215||e.imageIndex<0||e.imageIndex>=self.pictures.Len()){return BadPixelAdmission();}
+                if(!textured||e.color!=16777215||e.imageIndex<0||e.imageIndex>=self.pictures.Len()){return false;}
                 var flag:int32=1;for k in 0..e.imageIndex{flag*=2;}
-                if((pictureMask/flag)%2!=0){return BadPixelAdmission();}
+                if((pictureMask/flag)%2!=0){return false;}
                 pictureMask+=flag;imageCount+=1;
                 const pic=self.pictures.Get(e.imageIndex).owner.Get();
-                if(pic.w<1||pic.w>64||pic.h<1||pic.h>64||pic.rgba.Len()!=pic.w*pic.h*4){return BadPixelAdmission();}
-                imageBytes+=pic.rgba.Len() as int64;if(imageBytes>65536){return BadPixelAdmission();}
-            }else if(e.imageIndex>=0){return BadPixelAdmission();}
+                if(pic.w<1||pic.w>64||pic.h<1||pic.h>64||pic.rgba.Len()!=pic.w*pic.h*4){return false;}
+                imageBytes+=pic.rgba.Len() as int64;if(imageBytes>65536){return false;}
+            }else if(e.imageIndex>=0){return false;}
             const t=e.rt;
             if(!PixelUnit(t.anchor_min.x)||!PixelUnit(t.anchor_min.y)||!PixelUnit(t.anchor_max.x)||!PixelUnit(t.anchor_max.y)||
-               !PixelOffset(t.offset_min.x)||!PixelOffset(t.offset_min.y)||!PixelOffset(t.offset_max.x)||!PixelOffset(t.offset_max.y)||!PixelOffset(t.z)){return BadPixelAdmission();}
-            if(e.effect>=0&&(e.effect>=self.effects.Len()||self.effects.Get(e.effect).node!=e.id)){return BadPixelAdmission();}
+               !PixelOffset(t.offset_min.x)||!PixelOffset(t.offset_min.y)||!PixelOffset(t.offset_max.x)||!PixelOffset(t.offset_max.y)||!PixelOffset(t.z)){return false;}
+            if(e.effect>=0&&(e.effect>=self.effects.Len()||self.effects.Get(e.effect).node!=e.id)){return false;}
         }
-        if(imageCount!=self.pictures.Len()){return BadPixelAdmission();}
-        self.Layout();if(self.order.Len()!=self.elements.Len()){return BadPixelAdmission();}
+        if(imageCount!=self.pictures.Len()){return false;}
+        self.Layout();if(self.order.Len()!=self.elements.Len()){return false;}
+        return true;
+    }
+    fn AdmitPixelQuads(maxQuads:int32,maxScans:int64,textured:bool)->PixelAdmission{
+        if(!self.PreflightPixelLayout(textured)){return BadPixelAdmission();}
         const instances=CanvasSystemPixelInstances.NewPixelInstanceBuilder(maxQuads,maxScans);
+        if(self.pixel_fresh_pairs<9223372036854775807){self.pixel_fresh_pairs+=1;}
+        const layer=self.canvases.Get(0);
+        if(!instances.Begin(layer.w as int32,layer.h as int32,self.batch.rebuilds+1)){return BadPixelAdmission();}
+        return self.BuildPixelAdmission(instances,maxQuads,maxScans);
+    }
+    fn AdmitPixelScratch(maxQuads:int32,maxScans:int64,instances:CanvasSystemPixelInstances.PixelInstanceBuilder)->PixelAdmission{
+        if(!instances.IsScratch()||!self.PreflightPixelLayout(true)){return BadPixelAdmission();}
+        const layer=self.canvases.Get(0);
+        if(!instances.BeginScratch(layer.w as int32,layer.h as int32,self.batch.rebuilds+1,maxQuads,maxScans)){return BadPixelAdmission();}
+        const result=self.BuildPixelAdmission(instances,maxQuads,maxScans);
+        if(instances.IsPending()){instances.Abort();}
+        return result;
+    }
+    fn BuildPixelAdmission(instances:CanvasSystemPixelInstances.PixelInstanceBuilder,maxQuads:int32,maxScans:int64)->PixelAdmission{
         const ranges=Bytes.New(self.elements.Len()*8);
-        const w=layer.w as int32;const h=layer.h as int32;
-        if(!instances.Begin(w,h,self.batch.rebuilds+1)){return BadPixelAdmission();}
+        const layer=self.canvases.Get(0);const w=layer.w as int32;const h=layer.h as int32;
         var ordinary:int32=0;
         for i in 0..self.order.Len(){
             const e=self.elements.Get(self.order.Get(i) as int32);const r=e.draw_rect;
@@ -1087,6 +1132,17 @@ pub class CanvasSystem {
         if(!self.pixel_scaled){return BadTexturePacket();}
         return self.PrepareTextureProfile(frame,maxQuads,maxScans,true);
     }
+    // Same-module workspace call borrows only the scratch builder for this
+    // synchronous admission. It is neither exposed nor retained by Canvas.
+    fn PrepareScaledScratch(frame:int64,maxQuads:int32,maxScans:int64,instances:CanvasSystemPixelInstances.PixelInstanceBuilder)->CanvasTexturePacket{
+        if(!self.pixel_scaled||!self.pixel_textured||!instances.IsScratch()||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
+        self.paint_dirty=true;
+        const admission=self.AdmitPixelScratch(maxQuads,maxScans,instances);
+        if(!admission.Ok){return BadTexturePacket();}
+        const packet=self.BuildTexturePacket(admission,true);
+        if(!packet.Ok||!self.ReplayAdmittedPixels(admission,true)){return BadTexturePacket();}
+        return packet;
+    }
     fn PrepareTextureProfile(frame:int64,maxQuads:int32,maxScans:int64,scaled:bool)->CanvasTexturePacket{
         if(!self.pixel_textured||self.pixel_scaled!=scaled||!self.PixelReady(frame,maxQuads,maxScans)){return BadTexturePacket();}
         self.paint_dirty=true;
@@ -1237,7 +1293,7 @@ pub fn CanvasNewPixelScaledTextureQuads(w:int64,h:int64)->CanvasSystem{
 }
 fn CanvasNewCore(w:int64,h:int64,scale:float64,sorting_order:int64,mode:string,pixelOnly:bool,pixelBounded:bool,pixelTextured:bool,pixelScaled:bool)->CanvasSystem {
     const sys = new CanvasSystem {
-        pixel_only:pixelOnly,pixel_bounded:pixelBounded,pixel_textured:pixelTextured,pixel_scaled:pixelScaled,pixel_scans:0,pixel_records:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
+        pixel_only:pixelOnly,pixel_bounded:pixelBounded,pixel_textured:pixelTextured,pixel_scaled:pixelScaled,pixel_scans:0,pixel_records:0,pixel_fresh_pairs:0,models:List.New(),pictures:List.New(),renderError:"",paint_dirty:false,bars:List.New(),styles:List.New(),
         cached_elements:0,geometry:CanvasSystemProgressBar.Scratch(),pointerIds:List.New(),pointerRects:List.New(),
         pressed_id: -1,focus_id: -1,input_root: -1,
         panels:List.New(),panelOrder:List.New(),capturedPanel: -1,marks:CanvasSystemFeedback.NewMarks(),
@@ -1413,6 +1469,9 @@ pub fn CanvasPreparePixelTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQ
 }
 pub fn CanvasPreparePixelScaledTexturePacket(sys:CanvasSystem,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
     return sys.PreparePixelScaledTexturePacket(expectedFrame,maxQuads,maxScans);
+}
+pub fn CanvasPreparePixelScaledTexturePacketWithWorkspace(sys:CanvasSystem,workspace:CanvasPixelWorkspace,expectedFrame:int64,maxQuads:int32,maxScans:int64)->CanvasTexturePacket{
+    return workspace.Prepare(sys,expectedFrame,maxQuads,maxScans);
 }
 fn Channel(value:float64)->int64 {
     if(value>=255.0){return 255;}
