@@ -140,3 +140,52 @@ pub fn CurveA(p: ParticlePool.Pool, i: int64) -> float64 {
     const t = p.tnorm.Get(i as int32);
     return p.ca0.Get(i as int32) + (p.ca1.Get(i as int32) - p.ca0.Get(i as int32)) * t;
 }
+
+// Explicit 2D interaction in the caller's pool coordinates. This is separate
+// from SimStep and does not move particles or change the default simulation.
+pub class CircleImpulseReceipt {Ok:bool;Affected:int64;ScannedSlots:int64;}
+fn RefusedCircleImpulse()->CircleImpulseReceipt{return new CircleImpulseReceipt{Ok:false,Affected:0,ScannedSlots:0};}
+fn ImpulseShape(p:ParticlePool.Pool)->bool{
+    if(!p.Ready()||p.capacity<0||p.capacity>131072||p.active<0||p.active>p.capacity){return false;}
+    const n=p.capacity as int32;
+    return p.state.Len()==n&&p.px.Len()==n&&p.py.Len()==n&&p.pz.Len()==n&&p.vx.Len()==n&&p.vy.Len()==n&&p.vz.Len()==n;
+}
+// Same scalar authority for validation and replay. 0 unchanged, 1 changed,
+// -1 invalid. The owner is exclusive/synchronous over both scans.
+fn ImpulseSlot(p:ParticlePool.Pool,slot:int32,cx:float64,cy:float64,radius:float64,strength:float64,apply:bool)->int32{
+    const x=p.px.Get(slot);const y=p.py.Get(slot);const z=p.pz.Get(slot);const vx=p.vx.Get(slot);const vy=p.vy.Get(slot);const vz=p.vz.Get(slot);
+    if(!ParticlePool.IsFiniteBounded(x)||!ParticlePool.IsFiniteBounded(y)||!ParticlePool.IsFiniteBounded(z)||
+       !ParticlePool.IsFiniteBounded(vx)||!ParticlePool.IsFiniteBounded(vy)||!ParticlePool.IsFiniteBounded(vz)){return -1;}
+    const dx=x-cx;const dy=y-cy;const m=Math.Max(Math.Abs(dx),Math.Abs(dy));
+    if(strength==0.0||m==0.0||m>=radius){return 0;}
+    // Scale first: dx*dx+dy*dy can underflow very near the center. The
+    // normalized squared sum is in [1,2], irrespective of coordinate scale.
+    const sx=dx/m;const sy=dy/m;const norm=Math.Sqrt(sx*sx+sy*sy);const distance=m*norm;
+    if(distance>=radius){return 0;}
+    const magnitude=strength*(1.0-distance/radius);
+    const nx=vx+(sx/norm)*magnitude;const ny=vy+(sy/norm)*magnitude;
+    if(!ParticlePool.IsFiniteBounded(nx)||!ParticlePool.IsFiniteBounded(ny)){return -1;}
+    if(nx==vx&&ny==vy){return 0;}
+    if(apply){p.SetMotion(slot,x,y,z,nx,ny,vz);}return 1;
+}
+// Signed strength: positive repels, negative attracts, center/edge are no-op.
+// Validate the whole live set and both logical budgets before stock writes.
+// No concurrent/raw caller mutation is supported during this operation.
+pub fn SimImpulseCircle2D(p:ParticlePool.Pool,centerX:float64,centerY:float64,radius:float64,strength:float64,maxAffected:int64,maxScans:int64)->CircleImpulseReceipt{
+    if(!ImpulseShape(p)||!ParticlePool.IsFiniteBounded(centerX)||!ParticlePool.IsFiniteBounded(centerY)||
+       !ParticlePool.IsBounded(radius,0.000001,1000000000.0)||!ParticlePool.IsFiniteBounded(strength)||
+       maxAffected<0||maxAffected>131072||maxScans<0||maxScans>262144||p.capacity>maxScans){return RefusedCircleImpulse();}
+    var alive:int64=0;var affected:int64=0;const n=p.capacity as int32;
+    for i in 0..n{const slot=i as int32;const state=p.state.Get(slot);
+        if(state==0){continue;}if(state!=1){return RefusedCircleImpulse();}alive+=1;
+        const result=ImpulseSlot(p,slot,centerX,centerY,radius,strength,false);
+        if(result<0){return RefusedCircleImpulse();}if(result>0){if(affected>=maxAffected){return RefusedCircleImpulse();}affected+=1;}
+    }
+    if(alive!=p.active){return RefusedCircleImpulse();}
+    if(affected==0){return new CircleImpulseReceipt{Ok:true,Affected:0,ScannedSlots:p.capacity};}
+    if(p.capacity>maxScans-p.capacity){return RefusedCircleImpulse();}
+    // Every input and proposed velocity is already admitted. Under the
+    // exclusive owner contract each later slot is unchanged from preflight.
+    for i in 0..n{const slot=i as int32;if(p.state.Get(slot)==1){ImpulseSlot(p,slot,centerX,centerY,radius,strength,true);}}
+    return new CircleImpulseReceipt{Ok:true,Affected:affected,ScannedSlots:2*p.capacity};
+}
