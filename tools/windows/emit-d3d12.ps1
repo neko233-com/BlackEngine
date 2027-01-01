@@ -21,6 +21,10 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #pragma comment(lib,"dxgi.lib")
 #pragma comment(lib,"d3d12.lib")
 
+#if defined(BE_MSAA4) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES))
+#error BE_MSAA4 is limited to the 3D Player without post or particles
+#endif
+
 #ifdef BE_PLAYER_HUD
 #include <sstream>
 // The view owns no scene resources. Keep adjacent same-color spans together
@@ -182,7 +186,13 @@ private:
     Ref<ID3D12DescriptorHeap> rtvs, dsv, srvs;
     Ref<ID3D12RootSignature> root;
     Ref<ID3D12PipelineState> pipeline;
-#ifdef BE_POST
+#ifdef BE_MSAA4
+    // A single multisampled scene target is serialized on the direct queue;
+    // resolve into the current single-sample swapchain buffer before HUD.
+    static constexpr UINT viewCount=frames+1;
+    Resource msaaColor;
+    D3D12_CPU_DESCRIPTOR_HANDLE msaaRtv{};
+#elif defined(BE_POST)
     // Like depth, scene color stays on the one direct queue. Its views never
     // change while a submission is in flight, unlike the per-slot asset SRVs.
     static constexpr UINT viewCount=frames+1;
@@ -348,6 +358,21 @@ private:
         p.NumRenderTargets=1;
         p.RTVFormats[0]=display;
         p.SampleDesc.Count=1;
+#ifdef BE_MSAA4
+        D3D12_FEATURE_DATA_FORMAT_SUPPORT colorFormat{display};
+        check(device->CheckFeatureSupport(D3D12_FEATURE_FORMAT_SUPPORT,&colorFormat,sizeof(colorFormat)),"query MSAA resolve support");
+        if (!(colorFormat.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RENDERTARGET) ||
+            !(colorFormat.Support1 & D3D12_FORMAT_SUPPORT1_MULTISAMPLE_RESOLVE))
+            throw std::runtime_error("Direct3D 12 MSAA rendering or resolve is unsupported for the scene color format");
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS colorQuality{display,4,D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE,0};
+        D3D12_FEATURE_DATA_MULTISAMPLE_QUALITY_LEVELS depthQuality{depthFormat,4,D3D12_MULTISAMPLE_QUALITY_LEVELS_FLAG_NONE,0};
+        check(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,&colorQuality,sizeof(colorQuality)),"query MSAA color support");
+        check(device->CheckFeatureSupport(D3D12_FEATURE_MULTISAMPLE_QUALITY_LEVELS,&depthQuality,sizeof(depthQuality)),"query MSAA depth support");
+        if (!colorQuality.NumQualityLevels || !depthQuality.NumQualityLevels)
+            throw std::runtime_error("Direct3D 12 4x MSAA is unsupported for the scene color or depth format");
+        p.SampleDesc.Count=4;
+        p.RasterizerState.MultisampleEnable=TRUE;
+#endif
         p.SampleMask=UINT_MAX;
         p.PrimitiveTopologyType=D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE;
         p.RasterizerState.FillMode=D3D12_FILL_MODE_SOLID;
@@ -643,6 +668,9 @@ private:
 #ifdef BE_POST
             sceneColor.Reset();
 #endif
+#ifdef BE_MSAA4
+            msaaColor.Reset();
+#endif
             z.Reset();
             readback.Reset();
             check(swap->ResizeBuffers(frames,w,h,display,0),"ResizeBuffers");
@@ -666,6 +694,19 @@ private:
             check(swap->GetBuffer(i,IID_PPV_ARGS(&slot.target)),"GetBuffer");
             device->CreateRenderTargetView(slot.target.Get(),nullptr,slot.rtv);
         }
+#ifdef BE_MSAA4
+        auto ms=textureDesc(w,h,1,display);
+        ms.SampleDesc.Count=4;
+        ms.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
+        D3D12_CLEAR_VALUE msClear{};
+        msClear.Format=display;
+        std::memcpy(msClear.Color,sceneClear,sizeof(sceneClear));
+        msaaColor=allocate(ms,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,&msClear);
+        D3D12_RENDER_TARGET_VIEW_DESC msView{};
+        msView.Format=display;
+        msView.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2DMS;
+        device->CreateRenderTargetView(msaaColor.Get(),&msView,msaaRtv);
+#endif
 #ifdef BE_POST
         auto color=textureDesc(w,h,1,display);
         color.Flags=D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
@@ -678,12 +719,22 @@ private:
 #endif
 #ifndef BE_PROJECT_SPRITES
         auto d=textureDesc(w,h,1,depthFormat);
+#ifdef BE_MSAA4
+        d.SampleDesc.Count=4;
+#endif
         d.Flags=D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL;
         D3D12_CLEAR_VALUE clear{};
         clear.Format=depthFormat;
         clear.DepthStencil.Depth=1.0f;
         z=allocate(d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear);
+#ifdef BE_MSAA4
+        D3D12_DEPTH_STENCIL_VIEW_DESC msDepth{};
+        msDepth.Format=depthFormat;
+        msDepth.ViewDimension=D3D12_DSV_DIMENSION_TEXTURE2DMS;
+        device->CreateDepthStencilView(z.Get(),&msDepth,dsv->GetCPUDescriptorHandleForHeapStart());
+#else
         device->CreateDepthStencilView(z.Get(),nullptr,dsv->GetCPUDescriptorHandleForHeapStart());
+#endif
 #endif
         width=w; height=h;
         pendingSize=true;
@@ -751,6 +802,9 @@ public:
             slot.stream=buffer(streamBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
             slot.mapped=mapWrite(slot.stream.Get());
         }
+#ifdef BE_MSAA4
+        msaaRtv=rt;
+#endif
 #ifdef BE_POST
         sceneRtv=rt; sceneSrv=cpu; sceneGpuSrv=gpu;
 #endif
@@ -897,6 +951,9 @@ public:
         auto target=slot.target.Get();
         transition(list,target,D3D12_RESOURCE_STATE_PRESENT,D3D12_RESOURCE_STATE_RENDER_TARGET);
         auto color=slot.rtv;
+#ifdef BE_MSAA4
+        color=msaaRtv;
+#endif
 #ifdef BE_POST
 #ifdef BE_PROFILE_IDS
         const bool postPass=!perf || perf->drawPost();
@@ -983,6 +1040,13 @@ public:
             list->DrawInstanced(3,1,0,0);
             transition(list,sceneColor.Get(),D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
         }
+#endif
+#ifdef BE_MSAA4
+        transition(list,msaaColor.Get(),D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_SOURCE);
+        transition(list,target,D3D12_RESOURCE_STATE_RENDER_TARGET,D3D12_RESOURCE_STATE_RESOLVE_DEST);
+        list->ResolveSubresource(target,0,msaaColor.Get(),0,display);
+        transition(list,target,D3D12_RESOURCE_STATE_RESOLVE_DEST,D3D12_RESOURCE_STATE_RENDER_TARGET);
+        transition(list,msaaColor.Get(),D3D12_RESOURCE_STATE_RESOLVE_SOURCE,D3D12_RESOURCE_STATE_RENDER_TARGET);
 #endif
 #ifdef BE_PROFILE_IDS
         if (timestamps) {
