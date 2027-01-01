@@ -158,3 +158,24 @@ palette and malformed input refusal. WBC had zero executed cases and three
 unsupported (E_WBC_INCOMPLETE through DecodeAccessor/ReadF32); no fallback.
 No full historical suite, installed package, actual vbuilder morph admission,
 GPU/renderer or other-platform claim in this stage.
+
+
+### Typed rest pose
+
+`SkinPose.TryNewMorphRestPose(asset)` builds the palette with the existing
+checked rest-pose factory, including node hierarchy and inverse binds.
+`PositionMorphAsset.CopyRestRig()` returns only detached rest skeleton
+metadata, with no geometry, deltas, textures or animation tracks. The
+internal skeleton-only Asset is not returned and is not renderable.
+The opaque rest-pose result owns a checked palette; its `Coordinate`
+requires the morph asset, vertex, axis and explicit finite weight.
+Changing a detached rig descriptor does not mutate the source or other poses.
+
+Official Mac ARM64 Wang 1.0.11 CWANG=0: strict ownership 9 modules / 290
+functions / 65 structs. The new selected rest-pose case passed Source 1/1
+and native 1/1, with a nonidentity world transform and inverse-bind
+oracle, detached metadata, independent poses, foreign and invalid
+refusals. The preceding three PositionMorph cases were not rerun.
+WBC retains the previous accessor graph limitation and was not rerun.
+No animated pose, animated morph weights, renderer/GPU, installed package
+or other-platform claim.
