@@ -11,10 +11,17 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 class BePresentation {
     struct Saved {
         unsigned handle=0,w=0,h=0,layers=0;
+#ifdef BE_STATIC_TWO_TEXTURES
+        unsigned w1=0,h1=0;
+        std::vector<BYTE> pixels1;
+#endif
         bool bc7=false;
         std::vector<float> vertices;
         std::vector<BYTE> pixels;
         unsigned upload(BeD3D12& gpu) const {
+#ifdef BE_STATIC_TWO_TEXTURES
+            if (!pixels1.empty()) return gpu.textureSet(w,h,pixels.data(),w1,h1,pixels1.data());
+#endif
             return layers ? gpu.texture(w,h,layers,pixels.data(),bc7)
                           : gpu.mesh(vertices.data(),vertices.size()*sizeof(float));
         }
@@ -130,6 +137,17 @@ public:
         item.pixels.assign(pixels,pixels+layers*(bc7 ? ((w+3)/4)*((h+3)/4)*16 : w*h*4));
         return save(std::move(item));
     } catch (const std::bad_alloc&) { return 0; }
+#ifdef BE_STATIC_TWO_TEXTURES
+    unsigned textureSet(unsigned w0,unsigned h0,const BYTE* p0,unsigned w1,unsigned h1,const BYTE* p1) try {
+        if (!BeD3D12::validTexture(w0,h0,1,p0,true) || !BeD3D12::validTexture(w1,h1,1,p1,true) ||
+            uint64_t(w0)*h0+uint64_t(w1)*h1>12582912ull) return 0;
+        Saved item;
+        item.w=w0; item.h=h0; item.w1=w1; item.h1=h1; item.layers=2;
+        item.pixels.assign(p0,p0+size_t(w0)*h0*4);
+        item.pixels1.assign(p1,p1+size_t(w1)*h1*4);
+        return save(std::move(item));
+    } catch (const std::bad_alloc&) { return 0; }
+#endif
     unsigned mesh(const float* data,size_t bytes) try {
         if (!BeD3D12::validMesh(data,bytes)) return 0;
         Saved item;

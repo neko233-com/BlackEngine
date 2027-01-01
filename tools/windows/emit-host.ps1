@@ -16,7 +16,11 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #pragma comment(lib, "bcrypt.lib")
 #include <memory>
 #ifdef BE_D3D12
+#ifdef BE_STATIC_TWO_TEXTURES
+static constexpr auto beArrayType = "D3D12_TWO_TEXTURE2D";
+#else
 static constexpr auto beArrayType = "D3D12_TEXTURE2DARRAY";
+#endif
 #else
 using BePresentation = BeWGL;
 static constexpr auto beArrayType = "GL_TEXTURE_2D_ARRAY";
@@ -211,7 +215,25 @@ struct TextureView {
     DWORD w{}, h{}, layers{};
     const BYTE* pixels = nullptr;
     bool bc7=false;
+#ifdef BE_STATIC_TWO_TEXTURES
+    DWORD w1{}, h1{};
+    const BYTE* pixels1 = nullptr;
+#endif
     bool decode(const BYTE* source,DWORD size,bool embedded=false) {
+#ifdef BE_STATIC_TWO_TEXTURES
+        // This experimental format is accepted only as the compiled-in RCDATA;
+        // updates remain rejected by the unchanged signed-update format path.
+        if (!embedded || !source || size<40 || size>50331680u || std::memcmp(source,"BTS1",4) || u32le(source+4)!=2) return false;
+        w=u32le(source+8); h=u32le(source+12); DWORD n0=u32le(source+16);
+        if (!w || !h || w>4096 || h>4096 || uint64_t(w)*h>8388608ull || n0!=uint64_t(w)*h*4) return false;
+        uint64_t at=20ull+n0;
+        if (at+12>size) return false;
+        w1=u32le(source+at); h1=u32le(source+at+4); DWORD n1=u32le(source+at+8);
+        if (!w1 || !h1 || w1>4096 || h1>4096 || uint64_t(w1)*h1>8388608ull ||
+            uint64_t(w)*h+uint64_t(w1)*h1>12582912ull || n1!=uint64_t(w1)*h1*4 || at+12ull+n1!=size) return false;
+        pixels=source+20; pixels1=source+at+12; layers=2; bc7=false;
+        return true;
+#else
         if (size<16 || size>16777228) return false;
         bc7=embedded && !std::memcmp(source,"BTB7",4);
         if (!std::memcmp(source,"BTX1",4)) {
@@ -231,9 +253,16 @@ struct TextureView {
 #endif
         pixels = source+12;
         return true;
+#endif
     }
 
-    unsigned prepare(BePresentation& gpu) const { return gpu.texture(w,h,layers,pixels,bc7); }
+    unsigned prepare(BePresentation& gpu) const {
+#ifdef BE_STATIC_TWO_TEXTURES
+        return gpu.textureSet(w,h,pixels,w1,h1,pixels1);
+#else
+        return gpu.texture(w,h,layers,pixels,bc7);
+#endif
+    }
 };
 
 struct DetailMap {
@@ -259,7 +288,11 @@ struct DetailMap {
         static const BYTE white[] = {'B','T','X','1',1,0,0,0,1,0,0,0,255,255,255,255};
         const BYTE* source = embedded ? embedded : white;
         if (!file) size = embedded ? embeddedSize : sizeof(white);
-        if (size<16 || size>16777228) return false;
+        DWORD maxBytes=16777228;
+#ifdef BE_STATIC_TWO_TEXTURES
+        if (!file) maxBytes=50331680;
+#endif
+        if (size<16 || size>maxBytes) return false;
         std::vector<BYTE> bytes(file ? size : 0);
         DWORD n;
         if (file && (!ReadFile(file,bytes.data(),size,&n,nullptr) || n!=size)) return false;

@@ -24,6 +24,9 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #if defined(BE_MSAA4) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES))
 #error BE_MSAA4 is limited to the 3D Player without post or particles
 #endif
+#if defined(BE_STATIC_TWO_TEXTURES) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES) || defined(BE_PRESENTATION) || defined(BE_MSAA4) || defined(BE_ADAPTIVE_DISPLAY))
+#error BE_STATIC_TWO_TEXTURES requires a static 3D Player without post, particles or presentation
+#endif
 
 #ifdef BE_PLAYER_HUD
 #include <sstream>
@@ -176,6 +179,9 @@ private:
         D3D12_GPU_DESCRIPTOR_HANDLE gpuSrv{};
         // The game may retire an asset before this back buffer completes.
         Resource textureRef;
+#ifdef BE_STATIC_TWO_TEXTURES
+        Resource textureRefSecond;
+#endif
         std::vector<Resource> pageRefs;
     } slots[frames];
     Commands transfer;
@@ -216,7 +222,11 @@ private:
     std::vector<BYTE> captionPixels;
     bool captionDirty=false;
 #else
+#ifdef BE_STATIC_TWO_TEXTURES
+    static constexpr UINT shaderViewCount=frames*2;
+#else
     static constexpr UINT shaderViewCount=viewCount;
+#endif
 #endif
     Ref<IDXGISwapChain3> swap;
     UINT width{}, height{};
@@ -231,6 +241,9 @@ private:
         UINT bytes{}, layers{};
         std::vector<float> source;
         std::vector<Page> pages;
+#ifdef BE_STATIC_TWO_TEXTURES
+        Resource extraGpu;
+#endif
     };
     std::map<unsigned,Asset> assets;
     unsigned serial{};
@@ -334,6 +347,9 @@ private:
     }
     void createPipeline() {
         D3D12_DESCRIPTOR_RANGE table{D3D12_DESCRIPTOR_RANGE_TYPE_SRV,1,0,0,0};
+#ifdef BE_STATIC_TWO_TEXTURES
+        table.NumDescriptors=2;
+#endif
         D3D12_ROOT_PARAMETER params[2]{};
         params[0].ParameterType=D3D12_ROOT_PARAMETER_TYPE_CBV;
         params[0].ShaderVisibility=D3D12_SHADER_VISIBILITY_ALL;
@@ -788,7 +804,7 @@ public:
 #ifdef BE_PRESENTATION
         srvs=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,shaderViewCount,true);
 #else
-        srvs=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,viewCount,true);
+        srvs=heap(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,shaderViewCount,true);
 #endif
         auto rt=rtvs->GetCPUDescriptorHandleForHeapStart();
         auto cpu=srvs->GetCPUDescriptorHandleForHeapStart();
@@ -799,6 +815,9 @@ public:
             createCommands(slot.cmd);
             slot.rtv=rt; slot.srv=cpu; slot.gpuSrv=gpu;
             rt.ptr+=rtStep; cpu.ptr+=srvStep; gpu.ptr+=srvStep;
+#ifdef BE_STATIC_TWO_TEXTURES
+            cpu.ptr+=srvStep; gpu.ptr+=srvStep;
+#endif
             slot.stream=buffer(streamBytes,D3D12_HEAP_TYPE_UPLOAD,D3D12_RESOURCE_STATE_GENERIC_READ);
             slot.mapped=mapWrite(slot.stream.Get());
         }
@@ -823,14 +842,21 @@ public:
     }
     void drop(unsigned id) { if (id) assets.erase(id); }
 
-    static bool validTexture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels) {
-        return pixels && w && h && layers && w<=2048 && h<=2048 && layers<=64 && w*h<=4194304/layers;
+    static bool validTexture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool wide=false) {
+#ifdef BE_STATIC_TWO_TEXTURES
+        if (wide && layers!=1) return false;
+#else
+        if (wide) return false;
+#endif
+        const unsigned axis=wide ? 4096u : 2048u;
+        const unsigned pixelMax=wide ? 8388608u : 4194304u;
+        return pixels && w && h && layers && w<=axis && h<=axis && layers<=64 && w*h<=pixelMax/layers;
     }
     static bool validMesh(const float* data,size_t bytes) {
         return data && bytes && bytes%132==0 && bytes<=1048576*132;
     }
-    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false) try {
-        if (!validTexture(w,h,layers,pixels)) return 0;
+    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false,bool wide=false) try {
+        if ((wide && bc7) || !validTexture(w,h,layers,pixels,wide)) return 0;
         auto desc=textureDesc(w,h,layers,bc7 ? DXGI_FORMAT_BC7_UNORM : rgba);
         const UINT rows=bc7 ? (h+3)/4 : h;
         const UINT rowBytes=bc7 ? ((w+3)/4)*16 : w*4;
@@ -864,6 +890,23 @@ public:
         wait(transfer.ticket);
         return publish({std::move(tex),0,layers,{},{}});
     } catch (const std::bad_alloc&) { return 0; }
+
+#ifdef BE_STATIC_TWO_TEXTURES
+    unsigned textureSet(unsigned w0,unsigned h0,const BYTE* p0,unsigned w1,unsigned h1,const BYTE* p1) {
+        if (!validTexture(w0,h0,1,p0,true) || !validTexture(w1,h1,1,p1,true) ||
+            uint64_t(w0)*h0+uint64_t(w1)*h1>12582912ull) return 0;
+        const auto a=texture(w0,h0,1,p0,false,true);
+        if (!a) return 0;
+        const auto b=texture(w1,h1,1,p1,false,true);
+        if (!b) { drop(a); return 0; }
+        auto first=assets.find(a), second=assets.find(b);
+        if (first==assets.end() || second==assets.end()) { drop(a); drop(b); return 0; }
+        first->second.extraGpu=second->second.gpu;
+        first->second.layers=2;
+        assets.erase(second);
+        return a;
+    }
+#endif
 
     unsigned mesh(const float* data,size_t bytes) try {
         if (!validMesh(data,bytes)) return 0;
@@ -926,6 +969,22 @@ public:
 #endif
         // A frame owns its descriptors and mapped slice until the fence retires.
         const auto& tex=textureIt->second;
+#ifdef BE_STATIC_TWO_TEXTURES
+        if (!tex.gpu || !tex.extraGpu || tex.layers!=2)
+            throw std::runtime_error("Static two-layer texture unavailable");
+        if (slot.textureRef.Get()!=tex.gpu.Get() || slot.textureRefSecond.Get()!=tex.extraGpu.Get()) {
+            slot.textureRef=tex.gpu; slot.textureRefSecond=tex.extraGpu;
+            D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
+            srv.Format=tex.gpu->GetDesc().Format;
+            srv.ViewDimension=D3D12_SRV_DIMENSION_TEXTURE2D;
+            srv.Shader4ComponentMapping=D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+            srv.Texture2D.MipLevels=1;
+            device->CreateShaderResourceView(slot.textureRef.Get(),&srv,slot.srv);
+            auto next=slot.srv;
+            next.ptr+=device->GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+            device->CreateShaderResourceView(slot.textureRefSecond.Get(),&srv,next);
+        }
+#else
         if (slot.textureRef.Get()!=tex.gpu.Get()) {
             slot.textureRef=tex.gpu;
             D3D12_SHADER_RESOURCE_VIEW_DESC srv{};
@@ -936,6 +995,7 @@ public:
             srv.Texture2DArray.ArraySize=tex.layers;
             device->CreateShaderResourceView(slot.textureRef.Get(),&srv,slot.srv);
         }
+#endif
         std::memcpy(slot.mapped,constants96,96*sizeof(float));
         std::memcpy(slot.mapped+96*sizeof(float),&indirect,sizeof(float));
         ID3D12DescriptorHeap* heaps[]={srvs.Get()};

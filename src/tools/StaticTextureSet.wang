@@ -1,0 +1,77 @@
+// Experimental static-only two-layer texture wire format.  This module does
+// not change the signed BTX1/BTX2 formats or enable any update path.
+// BTS1: magic, count=2, followed by (u32 w, u32 h, u32 byteCount, RGBA8)*2.
+import Binary;
+@Version("1")
+
+const MAX_AXIS: int64 = 4096;
+const MAX_LAYER_PIXELS: int64 = 8388608;
+const MAX_TOTAL_PIXELS: int64 = 12582912;
+const MAX_BYTES: int64 = 50331680;
+
+pub class Inspection {
+    ok: bool;
+    error: string;
+    width0: int64;
+    height0: int64;
+    offset0: int64;
+    width1: int64;
+    height1: int64;
+    offset1: int64;
+}
+
+pub class Encoded {
+    ok: bool;
+    error: string;
+    data: bytes;
+}
+
+fn Bad(reason: string) -> Inspection {
+    return new Inspection { ok:false, error:reason, width0:0, height0:0, offset0:0, width1:0, height1:0, offset1:0 };
+}
+
+fn ValidExtent(w: int64, h: int64) -> bool {
+    return w>=1 && h>=1 && w<=MAX_AXIS && h<=MAX_AXIS && w*h<=MAX_LAYER_PIXELS;
+}
+
+// Inspect without allocating a second copy. Values read from the source are
+// widened before multiplication; all offsets are checked before narrowing.
+pub fn Inspect(data: bytes) -> Inspection {
+    if (data.Len()<40 || data.Len()>MAX_BYTES) { return Bad("size"); }
+    if (Binary.read_be(data,0,4)!=0x42545331 || Binary.read_le(data,4,4)!=2) { return Bad("header"); }
+    const w0=Binary.read_le(data,8,4); const h0=Binary.read_le(data,12,4);
+    const n0=Binary.read_le(data,16,4);
+    if (!ValidExtent(w0,h0) || n0!=w0*h0*4) { return Bad("layer 0 extent"); }
+    const next=20+n0;
+    if (next>data.Len()-12) { return Bad("truncated layer 0"); }
+    const p=next as int32;
+    const w1=Binary.read_le(data,p,4); const h1=Binary.read_le(data,p+4,4);
+    const n1=Binary.read_le(data,p+8,4);
+    if (!ValidExtent(w1,h1) || n1!=w1*h1*4 || w0*h0+w1*h1>MAX_TOTAL_PIXELS) { return Bad("layer 1 extent or total budget"); }
+    if (next+12+n1!=data.Len()) { return Bad("layer 1 size or trailing data"); }
+    return new Inspection { ok:true, error:"", width0:w0, height0:h0, offset0:20, width1:w1, height1:h1, offset1:next+12 };
+}
+
+fn Fail(reason: string) -> Encoded { return new Encoded { ok:false, error:reason, data:Bytes.New(0) }; }
+
+// Input bytes are existing BTX1 RGBA snapshots, such as the output of the
+// separate opt-in PNG decoder. Layer order and every RGBA byte are preserved.
+pub fn Pack(a: bytes, b: bytes) -> Encoded {
+    if (a.Len()<16 || b.Len()<16 || Binary.read_be(a,0,4)!=0x42545831 || Binary.read_be(b,0,4)!=0x42545831) { return Fail("expected two BTX1 snapshots"); }
+    const aw=Binary.read_le(a,4,4); const ah=Binary.read_le(a,8,4);
+    const bw=Binary.read_le(b,4,4); const bh=Binary.read_le(b,8,4);
+    if (!ValidExtent(aw,ah) || !ValidExtent(bw,bh) || aw*ah+bw*bh>MAX_TOTAL_PIXELS) { return Fail("extent or total budget"); }
+    const an=aw*ah*4; const bn=bw*bh*4;
+    if (a.Len()!=12+an || b.Len()!=12+bn) { return Fail("snapshot size"); }
+    const outputSize=32+an+bn;
+    if (outputSize>MAX_BYTES) { return Fail("size"); }
+    const out=Bytes.New(outputSize as int32);
+    Binary.write_be(out,0,4,0x42545331); Binary.write_le(out,4,4,2);
+    Binary.write_le(out,8,4,aw); Binary.write_le(out,12,4,ah); Binary.write_le(out,16,4,an);
+    if (!Binary.copy(out,20,a,12,an as int32)) { return Fail("first copy"); }
+    const pos=(20+an) as int32;
+    Binary.write_le(out,pos,4,bw); Binary.write_le(out,pos+4,4,bh); Binary.write_le(out,pos+8,4,bn);
+    if (!Binary.copy(out,pos+12,b,12,bn as int32)) { return Fail("second copy"); }
+    if (!Inspect(out).ok) { return Fail("internal check"); }
+    return new Encoded { ok:true, error:"", data:out };
+}

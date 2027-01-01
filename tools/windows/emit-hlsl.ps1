@@ -1,8 +1,9 @@
 # Compile only the selected shader variant in the private packaging directory.
 # Keep the GPU ABI and math in sync with ../android/shaders/{player,sprite}.
-param([Parameter(Mandatory)][string]$Directory,[Parameter(Mandatory)][string]$Fxc,[switch]$Sprites,[switch]$Particles,[switch]$Post)
+param([Parameter(Mandatory)][string]$Directory,[Parameter(Mandatory)][string]$Fxc,[switch]$Sprites,[switch]$Particles,[switch]$Post,[switch]$StaticTwoTextures)
 $ErrorActionPreference = 'Stop'
 if (!(Test-Path -LiteralPath $Fxc -PathType Leaf)) { throw 'D3D12 packaging requires Windows SDK x64 fxc.exe' }
+if ($StaticTwoTextures -and ($Sprites -or $Particles -or $Post)) { throw 'StaticTwoTextures requires the plain 3D shader' }
 
 $common = @'
 // 25 x float4 (400 bytes) at b0. Round to 512 bytes for a 256-byte CBV unit.
@@ -127,6 +128,25 @@ float4 PSMain(MeshPixel i) : SV_Target {
     return float4(lit,1.0);
 }
 '@
+}
+if ($StaticTwoTextures) {
+    $common=$common.Replace('Texture2DArray<float4> detailMap : register(t0);',"Texture2D<float4> detail0 : register(t0);`nTexture2D<float4> detail1 : register(t1);")
+    $old=@'
+    uint w, h, layers;
+    detailMap.GetDimensions(w, h, layers);
+    if (i.detailLayer > 0 && (uint)i.detailLayer <= layers) {
+        float4 texel = detailMap.SampleLevel(linearRepeat, float3(i.detailUV, i.detailLayer - 1), 0.0);
+        lit *= lerp(float3(1,1,1), texel.rgb, texel.a);
+    }
+'@
+    $new=@'
+    if (i.detailLayer == 1 || i.detailLayer == 2) {
+        float4 texel = i.detailLayer == 1 ? detail0.SampleLevel(linearRepeat, i.detailUV, 0.0) : detail1.SampleLevel(linearRepeat, i.detailUV, 0.0);
+        lit *= lerp(float3(1,1,1), texel.rgb, texel.a);
+    }
+'@
+    if (!$shader.Contains($old)) { throw 'Unexpected stock mesh shader' }
+    $shader=$shader.Replace($old,$new)
 }
 function Compile-Stage([string]$source,[string]$stage,[string]$name) {
     $output=Join-Path $Directory "$name.cso"
