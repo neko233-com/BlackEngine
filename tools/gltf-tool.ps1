@@ -11,7 +11,8 @@ function Get-GltfInspectTool([switch]$Mmd) {
         return $app.path
     }
     $binDir = [IO.Path]::Combine($engine, 'build', ($kind.ToLowerInvariant() + '-inspect'))
-    $built = Invoke-BeBuildBin -Wang (Get-Wang) -Entry (Join-Path $engine "src/tools/$($kind)Inspect.wang") -OutDir $binDir `
+    $entry = if ($Mmd) { Join-Path $engine "src/tools/MmdInspect.wang" } else { Join-Path $engine "src/tools/gltf-inspect/Main.wang" }
+    $built = Invoke-BeBuildBin -Wang (Get-Wang) -Entry $entry -OutDir $binDir `
         -ExtraArgs @('--backend', 'native', '--no-plugins') -TimeoutSeconds 300 -Root $engine -SlotWaitSeconds 30 -RequireOwnership
     return $built.Exe.FullName
 }

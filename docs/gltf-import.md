@@ -2,7 +2,7 @@
 
 `packages/wang-gltf` 的通用解析层基于 `neko233-com/wang-gltf` v0.3.0（tag `9fb5739`）。本仓修改了所有权和数据解码，增加了纯 Wang 的 `SkinnedAsset` 与 `SkinPose`。通用层能解析 glTF 2.0 JSON、GLB 2.0、场景和节点、网格、访问器、材质、纹理、动画、蒙皮和相机等元数据。外部文件由宿主提供。
 
-离线核心工具：`src/tools/GltfInspect.wang`
+离线核心实现：`src/tools/GltfInspect.wang`。独立工具工程 `src/tools/gltf-inspect/`（Wang 1.0.11）和原入口均委托同一个实现，不加载无关的根工程 Git 依赖。
 
 ```powershell
 . ./tools/gltf-tool.ps1
@@ -22,7 +22,7 @@ pwsh -NoProfile -File ./tools/be.ps1 asset gltf PROJECT assets/Warrior.glb --ski
 
 - 输入必须是工程 `assets/` 下的 `.gltf` 或 `.glb` 普通文件，拒绝链接、`..`、`~` 结尾路径组件，单文件上限 64 MiB。
 - 外部 buffer 必须位于 `assets/` 内、为普通文件且无链接，拒绝绝对路径/盘符/`..`/反斜杠/空段/`~` 段，单文件与合计均不超过 64 MiB；GLB 携带外部 buffer 直接拒绝。
-- 首次使用或 Wang 源码/wang-gltf 更新时自动把 `GltfInspect.wang` 以 native AOT 构建到 `build/gltf-inspect/blackengine`，随后复用缓存。
+- 源码工具构建入口为 `src/tools/gltf-inspect/Main.wang`，独立工程无第三方依赖；native AOT 输出在 `build/gltf-inspect/` 下，复用现有构建缓存。安装版应用名仍为 `GltfInspect`，当前阶段未重新验证 Full 打包。
 - 校验成功后自动执行 `asset-guid.ps1 -Action ensure` 补齐工程内的 `.meta` 侧车。校验失败不会启动 ensure，已有 GUID 保留。
 - 标准输出单行 JSON：`format=blackengine.gltf/1`、`action=inspect`、`asset`、`guid`、`bytes`、`sha256`、`container`、`version`、`generator` 以及 tool 的全部计数摘要。
 
@@ -60,3 +60,10 @@ pwsh -NoProfile -File ./tools/cook-scene.ps1 -Scene assets/models.scene.json -Ou
 ```
 
 `tools/cook-scene.ps1` 已透传 `-InspectGltf`（默认关闭以保持既有烘焙路径与测试不变）。`tools/test-gltf-asset.ps1` 追加场景预算断言（合法场景通过、顶点预算 2 拒绝 3 顶点、双模型三角形 2 拒绝上限 1、坏 `.glb` 拒绝），合计 10 项拒绝通过；`assets/models.scene.json` 实测 8 个模型 7,873 顶点 / 13,584 三角形通过并正常烘焙。
+
+
+## vbuilder 实际资产交接（2027-01-01）
+
+官方 Mac ARM64 Wang 1.0.11、CWANG=0，独立 GltfInspect 工程严格所有权检查通过（17 模块 / 411 函数 / 81 结构体）。实际 vbuilder 生成的 4524 B 自包含蒙皮 GLB，SHA-256 `089d8a783f1d09b0738d1ae5d91bf9d2a2a21635a4ff50641e63f86aacc6f5ce`，通过 Source 与独立 native CLI 的 `--skinned`，两端 JSON 完全一致：24 顶点、12 三角形、1 网格 / skin / 关节 / 动画，采样 `custom_gear_clip` 起点，60 关节预算下 1 批次、0 纹理与外部 buffer。真实 ARM64 native 可执行文件 646640 B，SHA-256 `ef5e2359203dab05ab6e0610d71e2047cbefe6f585bdf44f258318b528e8d10c`。
+
+同一 vbuilder 实际生成的合法 morph GLB（5940 B，SHA-256 `3659c818a5c616ba8e678b6682d661bdef84de30e231e9c4c8d3691fd7525772`）两端明确非零退出：`Invalid skinned GLB: unsupported morph mesh 0`；没有成功 JSON 或元数据侧车，未静默丢弃 morph。原模型哈希不变，本次独占测试副本与编译产物已清理。仅证明上述独立 headless CPU 导入路径；未重新验证项目资产 GUID 管线、PowerShell 调度、Full 打包、GPU/可见渲染或其他平台。
