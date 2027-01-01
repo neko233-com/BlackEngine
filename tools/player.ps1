@@ -37,7 +37,8 @@ param(
     [switch]$Bundle,
     [string]$GraphicsBackend='auto',
     [switch]$ReadbackOnly,
-    [string]$CompareProject
+    [string]$CompareProject,
+    [switch]$AdaptiveDisplay
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
@@ -54,6 +55,9 @@ if (Get-BeInstalledBundle) {
     $env:PATH=(Split-Path $node)+[IO.Path]::PathSeparator+$env:PATH
 }
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
+if ($AdaptiveDisplay -and ($Target -ne 'windows' -or !$Project -or $EditorPlay -or $ReadbackOnly -or $comparison)) {
+    throw 'AdaptiveDisplay requires a Windows project Player outside Editor Play and readback-only modes'
+}
 $presentationOptions=@{}
 $signedCodeOptions=@{}
 $presentationRequested=$PSBoundParameters.ContainsKey('PresentationUrl') -or $PSBoundParameters.ContainsKey('PresentationPublicKey') -or $PSBoundParameters.ContainsKey('PresentationChannel')
@@ -348,6 +352,7 @@ function Scene-Module {
 }
 try {
     $asset = @{Width=$Width; Height=$Height}
+    if ($AdaptiveDisplay) { $asset.AdaptiveDisplay=$true }
     if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {

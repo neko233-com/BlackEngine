@@ -12,7 +12,8 @@ param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDi
     [string]$GraphicsBackend='d3d12',
     [int[]]$GamepadMap, [int[]]$KeyboardMap,
     [string]$SignedCodeUrl, [string]$SignedCodePublicKey, [string]$SignedCodeChannel, [long]$SignedCodeMinimumEpoch,
-    [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel)
+    [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel,
+    [switch]$AdaptiveDisplay)
 
 $ErrorActionPreference = 'Stop'
 $GraphicsBackend=(& "$PSScriptRoot/graphics.ps1" -Backend $GraphicsBackend).Id
@@ -24,6 +25,7 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
     throw 'The Windows player requires a Windows x64 build host'
 }
 if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a cooked BaseScene and staged Wang Entry' }
+if ($AdaptiveDisplay -and (!$Game -or $EditorPlay)) { throw 'AdaptiveDisplay requires a project game outside Editor Play' }
 if ($Hud -and !$Game) { throw 'Hud requires project gameplay' }
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires a Wang game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires a Wang game' }
@@ -175,6 +177,7 @@ $wix = if ($PreviewOnly) { $null }
 $temp = [IO.Directory]::CreateTempSubdirectory('be-win-').FullName
 try {
     $resources = @("/DBE_WIDTH=$Width","/DBE_HEIGHT=$Height")
+    if ($AdaptiveDisplay) { $resources += '/DBE_ADAPTIVE_DISPLAY=1' }
     Copy-Item -LiteralPath "$IconDir/app.ico" -Destination "$temp/app.ico"
     Copy-Item -LiteralPath "$PSScriptRoot/BlackEngine.manifest" -Destination "$temp/BlackEngine.manifest"
     $rcLines = @('1 24 "BlackEngine.manifest"','101 ICON "app.ico"')
