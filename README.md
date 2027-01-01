@@ -63,6 +63,24 @@ Headless 为纯软件渲染/CLI；NodeProof 为确定性玩法回放验证，并
 ./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/bd5fa91990b142ccbabe673a0056678d935942a9 ../MyIsland
 ```
 
+## AI 游戏开发评测
+
+[BlackEngine-Agent-Bench](https://github.com/neko233-com/BlackEngine-Agent-Bench) 提供 6 道 Wang 编程题，覆盖输入、相机、场景、碰撞、动画和车辆回放。每题 4 个检查点，按实际引擎行为计分。源码 CLI 从显式指定的可信目录启动评测。
+
+在引擎根目录运行下列命令。当前可用全局 Wang 1.1.0 启动 `tools/be.wang`，将 `WANG_EXE` 指向引擎锁定的官方 Wang 1.0.11，以下示例使用 macOS 托管安装路径。
+
+```sh
+git clone https://github.com/neko233-com/BlackEngine-Agent-Bench ../BlackEngine-Agent-Bench
+# 首次使用且缺少 Spine2D 时，按当前 wang.lock 安装
+CWANG=0 wang get --install Spine2D --commit fbeee70e64f100e0ebd3ac1917fb471a1c5a6bc0
+export WANG_EXE="$HOME/.local/share/wang/versions/v1.0.11/wang"
+CWANG=0 wang run tools/be.wang -- agent-bench ../BlackEngine-Agent-Bench list
+CWANG=0 wang run tools/be.wang -- agent-bench ../BlackEngine-Agent-Bench verify vm
+CWANG=0 wang run tools/be.wang -- agent-bench ../BlackEngine-Agent-Bench verify native
+```
+
+`verify` 运行参考答案。用 `prepare` 生成独立答题目录，用 `score` 比较已审查的提交。评分会执行答题代码，外部提交应在隔离环境中运行。见[参评流程和计分规则](https://github.com/neko233-com/BlackEngine-Agent-Bench#参评流程)。
+
 ## 开发
 
 首次贡献请读 [PR 规范与验证指南](CONTRIBUTING.md)。在 BE 主窗口使用 [BuildConfig 构建流水线和 CDN 管理](editor/README.md#buildconfig-构建流水线)。
