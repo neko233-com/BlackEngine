@@ -1,0 +1,241 @@
+// 60 Hz, character-local motion. Inputs are cm/s, positive forward and right,
+// and degrees/s, positive left. Root displacement is integrated in the local
+// frame; a host that changes heading should rotate each delta before summing.
+// Step consumes measured velocity. Drive is for movement without a physics
+// controller; its acceleration limits are applied before classifying motion.
+@Version("1")
+
+fn Valid(forward:float64,right:float64,turn:float64)->bool {
+    return forward>= -10000 && forward<=10000 && right>= -10000 && right<=10000 &&
+           turn>= -3600 && turn<=3600;
+}
+
+fn Nearest(x:float64)->int64 {
+    if (x<0) { return (x-0.5) as int64; }
+    return (x+0.5) as int64;
+}
+
+fn Direction(angle:float64)->string {
+    const a=Math.Abs(angle);
+    if (a<22.5) { return "forward"; }
+    if (a>=157.5) { return "back"; }
+    if (angle>0) {
+        if (a<67.5) { return "forward_right"; }
+        if (a<112.5) { return "right"; }
+        return "back_right";
+    }
+    if (a<67.5) { return "forward_left"; }
+    if (a<112.5) { return "left"; }
+    return "back_left";
+}
+
+fn Gait(previous:string,speed:float64)->string {
+    if (speed>=350 || (previous=="sprint" && speed>=320)) { return "sprint"; }
+    if (speed>=180 || ((previous=="run" || previous=="sprint") && speed>=155)) { return "run"; }
+    if (speed>5 || (previous!="idle" && speed>3)) { return "walk"; }
+    return "idle";
+}
+
+// World-space support target, metres and degrees. Feed the point under the
+// sole before IK, with ground height and tangent sampled at the planted
+// anchor or the new candidate point. Use a common frame for all inputs.
+// Expose deltas for a host leg solver; never mutate an animation asset.
+pub class Foot {
+    tick:int64; locked:bool;
+    anchorX:float64; anchorZ:float64;
+    dx:float64; dy:float64; dz:float64; pitch:float64;
+
+    pub fn Solve(tick:int64,plant:bool,x:float64,y:float64,z:float64,
+                 terrainY:float64,slopeDegrees:float64)->bool {
+        if (tick<=0 || tick<self.tick ||
+            !(x>= -10000000 && x<=10000000 && y>= -10000000 && y<=10000000 &&
+              z>= -10000000 && z<=10000000 && terrainY>= -10000000 && terrainY<=10000000 &&
+              slopeDegrees>= -90 && slopeDegrees<=90)) { return false; }
+        if (tick==self.tick) { return true; }
+        const gap=tick-self.tick>1;
+        self.tick=tick;
+        if (!plant || Math.Abs(slopeDegrees)>50) {
+            self.locked=false;
+            self.dx=0; self.dy=0; self.dz=0; self.pitch=0;
+            return true;
+        }
+        const xGap=self.anchorX-x;
+        const zGap=self.anchorZ-z;
+        // A discontinuity or a skipped solve is a new contact. Dragging the
+        // old foot over a teleport would exceed a human leg's reach.
+        if (!self.locked || gap || xGap*xGap+zGap*zGap>0.09) {
+            self.anchorX=x;
+            self.anchorZ=z;
+        }
+        self.locked=true;
+        self.dx=self.anchorX-x;
+        self.dz=self.anchorZ-z;
+        self.dy=Math.Max(-0.20,Math.Min(0.20,terrainY-y));
+        self.pitch=Math.Max(-35.0,Math.Min(35.0,slopeDegrees));
+        return true;
+    }
+}
+
+fn NewFoot()->Foot {
+    return new Foot{tick:0,locked:false,anchorX:0,anchorZ:0,dx:0,dy:0,dz:0,pitch:0};
+}
+
+// Defaults match a 60 Hz humanoid rig with walk/run/sprint/reverse cycles.
+// Set each clip's total support travel in cm with SetStride before stepping.
+// Sample takes its duration in seconds. A reverse clip already travels
+// backwards, so rotate its motion by warpYaw rather than directionYaw.
+pub class Controller {
+    tick:int64; state:string; age:int64; airborne:bool; gait:string; direction:string;
+    forward:float64; rightward:float64; speed:float64; directionYaw:float64; warpYaw:float64;
+    travelForward:float64; travelRight:float64; yaw:float64;
+    forwardSum:int64; rightSum:int64; turnSum:int64;
+    phase:float64; phaseUnits:int64; lateralScale:float64;
+    walkStride:float64; runStride:float64; sprintStride:float64; reverseStride:float64;
+    plantLeft:bool; plantRight:bool; left:Foot; right:Foot;
+
+    pub fn SetStride(walk:float64,run:float64,sprint:float64,reverse:float64)->bool {
+        if (self.tick!=0 || !(walk>=1 && walk<=10000 && run>=1 && run<=10000 &&
+                              sprint>=1 && sprint<=10000 && reverse>=1 && reverse<=10000)) { return false; }
+        self.walkStride=walk; self.runStride=run; self.sprintStride=sprint; self.reverseStride=reverse;
+        return true;
+    }
+
+    // Enable authored eight-way cycles instead of yaw-warping four base
+    // clips. The six off-axis clips share a fraction of the gait stride.
+    pub fn SetDirectional(lateralScale:float64)->bool {
+        if (self.tick!=0 || !(lateralScale>=0.1 && lateralScale<=2)) { return false; }
+        self.lateralScale=lateralScale;
+        return true;
+    }
+
+    pub fn DirectionalClip()->string {
+        if (self.state!="walk" && self.state!="run" && self.state!="sprint" &&
+            self.state!="reverse") { return self.state; }
+        if (self.direction=="forward") { return self.gait; }
+        if (self.direction=="back" && self.gait=="walk") { return "reverse"; }
+        return self.gait+"_"+self.direction;
+    }
+
+    fn Cycle()->string {
+        if (self.state=="reverse" && self.lateralScale>0 &&
+            !(self.gait=="walk" && self.direction=="back")) { return self.gait; }
+        return self.state;
+    }
+
+    pub fn Step(tick:int64,forward:float64,right:float64,turn:float64,ground:bool,low:bool)->bool {
+        if (tick<=0 || tick>900000000000 || !Valid(forward,right,turn)) { return false; }
+        if (tick==self.tick) { return true; }
+        if (tick!=self.tick+1) { return false; }
+        // 1/1000 cm/s / 60 Hz. Keep the full numerator when integrating
+        // so a long walk at a fractional speed has no per-frame drift.
+        const f=Nearest(forward*1000);
+        const r=Nearest(right*1000);
+        self.forwardSum+=f; self.rightSum+=r; self.turnSum+=Nearest(turn*1000);
+        self.travelForward=(self.forwardSum as float64)/6000000;
+        self.travelRight=(self.rightSum as float64)/6000000;
+        self.yaw=(self.turnSum as float64)/60000;
+        self.forward=(f as float64)/1000;
+        self.rightward=(r as float64)/1000;
+        self.speed=Math.Sqrt(self.forward*self.forward+self.rightward*self.rightward);
+        self.gait=Gait(self.gait,self.speed);
+        self.direction="idle";
+        self.directionYaw=0;
+        if (self.gait!="idle") {
+            self.directionYaw=Math.Atan2(self.rightward,self.forward)*57.29577951308232;
+            self.direction=Direction(self.directionYaw);
+        }
+        var next=self.gait;
+        if (!ground) { next="jump"; }
+        else if (self.airborne || (self.state=="land" && self.age<17)) { next="land"; }
+        else if (low) { next="crouch"; }
+        else if (self.direction.StartsWith("back")) { next="reverse"; }
+        else if (self.gait=="idle") {
+            if (turn>=60 || (self.state=="turn_left" && turn>=45)) { next="turn_left"; }
+            else if (turn<= -60 || (self.state=="turn_right" && turn<= -45)) { next="turn_right"; }
+        }
+
+        self.warpYaw=self.directionYaw;
+        if (self.lateralScale>0) { self.warpYaw=0; }
+        else if (next=="reverse") {
+            if (self.directionYaw>0) { self.warpYaw-=180; }
+            else { self.warpYaw+=180; }
+        }
+        if (next!=self.state) { self.age=0; }
+        self.age+=1;
+        self.tick=tick;
+        self.state=next;
+        self.airborne=!ground;
+
+        // One support half-cycle per leg. Retain phase on gait switches.
+        // Units of 1/60,000,000 cycle represent an exact 1 Hz cycle at 60 Hz.
+        var stride=0.0;
+        const cycle=self.Cycle();
+        if (cycle=="walk") { stride=self.walkStride; }
+        else if (cycle=="run") { stride=self.runStride; }
+        else if (cycle=="sprint") { stride=self.sprintStride; }
+        else if (cycle=="reverse") { stride=self.reverseStride; }
+        if (self.lateralScale>0 && self.direction!="forward" && self.direction!="back") {
+            stride*=self.lateralScale;
+        }
+        self.plantLeft=false; self.plantRight=false;
+        if (stride>0) {
+            const delta=Nearest(1000000*self.speed/stride);
+            self.phaseUnits=(self.phaseUnits+delta)%60000000;
+            self.plantLeft=self.phaseUnits<30000000;
+            self.plantRight=!self.plantLeft;
+        } else if (next=="idle" || next=="land" || next=="crouch") {
+            self.phaseUnits=0;
+            self.plantLeft=self.gait=="idle"; self.plantRight=self.plantLeft;
+        } else if (next.StartsWith("turn_")) {
+            self.plantRight=self.age<=18;
+            self.plantLeft=!self.plantRight;
+        }
+        self.phase=(self.phaseUnits as float64)/60000000;
+        return true;
+    }
+
+    // Maximum 1200 cm/s² on acceleration and 1800 cm/s² on braking.
+    // Limit vector length, so a diagonal request cannot accelerate faster.
+    pub fn Drive(tick:int64,forward:float64,right:float64,turn:float64,ground:bool,low:bool)->bool {
+        if (!Valid(forward,right,turn)) { return false; }
+        const df=forward-self.forward;
+        const dr=right-self.rightward;
+        const length=Math.Sqrt(df*df+dr*dr);
+        var delta=20.0;
+        if (df*self.forward+dr*self.rightward<0) { delta=30; }
+        if (length>delta) {
+            return self.Step(tick,self.forward+df*delta/length,self.rightward+dr*delta/length,turn,ground,low);
+        }
+        return self.Step(tick,forward,right,turn,ground,low);
+    }
+
+    // Player.Advance uses -1 for time-based looping. Actions clamp to
+    // the final key while a long jump or turn is held.
+    pub fn Sample(duration:float64)->float64 {
+        if (!(duration>0 && duration<=86400) || self.tick==0) { return -1; }
+        if (self.state=="jump" || self.state=="land" || self.state.StartsWith("turn_")) {
+            return Math.Min(duration,((self.age-1) as float64)/60);
+        }
+        if (self.state=="idle" || self.state=="crouch") { return -1; }
+        return self.phase*duration;
+    }
+
+    pub fn time()->float64 {
+        const cycle=self.Cycle();
+        if (cycle=="walk") { return self.Sample(1.04); }
+        if (cycle=="run") { return self.Sample(0.70); }
+        if (cycle=="sprint") { return self.Sample(0.54); }
+        if (cycle=="reverse") { return self.Sample(1.14); }
+        if (self.state=="jump") { return self.Sample(0.72); }
+        if (self.state=="land") { return self.Sample(0.29); }
+        return self.Sample(0.60);
+    }
+}
+
+pub fn New()->Controller {
+    return new Controller{tick:0,state:"",age:0,airborne:false,gait:"idle",direction:"idle",
+        forward:0,rightward:0,speed:0,directionYaw:0,warpYaw:0,
+        travelForward:0,travelRight:0,yaw:0,forwardSum:0,rightSum:0,turnSum:0,phase:0,phaseUnits:0,lateralScale:0,
+        walkStride:68,runStride:92,sprintStride:112,reverseStride:48,plantLeft:false,plantRight:false,
+        left:NewFoot(),right:NewFoot()};
+}

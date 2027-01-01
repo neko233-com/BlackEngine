@@ -1,0 +1,169 @@
+// Analytical two-segment leg IK for column-major rigid glTF joint poses.
+// Reuse a Solver per worker. The four node IDs must be a direct parent
+// chain. A caller that has the glTF hierarchy must check that relationship.
+@Version("1")
+
+fn Valid(m:List<float64>,i:int32)->bool {
+    const j=i*16;
+    if (m.Get(j+3)!=0 || m.Get(j+7)!=0 || m.Get(j+11)!=0 || m.Get(j+15)!=1) { return false; }
+    for k in 0..3 {
+        const p=m.Get(j+12+k);
+        if (!(p>= -10000000 && p<=10000000)) { return false; }
+        for col in 0..(k+1) {
+            const a=j+4*col; const b=j+4*k;
+            const d=m.Get(a)*m.Get(b)+m.Get(a+1)*m.Get(b+1)+m.Get(a+2)*m.Get(b+2);
+            var expected=0.0;
+            if (k==col) { expected=1; }
+            if (!(Math.Abs(d-expected)<0.00001)) { return false; }
+        }
+    }
+    // Reflections do not have a quaternion representation.
+    const cx=m.Get(j+1)*m.Get(j+6)-m.Get(j+2)*m.Get(j+5);
+    const cy=m.Get(j+2)*m.Get(j+4)-m.Get(j)*m.Get(j+6);
+    const cz=m.Get(j)*m.Get(j+5)-m.Get(j+1)*m.Get(j+4);
+    return cx*m.Get(j+8)+cy*m.Get(j+9)+cz*m.Get(j+10)>0;
+}
+
+pub class Rotation {
+    x:float64; y:float64; z:float64; w:float64;
+
+    fn Unit(x:float64,y:float64,z:float64,w:float64) {
+        var scale=1.0/Math.Sqrt(x*x+y*y+z*z+w*w);
+        if (w<0) { scale= -scale; }
+        self.x=x*scale; self.y=y*scale; self.z=z*scale; self.w=w*scale;
+    }
+
+    fn Read(m:List<float64>,index:int32) {
+        const j=index*16;
+        const a=m.Get(j); const b=m.Get(j+5); const c=m.Get(j+10);
+        if (a+b+c>0) {
+            self.Unit(m.Get(j+6)-m.Get(j+9),m.Get(j+8)-m.Get(j+2),m.Get(j+1)-m.Get(j+4),1+a+b+c);
+        } else if (a>=b && a>=c) {
+            self.Unit(1+a-b-c,m.Get(j+4)+m.Get(j+1),m.Get(j+8)+m.Get(j+2),m.Get(j+6)-m.Get(j+9));
+        } else if (b>=c) {
+            self.Unit(m.Get(j+4)+m.Get(j+1),1-a+b-c,m.Get(j+9)+m.Get(j+6),m.Get(j+8)-m.Get(j+2));
+        } else {
+            self.Unit(m.Get(j+8)+m.Get(j+2),m.Get(j+9)+m.Get(j+6),1-a-b+c,m.Get(j+1)-m.Get(j+4));
+        }
+    }
+
+    // Shortest swing, retaining the source segment's axial twist.
+    fn Swing(ax:float64,ay:float64,az:float64,bx:float64,by:float64,bz:float64) {
+        const x=ay*bz-az*by; const y=az*bx-ax*bz; const z=ax*by-ay*bx;
+        const len=Math.Sqrt((ax*ax+ay*ay+az*az)*(bx*bx+by*by+bz*bz));
+        const dot=ax*bx+ay*by+az*bz;
+        if (dot>=0) { self.Unit(x,y,z,len+dot); return; }
+        // Rationalize 1+dot near 180 degrees.
+        const q=x*x+y*y+z*z;
+        if (q>len*len*1e-24) { self.Unit(x,y,z,q/(len-dot)); return; }
+        if (ax*ax>az*az) { self.Unit(-ay,ax,0,0); }
+        else { self.Unit(0,-az,ay,0); }
+    }
+
+    fn Multiply(a:Rotation,b:Rotation,inverseFirst:bool) {
+        var k=1.0;
+        if (inverseFirst) { k= -1; }
+        self.Unit(a.w*b.x+k*(a.x*b.w+a.y*b.z-a.z*b.y),
+                  a.w*b.y+k*(a.y*b.w+a.z*b.x-a.x*b.z),
+                  a.w*b.z+k*(a.z*b.w+a.x*b.y-a.y*b.x),
+                  a.w*b.w-k*(a.x*b.x+a.y*b.y+a.z*b.z));
+    }
+}
+
+fn Identity()->Rotation { return new Rotation{x:0,y:0,z:0,w:1}; }
+
+pub class Solver {
+    upper:Rotation; lower:Rotation; foot:Rotation;
+    clamped:bool; residual:float64;
+    parent:Rotation; source:Rotation; turn:Rotation;
+    femur:Rotation; tibia:Rotation; shoe:Rotation;
+
+    // World-space ankle offset and additive pitch in degrees. Positive pitch
+    // raises a +Z-facing toe around world -X. Preserve the local translations.
+    // Unreachable positions project onto the reachable shell. residual is the
+    // remaining distance in scene units. Invalid input leaves outputs intact.
+    pub fn Solve(world:List<float64>,hips:int32,thigh:int32,shin:int32,ankle:int32,
+                 dx:float64,dy:float64,dz:float64,pitch:float64)->bool {
+        const count=world.Len()/16;
+        if (world.Len()%16!=0 || hips<0 || thigh<0 || shin<0 || ankle<0 ||
+            hips>=count || thigh>=count || shin>=count || ankle>=count ||
+            hips==thigh || hips==shin || hips==ankle || thigh==shin || thigh==ankle || shin==ankle ||
+            !(Math.Abs(dx)<=10000000 && Math.Abs(dy)<=10000000 && Math.Abs(dz)<=10000000 && Math.Abs(pitch)<=90)) { return false; }
+        if (!Valid(world,hips) || !Valid(world,thigh) || !Valid(world,shin) || !Valid(world,ankle)) { return false; }
+        const a=thigh*16+12; const b=shin*16+12; const c=ankle*16+12;
+        const ux=world.Get(b)-world.Get(a);
+        const uy=world.Get(b+1)-world.Get(a+1);
+        const uz=world.Get(b+2)-world.Get(a+2);
+        const vx=world.Get(c)-world.Get(b);
+        const vy=world.Get(c+1)-world.Get(b+1);
+        const vz=world.Get(c+2)-world.Get(b+2);
+        const l=Math.Sqrt(ux*ux+uy*uy+uz*uz);
+        const r=Math.Sqrt(vx*vx+vy*vy+vz*vz);
+        if (l<1e-7 || r<1e-7 || l>10000 || r>10000) { return false; }
+        const ox=ux+vx; const oy=uy+vy; const oz=uz+vz;
+        var x=ox+dx; var y=oy+dy; var z=oz+dz;
+        const target=Math.Sqrt(x*x+y*y+z*z);
+        const reach=Math.Max(Math.Abs(l-r),Math.Min(l+r,target));
+        if (target>1e-12) { x/=target; y/=target; z/=target; }
+        else {
+            const d=Math.Sqrt(ox*ox+oy*oy+oz*oz);
+            if (d>1e-12) { x=ox/d; y=oy/d; z=oz/d; }
+            else { x=0; y= -1; z=0; }
+        }
+
+        // Transport the source bend plane with the hip-to-ankle direction.
+        // Projecting the old knee directly onto the new line can invert it.
+        var px=ux; var py=uy; var pz=uz;
+        if (ox*ox+oy*oy+oz*oz>1e-20) {
+            self.turn.Swing(ox,oy,oz,x,y,z);
+            const q=self.turn;
+            const tx=2*(q.y*uz-q.z*uy); const ty=2*(q.z*ux-q.x*uz); const tz=2*(q.x*uy-q.y*ux);
+            px+=q.w*tx+q.y*tz-q.z*ty;
+            py+=q.w*ty+q.z*tx-q.x*tz;
+            pz+=q.w*tz+q.x*ty-q.y*tx;
+        }
+        var dot=px*x+py*y+pz*z;
+        px-=x*dot; py-=y*dot; pz-=z*dot;
+        var norm=Math.Sqrt(px*px+py*py+pz*pz);
+        if (norm<1e-7*l) {
+            // A straight source leg has no plane. Prefer pelvis forward and
+            // fall back to pelvis up when the target is parallel to forward.
+            var j=hips*16+8;
+            if (Math.Abs(world.Get(j)*x+world.Get(j+1)*y+world.Get(j+2)*z)>0.9999) { j-=4; }
+            dot=world.Get(j)*x+world.Get(j+1)*y+world.Get(j+2)*z;
+            px=world.Get(j)-x*dot; py=world.Get(j+1)-y*dot; pz=world.Get(j+2)-z*dot;
+            norm=Math.Sqrt(px*px+py*py+pz*pz);
+        }
+        // Intersect the upper and lower bone spheres.
+        var kx=ux; var ky=uy; var kz=uz;
+        if (reach>1e-12) {
+            const along=((l-r)*(l+r)+reach*reach)/(2*reach);
+            const height=Math.Sqrt(Math.Max(0,(l-along)*(l+along)))/norm;
+            kx=x*along+px*height;
+            ky=y*along+py*height;
+            kz=z*along+pz*height;
+        }
+        self.parent.Read(world,hips);
+        self.source.Read(world,thigh);
+        self.turn.Swing(ux,uy,uz,kx,ky,kz);
+        self.femur.Multiply(self.turn,self.source,false);
+        self.source.Read(world,shin);
+        self.turn.Swing(vx,vy,vz,x*reach-kx,y*reach-ky,z*reach-kz);
+        self.tibia.Multiply(self.turn,self.source,false);
+        self.source.Read(world,ankle);
+        const angle=pitch*0.008726646259971648;
+        self.turn.Unit(-Math.Sin(angle),0,0,Math.Cos(angle));
+        self.shoe.Multiply(self.turn,self.source,false);
+        self.upper.Multiply(self.parent,self.femur,true);
+        self.lower.Multiply(self.femur,self.tibia,true);
+        self.foot.Multiply(self.tibia,self.shoe,true);
+        self.residual=Math.Abs(reach-target);
+        self.clamped=self.residual>1e-10;
+        return true;
+    }
+}
+
+pub fn New()->Solver {
+    return new Solver{upper:Identity(),lower:Identity(),foot:Identity(),clamped:false,residual:0,
+        parent:Identity(),source:Identity(),turn:Identity(),femur:Identity(),tibia:Identity(),shoe:Identity()};
+}
