@@ -13,7 +13,7 @@ Part of the `BlackEngine-*` engine library family. Depends on `wang-json` (`Wang
 - `Push(sceneId, params)` appends an overlay; `Pop()` removes the top scene (root scene cannot be popped)
 - `Update(dtMs)` advances phases, handles zero-duration phases in one call, returns `true` when the stack changes
 - Busy transitions rejected with `LastError="busy"`; events (`enter:`, `exit:`, `resume:`, pending markers) via `DrainEvents`
-- JSON loader `LoadConfig` with optional `initial` scene; default resources under `src/resources/`, test fixtures under `tests/resources/`
+- Transactional JSON loader `LoadConfig`: all definitions and a required initial transition are validated before appending anything; default resources under `src/resources/`, test fixtures under `tests/resources/`
 
 ## Directory Layout
 
@@ -46,7 +46,7 @@ BlackEngine-SceneFlow/
 ## Resources and Testing
 
 - Default resources: `src/resources/manifest.json`, `src/resources/default-scenes.json`; test fixture `tests/resources/sample-scenes.json`
-- Tests: `SceneFlow.test.wang` (2), `Resources.test.wang` (1), `Fixture.test.wang` (1)
+- Tests: `SceneFlow.test.wang` (3), `Resources.test.wang` (1), `Fixture.test.wang` (1)
 - Run from the library root:
 
 ```bash
@@ -61,3 +61,5 @@ See `LICENSE`.
 ## Wang / BlackEngine compatibility
 
 Requires Wang **1.0.11**, declares BlackEngine **>=0.5.0**, exact v3 lock pins `WangJson` public commit `773cb30ac82968053c8108b3193bffce6f522b84`. Official Mac ARM64 stock CWANG=0 strict ownership zero (142/4 functions/modules), original three test files each Source VM/WBC/native **4/4**, exact raw receipt `d9fe62f72815dd7999f3268a74206407385e817c60d25e61538cd9788e69f442`. Scope exact mono package source only. Independently installed source from [shared mono-save-scene-v0.1.0](https://github.com/neko233-com/BlackEngine/tree/mono-save-scene-v0.1.0) at 82d85f88e62c44dadf2cd120d7e67ab40169a1e9: official Linux x64 CWANG=0 strict 166/6 zero, representative combined SaveSystem/SceneFlow Source marker, v3 lock exact and all seven raw records verified (run [52819073782](https://github.com/neko233-com/BlackEngine/actions/runs/52819073782), receipt `5cafeb4cdaa53bc5f334251eea5026586bcc51bf59ebe5620f89dac442e6e7d0`). [Component release blackengine-sceneflow-v0.1.0](https://github.com/neko233-com/BlackEngine/releases/tag/blackengine-sceneflow-v0.1.0), same source; no full engine/platform or physical claim.
+
+Main maintenance: invalid late definitions, unknown initial scene and busy initial transition leave the scene catalog, stack and events untouched; accepted configurations retain append order and existing transition behavior. Official Mac ARM64 Wang1.0.11 CWANG=0 strict ownership (143 functions/4 modules/27 structs), affected SceneFlow (3) and sample Fixture (1) passed Source/WBC/native each 4/4 (12 executions). Resources and independent installed/other-platform verification were not rerun.
