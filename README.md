@@ -63,11 +63,15 @@ Headless 为纯软件渲染/CLI；NodeProof 为确定性玩法回放验证，并
 ./be template init --http https://codeload.github.com/neko233-com/BlackEngine-demo-ios/zip/bd5fa91990b142ccbabe673a0056678d935942a9 ../MyIsland
 ```
 
+## 游戏硬件
+
+[BlackEngine Hardware](packages/BlackEngine-Hardware/README.md) 提供 Wang 手柄状态、可配置的动作映射、模拟轴死区、连接代号、断线清理和自定义 BLE 通知解码。Web 宿主支持标准手柄与用户主动选择的 GATT 外设。
+
 ## AI 游戏开发评测
 
 [BlackEngine-Agent-Bench](https://github.com/neko233-com/BlackEngine-Agent-Bench) 提供 16 道 Wang 编程题，覆盖场景、玩法、动画、碰撞、UI、粒子特效、编辑器操作和分帧调度等能力。每题 4 个检查点，按实际运行结果计分。源码 CLI 从显式指定的可信目录启动评测。
 
-独立的[项目赛道](https://github.com/neko233-com/BlackEngine-Agent-Bench#游戏项目赛道)提供密库逃生、限时运输、双路中继和守塔四个可玩的工程。每个工程有 8 个检查点，需要协同修改场景、玩法和状态显示。用 `projects prepare trial` 生成起始工程，或用 `projects demo solved` 试玩参考解。
+独立的[项目赛道](https://github.com/neko233-com/BlackEngine-Agent-Bench#游戏项目赛道)提供密库逃生、限时运输、双路中继、守塔，以及图形化的潮汐邮局（2D）和云端熔炉（3D）共六个工程。每个工程有 8 个检查点，需要协同修改场景、玩法和状态显示。用 `projects prepare trial` 生成起始工程，或用 `projects demo solved` 试玩参考解。用 `projects capture solved` 导出图形工程的全高清回放帧。
 
 在引擎根目录运行下列命令。当前可用全局 Wang 1.1.0 启动 `tools/be.wang`，将 `WANG_EXE` 指向引擎锁定的官方 Wang 1.0.11，以下示例使用 macOS 托管安装路径。
 

@@ -1,0 +1,128 @@
+// Transport-neutral input for one device. The owning game supplies fixed
+// ticks. Keep a separate controller per link; merge inputs after sampling.
+@Version("1")
+
+fn Bit(value: int64, flag: int64) -> bool { return value / flag % 2 == 1; }
+
+pub fn Merge(a: int64, b: int64) -> int64 {
+    Assert(a >= 0 && a <= 255 && b >= 0 && b <= 255);
+    var result = a;
+    var flag: int64 = 1;
+    while (flag <= 128) {
+        if (Bit(b, flag) && !Bit(a, flag)) { result += flag; }
+        flag *= 2;
+    }
+    return result;
+}
+
+fn Axis(value: int64, was: bool) -> bool {
+    return value >= 45 || (was && value > 32);
+}
+
+pub class Pad {
+    generation: int64;
+    connected: bool;
+    held: int64;
+    pending: int64;
+    released: int64;
+    sequence: int64;
+    lastTick: int64;
+    timeout: int64;
+    directions: int64;
+    bindings: List<int64>;
+
+    // Slot order: left, right, up, down, west, north, south. The host
+    // reserves bit 128 for an explicit reset, never a peripheral report.
+    pub fn Bind(slot: int32, mask: int64) -> bool {
+        if (self.connected || slot < 0 || slot >= 7 || mask < 0 || mask > 127) { return false; }
+        self.bindings.Set(slot, mask);
+        return true;
+    }
+
+    fn Clear() {
+        self.held = 0;
+        self.pending = 0;
+        self.released = 0;
+        self.sequence = -1;
+        self.directions = 0;
+    }
+
+    pub fn Attach() -> int64 {
+        self.Clear();
+        self.generation += 1;
+        self.connected = true;
+        self.lastTick = -1;
+        return self.generation;
+    }
+
+    pub fn Detach(generation: int64) -> bool {
+        if (!self.connected || generation != self.generation) { return false; }
+        self.Clear();
+        self.connected = false;
+        return true;
+    }
+
+    pub fn Expire(tick: int64) -> bool {
+        if (!self.connected || self.lastTick < 0 || tick < self.lastTick || tick - self.lastTick < self.timeout) { return false; }
+        self.Clear();
+        self.lastTick = tick;
+        return true;
+    }
+
+    // Samples are complete states, not button deltas. Invalid or stale
+    // samples cannot update the liveness timer or produce extra edges.
+    pub fn Sample(generation: int64, tick: int64, seq: int64, buttons: int64, x: int64, y: int64) -> bool {
+        if (!self.connected || self.generation != generation || tick < 0 || tick < self.lastTick ||
+            seq < 0 || seq > 255 || buttons < 0 || buttons > 127 ||
+            x < -127 || x > 127 || y < -127 || y > 127) { return false; }
+        self.Expire(tick);
+        const delta = (seq + 256 - self.sequence) % 256;
+        if (self.sequence >= 0 && (delta == 0 || delta >= 128)) { return false; }
+        var dirs: int64 = 0;
+        if (Axis(-x, Bit(self.directions, 1))) { dirs += 1; }
+        if (Axis(x, Bit(self.directions, 2))) { dirs += 2; }
+        if (Axis(-y, Bit(self.directions, 4))) { dirs += 4; }
+        if (Axis(y, Bit(self.directions, 8))) { dirs += 8; }
+        self.directions = dirs;
+        const physical = Merge(dirs, buttons);
+        var mask: int64 = 0;
+        var flag: int64 = 1;
+        for i in 0..7 {
+            if (Bit(physical, flag)) { mask = Merge(mask, self.bindings.Get(i as int32)); }
+            flag *= 2;
+        }
+        flag = 1;
+        while (flag < 128) {
+            if (Bit(mask, flag) && !Bit(self.held, flag)) { self.pending = Merge(self.pending, flag); }
+            if (!Bit(mask, flag) && Bit(self.held, flag)) { self.released = Merge(self.released, flag); }
+            flag *= 2;
+        }
+        self.sequence = seq;
+        self.lastTick = tick;
+        self.held = mask;
+        return true;
+    }
+
+    pub fn TakePressed() -> int64 {
+        const edges = self.pending;
+        self.pending = 0;
+        return edges;
+    }
+
+    pub fn TakeReleased() -> int64 {
+        const edges = self.released;
+        self.released = 0;
+        return edges;
+    }
+
+    pub fn Frame(tick: int64) -> int64 {
+        self.Expire(tick);
+        return Merge(self.held, self.TakePressed());
+    }
+}
+
+pub fn New(timeout: int64) -> Pad {
+    Assert(timeout > 0);
+    return new Pad {generation:0, connected:false, held:0, pending:0, released:0,
+        sequence:-1, lastTick:-1, timeout:timeout, directions:0, bindings:[1,2,4,8,16,32,64]};
+}
