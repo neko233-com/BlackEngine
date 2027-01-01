@@ -66,3 +66,49 @@ The SHA and path checks protect against accidental input drift; the experiment
 is **not a security sandbox against a malicious concurrent local process**.
 The output is one hardware's hidden 960×540 readback, not a visual-quality,
 4K, input, cross-display, security-update or full Player acceptance result.
+
+## Additional experimental 4× MSAA and adaptive-display combinations
+
+The isolated candidate enables these combinations only for the same static,
+non-postprocessed 3D preview scope. The ordinary build's unchanged qualified
+Wang and module checks still apply; reaching those checks in an option-routing
+test does **not** qualify the build. There is no claim that the formal preview,
+installer or update path was built or tested.
+
+After the build above, with `$run` and `$templateRun` set, execute:
+
+```powershell
+pwsh -NoProfile -File tests/windows-static-two/test-msaa.ps1 -RunDirectory $run
+if ($LASTEXITCODE -ne 0) { throw 'MSAA comparison failed' }
+pwsh -NoProfile -File tests/windows-static-two/test-project.ps1 -RunDirectory $run
+if ($LASTEXITCODE -ne 0) { throw 'Project-template test failed' }
+pwsh -NoProfile -File tests/windows-static-two/test-adaptive.ps1 `
+    -RunDirectory $run -TemplateRun $templateRun -InjectDeviceLoss
+if ($LASTEXITCODE -ne 0) { throw 'Adaptive/recovery diagnostic failed' }
+```
+
+The first test verifies actual D3D12 color and depth resource sample counts via
+`GetDesc`, then compares triangle interiors with the independent single-sample
+references (the eroded mask excludes anti-aliased edges); a swapped-layer
+negative and a test-only device-removal recovery must also pass. The project
+test separately exercises the pinned project **template** scene (21,678
+triangles) and its Wang gameplay with synthetic input: swapping the two layers
+must alter the readback, and frame hashes after test-only removal/recovery must
+match the corresponding no-fault frames. This demonstrates neither the original
+game scene nor correct original texture placement or real keyboard input.
+The adaptive test compiles an **instrumented diagnostic copy**, not a release binary, and
+launches it on a private desktop that is never switched to. Synthetic resize,
+DPI and F11 messages exercise the normal display branch; a fault is injected
+on the draw after the first resize and subsequent resizes must still complete.
+For this scene the recovery log's `resources=2` counts two **logical** saved
+handles: one geometry resource and one texture-set resource. The latter
+recreates two physical D3D12 textures; the log does not count those separately.
+To permit fault injection in that non-verifier process, only the diagnostic
+copy narrows the recovery probe restriction to the runner's private desktop;
+the emitter's original non-probe restriction remains intact. Only that
+process's audio playback is silenced. The test does not change the system
+volume or display mode; it compares the default monitor's resolution, color
+depth, refresh rate and orientation before and after, not all display state.
+All private-desktop frames are occluded (`presented=0`); this is not visible
+rendering, true cross-monitor/DPI behavior, GPU performance or quality proof.
+No user image, compiled binary or readback is committed.

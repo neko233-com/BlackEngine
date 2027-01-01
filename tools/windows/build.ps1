@@ -31,7 +31,7 @@ if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a c
 if ($AdaptiveDisplay -and (!$Game -or $EditorPlay)) { throw 'AdaptiveDisplay requires a project game outside Editor Play' }
 if ($Msaa4 -and (!$Game -or $Sprites -or $EditorPlay)) { throw 'Msaa4 requires a 3D project game outside Editor Play' }
 if ($StaticTwoTextures -and (!$Game -or !$Project -or !$PreviewOnly -or !$BaseTexture -or $Sprites -or $EditorPlay -or
-    $VerifyInstall -or $Msaa4 -or $AdaptiveDisplay -or $FrameCount -or $MatrixCount -or $MainScene)) {
+    $VerifyInstall -or $FrameCount -or $MatrixCount -or $MainScene)) {
     throw 'StaticTwoTextures is an experimental plain 3D preview only, with a two-layer BTS1 base texture'
 }
 if ($Hud -and !$Game) { throw 'Hud requires project gameplay' }

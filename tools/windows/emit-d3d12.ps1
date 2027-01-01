@@ -24,7 +24,7 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 #if defined(BE_MSAA4) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES))
 #error BE_MSAA4 is limited to the 3D Player without post or particles
 #endif
-#if defined(BE_STATIC_TWO_TEXTURES) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES) || defined(BE_PRESENTATION) || defined(BE_MSAA4) || defined(BE_ADAPTIVE_DISPLAY))
+#if defined(BE_STATIC_TWO_TEXTURES) && (!defined(BE_PROJECT_GAME) || defined(BE_PROJECT_SPRITES) || defined(BE_POST) || defined(BE_PARTICLES) || defined(BE_PRESENTATION))
 #error BE_STATIC_TWO_TEXTURES requires a static 3D Player without post, particles or presentation
 #endif
 
@@ -718,6 +718,9 @@ private:
         msClear.Format=display;
         std::memcpy(msClear.Color,sceneClear,sizeof(sceneClear));
         msaaColor=allocate(ms,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_RENDER_TARGET,&msClear);
+#ifdef BE_TEST_MSAA_TELEMETRY
+        std::cerr<<"TEST_MSAA_COLOR samples="<<msaaColor->GetDesc().SampleDesc.Count<<"\n";
+#endif
         D3D12_RENDER_TARGET_VIEW_DESC msView{};
         msView.Format=display;
         msView.ViewDimension=D3D12_RTV_DIMENSION_TEXTURE2DMS;
@@ -743,6 +746,9 @@ private:
         clear.Format=depthFormat;
         clear.DepthStencil.Depth=1.0f;
         z=allocate(d,D3D12_HEAP_TYPE_DEFAULT,D3D12_RESOURCE_STATE_DEPTH_WRITE,&clear);
+#if defined(BE_MSAA4) && defined(BE_TEST_MSAA_TELEMETRY)
+        std::cerr<<"TEST_MSAA_DEPTH samples="<<z->GetDesc().SampleDesc.Count<<"\n";
+#endif
 #ifdef BE_MSAA4
         D3D12_DEPTH_STENCIL_VIEW_DESC msDepth{};
         msDepth.Format=depthFormat;

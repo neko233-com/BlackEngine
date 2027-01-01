@@ -15,7 +15,12 @@ $base=@('-Game','-Project','missing-test-project','-Entry','missing-test.wang',
     '-BaseScene','missing-test.bemesh','-BaseTexture','missing-test.bts','-StaticTwoTextures')
 Reject $base 'experimental plain 3D preview only'
 Reject ($base+@('-PreviewOnly','-Sprites')) 'experimental plain 3D preview only'
-Reject ($base+@('-PreviewOnly','-Msaa4')) 'experimental plain 3D preview only'
-Reject ($base+@('-PreviewOnly','-AdaptiveDisplay')) 'experimental plain 3D preview only'
 Reject ($base+@('-PreviewOnly','-SignedCodeUrl','https://invalid.invalid')) 'does not support signed-code channels'
 Reject ($base+@('-PreviewOnly','-PresentationUrl','https://invalid.invalid')) 'does not support presentation channels'
+# The combinations must reach the existing verified-module requirement. This
+# checks option routing only; it does not bypass or prove qualification.
+foreach($extra in @(@('-Msaa4'),@('-AdaptiveDisplay'),@('-Msaa4','-AdaptiveDisplay'))) {
+    $output=@(& $pwsh -NoProfile -File $script @($base+@('-PreviewOnly')+$extra) 2>&1 | Out-String) -join ''
+    if($LASTEXITCODE -eq 0 -or $output -notmatch 'requires a verified module directory') {throw "Combination did not reach existing module gate: $output"}
+    "PASS combination reaches existing module gate: $($extra -join ' ')"
+}

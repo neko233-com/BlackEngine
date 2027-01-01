@@ -39,6 +39,8 @@ foreach($row in @(
 )) { Assert-Pinned (Join-Path $wide $row[0]) $row[1] }
 Assert-Pinned "$template/sdk/wang_embed.dll.lib" '25067B457C3A449CFB186D2D9262D9383C70B5798A0EE56FB3E7D3FBAE798F68'
 Assert-Pinned "$template/engine/tools/ios/WangEmbed.h" 'CE1B54769201B4B2951E7BB287C717580CDD2F24E49252A1A76C8BD0B4F2C8AC'
+Assert-Pinned "$template/native/base.bemesh" '2EA3E72F5D521B9121F5BEADA9CF46C05FECBE515C7DB5738E56F0BEF6723A08'
+Assert-Pinned "$template/native/gameplay.wanglib" '6DBC26A4DC4DC8B21F649CD566C7591DFC867387361CDDB2AD6CA4EC017D59D6'
 $parent=Join-Path $engine 'build/static-two-gpu'
 $build=Join-Path $engine 'build'
 if ([IO.Path]::Exists($build)) { $null=Assert-Workspace $build }
@@ -141,6 +143,9 @@ if($required -ne 2){throw 'BEM3 validation did not identify both layers'}
 $required=0
 & "$engine/tools/update-player.ps1" -Scene -ValidatePayload ([IO.File]::ReadAllBytes("$run/reference.bemesh")) -LayerCount ([ref]$required)
 if($required -ne 1){throw 'Reference scene should use one layer'}
+$required=0
+& "$engine/tools/update-player.ps1" -Scene -ValidatePayload ([IO.File]::ReadAllBytes("$template/native/base.bemesh")) -LayerCount ([ref]$required)
+if($required -ne 2){throw 'Project template scene should require exactly two layers'}
 
 # Compile stock HLSL as a single-layer reference and a two-Texture2D variant.
 $shader=Join-Path $run 'shaders'; [IO.Directory]::CreateDirectory($shader) | Out-Null
@@ -152,7 +157,7 @@ $dualShader=Join-Path $run 'dual-shaders'; [IO.Directory]::CreateDirectory($dual
 & "$engine/tools/windows/emit-hlsl.ps1" -Directory $dualShader -Fxc $fxc -StaticTwoTextures
 
 function RcPath([string]$p){return [IO.Path]::GetFullPath($p).Replace('\','/')}
-function Build-Player([string]$kind,[string]$mesh,[string]$texture,[string]$unit,[string]$pixel) {
+function Build-Player([string]$kind,[string]$mesh,[string]$texture,[string]$unit,[string]$pixel,[string]$gameplay="$wide/control/gameplay.wanglib") {
     $dir=Join-Path $run $kind; [IO.Directory]::CreateDirectory($dir) | Out-Null
     [IO.File]::Copy("$wide/control/wang_embed.dll","$dir/wang_embed.dll",$false)
     $digest=(Get-FileHash -LiteralPath $mesh).Hash
@@ -169,7 +174,7 @@ function Build-Player([string]$kind,[string]$mesh,[string]$texture,[string]$unit
         '303 RCDATA "'+(RcPath $mesh)+'"'
         '305 RCDATA "'+(RcPath "$shader/vertex.cso")+'"'
         '306 RCDATA "'+(RcPath $pixel)+'"'
-        '313 RCDATA "'+(RcPath "$wide/control/gameplay.wanglib")+'"'
+        '313 RCDATA "'+(RcPath $gameplay)+'"'
         '314 RCDATA "'+(RcPath "$wide/control/windows-player.wanglib")+'"'
     )
     [IO.File]::WriteAllLines("$dir/player.rc",$assets,[Text.Encoding]::ASCII)
@@ -181,13 +186,18 @@ function Build-Player([string]$kind,[string]$mesh,[string]$texture,[string]$unit
         "/Fo$dir/player.obj", "/Fe$dir/player.exe", "$dir/player.cpp", "$template/sdk/wang_embed.dll.lib", "$dir/player.res",
         '/link','/MANIFEST:NO','/SUBSYSTEM:WINDOWS','/MACHINE:X64','/OPT:REF','/OPT:ICF','/DYNAMICBASE','/NXCOMPAT','/HIGHENTROPYVA','/GUARD:CF',
         "/LIBPATH:$vc/lib/x64", "/LIBPATH:$lib/ucrt/x64", "/LIBPATH:$lib/um/x64", 'user32.lib','gdi32.lib')
-    if($kind -in 'dual','swapped') { $flags=@('/DBE_STATIC_TWO_TEXTURES=1')+$flags }
+    if($kind -in 'dual','swapped','dual4','swapped4','project4','project4_swapped') { $flags=@('/DBE_STATIC_TWO_TEXTURES=1')+$flags }
+    if($kind -in 'dual4','swapped4','project4','project4_swapped') { $flags=@('/DBE_MSAA4=1','/DBE_TEST_MSAA_TELEMETRY=1')+$flags }
     elseif($kind -in 'ref0','ref1') { $flags=@('/DBE_WIDE_EMBEDDED_PNG=1')+$flags }
     & "$vc/bin/Hostx64/x64/cl.exe" @flags
     if($LASTEXITCODE -ne 0){throw "compile failed: $kind"}
 }
 Build-Player 'dual' "$run/dual.bemesh" "$run/base.bts" $candidate "$dualShader/pixel.cso"
 Build-Player 'swapped' "$run/dual.bemesh" "$run/swapped.bts" $candidate "$dualShader/pixel.cso"
+Build-Player 'dual4' "$run/dual.bemesh" "$run/base.bts" $candidate "$dualShader/pixel.cso"
+Build-Player 'swapped4' "$run/dual.bemesh" "$run/swapped.bts" $candidate "$dualShader/pixel.cso"
+Build-Player 'project4' "$template/native/base.bemesh" "$run/base.bts" $candidate "$dualShader/pixel.cso" "$template/native/gameplay.wanglib"
+Build-Player 'project4_swapped' "$template/native/base.bemesh" "$run/swapped.bts" $candidate "$dualShader/pixel.cso" "$template/native/gameplay.wanglib"
 Build-Player 'ref0' "$run/reference.bemesh" $earth "$wide/player.cpp" "$shader/pixel.cso"
 Build-Player 'ref1' "$run/reference.bemesh" $loading "$wide/player.cpp" "$shader/pixel.cso"
 Build-Player 'stock' "$run/reference.bemesh" "$wide/control/base.betex" $candidate "$shader/pixel.cso"
@@ -195,12 +205,14 @@ Build-Player 'stock_ref' "$run/reference.bemesh" "$wide/control/base.betex" "$wi
 Build-Player 'stock_reject' "$run/reference.bemesh" $negative $candidate "$shader/pixel.cso"
 Build-Player 'mask0' "$run/mask0.bemesh" "$wide/control/base.betex" "$wide/player.cpp" "$shader/pixel.cso"
 Build-Player 'mask1' "$run/mask1.bemesh" "$wide/control/base.betex" "$wide/player.cpp" "$shader/pixel.cso"
-$programs=@{}
-foreach($name in 'dual','swapped','ref0','ref1','stock','stock_ref','stock_reject','mask0','mask1') {
+$programs=@{}; $programResources=@{}
+foreach($name in 'dual','swapped','dual4','swapped4','project4','project4_swapped','ref0','ref1','stock','stock_ref','stock_reject','mask0','mask1') {
     $programs[$name]=(Get-FileHash -LiteralPath "$run/$name/player.exe").Hash
+    $programResources[$name]=(Get-FileHash -LiteralPath "$run/$name/player.res").Hash
 }
 [IO.File]::WriteAllText("$run/evidence.json",(@{schema='static-two-layer-gpu/1';source0=$hash0;source1=$hash1;
-    emitted_source=(Get-FileHash -LiteralPath $candidate).Hash;programs=$programs;
+    emitted_source=(Get-FileHash -LiteralPath $candidate).Hash;programs=$programs;program_resources=$programResources;
+    project_scene='2EA3E72F5D521B9121F5BEADA9CF46C05FECBE515C7DB5738E56F0BEF6723A08'; project_gameplay='6DBC26A4DC4DC8B21F649CD566C7591DFC867387361CDDB2AD6CA4EC017D59D6';
     stock_texture=(Get-FileHash "$wide/control/base.betex").Hash;
     texture=(Get-FileHash "$run/base.bts").Hash;swapped_texture=(Get-FileHash "$run/swapped.bts").Hash;dual_scene=(Get-FileHash "$run/dual.bemesh").Hash;
     mask0_scene=(Get-FileHash "$run/mask0.bemesh").Hash;mask1_scene=(Get-FileHash "$run/mask1.bemesh").Hash;
