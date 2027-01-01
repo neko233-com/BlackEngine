@@ -1,0 +1,195 @@
+// CPU-only staging for an optional future morph renderer. Keep the existing
+// skinned 80-byte row and a separate 12-byte POSITION delta row; no GPU calls.
+import "../../packages/wang-gltf/src/SkinnedAsset.wang" as Skin;
+import "../../packages/wang-gltf/src/SkinPose.wang" as Pose;
+import "SkinBatches.wang" as Batches;
+import Binary;
+@Version("1")
+
+const BASE:int32=80;
+const DELTA:int32=12;
+const PALETTE:int32=48;
+const CAP:int64=67108864;
+
+fn Fits(v:float64)->bool { return v-v==0.0 && Math.Abs(v)<=3.4028234663852886e38; }
+fn Put(data:bytes,at:int32,value:float64)->bool {
+    if (!Fits(value) || at<0 || at>data.Len()-4) { return false; }
+    Binary.write_le(data,at,4,Math.Float32ToBits(value as float32) as int64);
+    return true;
+}
+fn Copy(data:bytes)->bytes {
+    const out=Bytes.New(data.Len());
+    Assert(Binary.copy(out,0,data,0,data.Len()));
+    return out;
+}
+fn CopyInts(data:List<int32>)->List<int32> {
+    const out:List<int32> = List.New();
+    var i:int32=0;
+    while (i<data.Len()) { out.Push(data.Get(i)); i+=1; }
+    return out;
+}
+
+class Part {
+    texture:int32; baseRows:bytes; deltaRows:bytes; indices:bytes;
+    joints:List<int32>; vertices:List<int32>;
+}
+
+pub class Plan {
+    private valid:bool; private problem:string; private source:string;
+    private jointCount:int32; private total:int64; private parts:List<Part>;
+    pub fn IsValid()->bool { return self.valid; }
+    pub fn ErrorText()->string { return self.problem; }
+    pub fn Fingerprint()->string { return self.source; }
+    pub fn PartCount()->int32 { return self.parts.Len(); }
+    pub fn TotalBytes()->int64 { return self.total; }
+    pub fn VertexCount(part:int32)->int32 {
+        if (part<0 || part>=self.parts.Len()) { return 0; }
+        return self.parts.Get(part).vertices.Len();
+    }
+    pub fn JointCount(part:int32)->int32 {
+        if (part<0 || part>=self.parts.Len()) { return 0; }
+        return self.parts.Get(part).joints.Len();
+    }
+    pub fn JointSlot(part:int32,slot:int32)->int32 {
+        if (slot<0 || slot>=self.JointCount(part)) { return -1; }
+        return self.parts.Get(part).joints.Get(slot);
+    }
+    pub fn SourceVertex(part:int32,vertex:int32)->int32 {
+        if (vertex<0 || vertex>=self.VertexCount(part)) { return -1; }
+        return self.parts.Get(part).vertices.Get(vertex);
+    }
+    pub fn TextureIndex(part:int32)->int32 {
+        if (part<0 || part>=self.parts.Len()) { return -1; }
+        return self.parts.Get(part).texture;
+    }
+    pub fn CopyBase(part:int32)->bytes {
+        if (part<0 || part>=self.parts.Len()) { return Bytes.New(0); }
+        return Copy(self.parts.Get(part).baseRows);
+    }
+    pub fn CopyDelta(part:int32)->bytes {
+        if (part<0 || part>=self.parts.Len()) { return Bytes.New(0); }
+        return Copy(self.parts.Get(part).deltaRows);
+    }
+    pub fn CopyIndices(part:int32)->bytes {
+        if (part<0 || part>=self.parts.Len()) { return Bytes.New(0); }
+        return Copy(self.parts.Get(part).indices);
+    }
+}
+
+fn Invalid(reason:string)->Plan {
+    return new Plan {valid:false,problem:reason,source:"",jointCount:0,total:0,parts:List.New()};
+}
+
+// Build through the ordinary skin batch partitioner, with exactly the same
+// local vertex/slot indices. The extra stream includes duplicates across
+// draw breaks in the same order. Validate total bytes before allocation.
+pub fn Prepare(asset:Skin.PositionMorphAsset,limit:int32)->Plan {
+    const geometry=asset.CopyUploadGeometry();
+    if (!geometry.ok) { return Invalid(geometry.error); }
+    const plan=Batches.BuildMorph(geometry,limit);
+    if (!plan.ok) { return Invalid(plan.error); }
+    const total=plan.vertices*(BASE+DELTA)+plan.triangles*12;
+    if (total<1 || total>CAP) { return Invalid("morph upload staging byte budget exceeded"); }
+    const parts:List<Part> = List.New();
+    var i:int32=0;
+    while (i<plan.parts.Len()) {
+        const part=plan.parts.Get(i);
+        const count=part.vertices.Len();
+        const base=Bytes.New(count*BASE); const delta=Bytes.New(count*DELTA);
+        const indices=Bytes.New(part.indices.Len()*4);
+        var v:int32=0;
+        while (v<count) {
+            const id=part.vertices.Get(v);
+            var k:int32=0;
+            while (k<4) {
+                if (k<3) {
+                    if (!Put(base,v*BASE+k*4,geometry.positions.Get(id*3+k)) ||
+                        !Put(base,v*BASE+12+k*4,geometry.normals.Get(id*3+k)) ||
+                        !Put(delta,v*DELTA+k*4,geometry.deltas.Get(id*3+k))) {
+                        return Invalid("morph upload position or normal outside finite float32 range");
+                    }
+                }
+                if (!Put(base,v*BASE+24+k*4,geometry.colors.Get(id*4+k)) ||
+                    !Put(base,v*BASE+40+k*4,part.slots.Get(v*4+k) as float64) ||
+                    !Put(base,v*BASE+56+k*4,geometry.weights.Get(id*4+k))) {
+                    return Invalid("morph upload color, slot or weight outside finite float32 range");
+                }
+                k+=1;
+            }
+            if (part.texture>=0) {
+                if (!Put(base,v*BASE+72,geometry.uvs.Get(id*2)) ||
+                    !Put(base,v*BASE+76,geometry.uvs.Get(id*2+1))) {
+                    return Invalid("morph upload UV outside finite float32 range");
+                }
+            }
+            v+=1;
+        }
+        var j:int32=0;
+        while (j<part.indices.Len()) {
+            Binary.write_le(indices,j*4,4,part.indices.Get(j));
+            j+=1;
+        }
+        parts.Push(new Part {texture:part.texture,baseRows:base,deltaRows:delta,indices:indices,
+            joints:CopyInts(part.joints),vertices:CopyInts(part.vertices)});
+        i+=1;
+    }
+    return new Plan {valid:true,problem:"",source:plan.source,jointCount:geometry.jointCount,total:total,parts:parts};
+}
+
+pub class Frame {
+    private valid:bool; private problem:string; private weight:float64;
+    private weightBits:int64; private rows:List<bytes>;
+    pub fn IsValid()->bool { return self.valid; }
+    pub fn ErrorText()->string { return self.problem; }
+    pub fn Weight()->float64 { return self.weight; }
+    pub fn WeightBits()->int64 { return self.weightBits; }
+    pub fn PartCount()->int32 { return self.rows.Len(); }
+    pub fn CopyPalette(part:int32)->bytes {
+        if (part<0 || part>=self.rows.Len()) { return Bytes.New(0); }
+        return Copy(self.rows.Get(part));
+    }
+}
+
+fn FrameError(reason:string)->Frame {
+    return new Frame {valid:false,problem:reason,weight:0.0,weightBits:0,rows:List.New()};
+}
+
+// Pack a detached actor submission. Three vec4 rows per local joint, exactly
+// as the existing renderer packs affine palettes. No GPU or per-frame mesh
+// update is performed; actor submissions do not modify the shared plan.
+pub fn PackActor(plan:Plan,pose:Pose.WeightAnimatedPose)->Frame {
+    const actor=pose.CopyUploadActor();
+    if (!plan.valid || !actor.ok || actor.source!=plan.source ||
+        actor.values.Len()!=plan.jointCount*16 || !Fits(actor.weight)) {
+        return FrameError("invalid morph upload actor or float32 weight");
+    }
+    // Tight independent actor palette budget before any row allocation.
+    var total:int64=0; var p:int32=0;
+    while (p<plan.parts.Len()) { total+=(plan.parts.Get(p).joints.Len() as int64)*PALETTE; p+=1; }
+    if (total<1 || total>CAP) { return FrameError("morph actor palette byte budget exceeded"); }
+    const rows:List<bytes> = List.New();
+    p=0;
+    while (p<plan.parts.Len()) {
+        const part=plan.parts.Get(p);
+        const data=Bytes.New(part.joints.Len()*PALETTE);
+        var j:int32=0;
+        while (j<part.joints.Len()) {
+            const src=part.joints.Get(j)*16;
+            var row:int32=0;
+            while (row<3) {
+                var lane:int32=0;
+                while (lane<4) {
+                    if (!Put(data,j*PALETTE+row*16+lane*4,actor.values.Get(src+row+lane*4))) {
+                        return FrameError("morph upload palette outside finite float32 range");
+                    }
+                    lane+=1;
+                }
+                row+=1;
+            }
+            j+=1;
+        }
+        rows.Push(data); p+=1;
+    }
+    return new Frame {valid:true,problem:"",weight:actor.weight,
+        weightBits:Math.Float32ToBits(actor.weight as float32) as int64,rows:rows};
+}

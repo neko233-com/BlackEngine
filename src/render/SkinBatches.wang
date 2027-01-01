@@ -38,16 +38,16 @@ class Remap {
 
     // Provisional slots de-duplicate the triangle's twelve influences
     // without a map allocation or a scan of the entire rig.
-    fn Discover(a:ModSkinnedAsset.Asset,at:int32,used:int32)->bool {
+    fn Discover(indices:List<int32>,bones:List<int32>,weights:List<float64>,at:int32,used:int32)->bool {
         self.incoming.Clear();
         var i:int32=0;
         while (i<3) {
-            const id=a.indices.Get(at+i);
+            const id=indices.Get(at+i);
             if (id<0 || id>=self.vertex.Len()) { return false; }
             var live=false;
             var j=id*4;
             while (j<id*4+4) {
-                const k=a.bones.Get(j); const w=a.weights.Get(j);
+                const k=bones.Get(j); const w=weights.Get(j);
                 if (k<0 || k>=self.joint.Len() || !(w-w==0.0) || w<0.0) { return false; }
                 if (w>0.0) {
                     live=true;
@@ -78,7 +78,7 @@ class Remap {
 
 class Stream {
     part:Part;
-    fn Triangle(a:ModSkinnedAsset.Asset,at:int32,r:Remap) {
+    fn Triangle(indices:List<int32>,bones:List<int32>,weights:List<float64>,at:int32,r:Remap) {
         var i:int32=0;
         while (i<r.incoming.Len()) {
             self.part.joints.Push(r.incoming.Get(i));
@@ -86,7 +86,7 @@ class Stream {
         }
         i=0;
         while (i<3) {
-            const id=a.indices.Get(at+i);
+            const id=indices.Get(at+i);
             var local=r.vertex.Get(id);
             if (local<0) {
                 local=self.part.vertices.Len();
@@ -97,7 +97,7 @@ class Stream {
                     // Zero-weight lanes still fetch a uniform in many GLSL
                     // implementations. Route these to a valid local slot.
                     var slot:int32=0;
-                    if (a.weights.Get(j)>0.0) { slot=r.joint.Get(a.bones.Get(j)); }
+                    if (weights.Get(j)>0.0) { slot=r.joint.Get(bones.Get(j)); }
                     self.part.slots.Push(slot);
                     j+=1;
                 }
@@ -110,27 +110,40 @@ class Stream {
 
 pub fn Build(a:ModSkinnedAsset.Asset,limit:int32)->Plan {
     if (!a.ok) { return Empty("cannot batch an invalid skinned asset"); }
-    if (limit<1 || a.joints.Len()<1 || a.joints.Len()>8192) { return Empty("invalid skin palette capacity"); }
-    const n=a.positions.Len()/3;
-    const count=a.indices.Len();
-    if (n<1 || n>262144 || n*3!=a.positions.Len() || n*4!=a.weights.Len() ||
-        n*4!=a.bones.Len() || count<3 || count>1048576 || count%3!=0) {
+    return BuildFields(a.fingerprint,a.joints.Len(),a.textures.Len(),a.positions.Len(),a.uvs.Len(),
+        a.weights,a.bones,a.indices,a.triangleTextures,limit);
+}
+
+// Same partitioner and triangle order for the detached morph upload data.
+pub fn BuildMorph(a:ModSkinnedAsset.MorphUploadGeometry,limit:int32)->Plan {
+    if (!a.ok) { return Empty("cannot batch an invalid morph geometry"); }
+    return BuildFields(a.source,a.jointCount,a.textureCount,a.positions.Len(),a.uvs.Len(),
+        a.weights,a.bones,a.indices,a.triangleTextures,limit);
+}
+
+fn BuildFields(source:string,jointCount:int32,textureCount:int32,positionLen:int32,uvLen:int32,
+    weights:List<float64>,bones:List<int32>,indices:List<int32>,triangleTextures:List<int32>,limit:int32)->Plan {
+    if (limit<1 || jointCount<1 || jointCount>8192) { return Empty("invalid skin palette capacity"); }
+    const n=positionLen/3;
+    const count=indices.Len();
+    if (n<1 || n>262144 || n*3!=positionLen || n*4!=weights.Len() ||
+        n*4!=bones.Len() || count<3 || count>1048576 || count%3!=0) {
         return Empty("inconsistent skin vertex or index buffers");
     }
-    if ((a.triangleTextures.Len()>0 && a.triangleTextures.Len()!=count/3) ||
-        (a.textures.Len()>0 && (a.uvs.Len()!=n*2 || a.triangleTextures.Len()!=count/3))) {
+    if ((triangleTextures.Len()>0 && triangleTextures.Len()!=count/3) ||
+        (textureCount>0 && (uvLen!=n*2 || triangleTextures.Len()!=count/3))) {
         return Empty("inconsistent skin texture or UV buffers");
     }
     const p=Empty("");
-    const map=new Remap {joint:Unbound(a.joints.Len()),vertex:Unbound(n),incoming:List.New()};
+    const map=new Remap {joint:Unbound(jointCount),vertex:Unbound(n),incoming:List.New()};
     var stream=new Stream {part:PartNew()};
     var i:int32=0;
     while (i<count) {
         const used=stream.part.joints.Len();
         var texture:int32= -1;
-        if (a.triangleTextures.Len()>0) { texture=a.triangleTextures.Get(i/3); }
-        if (texture< -1 || texture>=a.textures.Len()) { return Empty("invalid skin texture index"); }
-        if (!map.Discover(a,i,used)) { return Empty("invalid skin vertex, weight or joint"); }
+        if (triangleTextures.Len()>0) { texture=triangleTextures.Get(i/3); }
+        if (texture< -1 || texture>=textureCount) { return Empty("invalid skin texture index"); }
+        if (!map.Discover(indices,bones,weights,i,used)) { return Empty("invalid skin vertex, weight or joint"); }
         if (used+map.incoming.Len()>limit || (used>0 && stream.part.texture!=texture)) {
             if (used==0) { return Empty("triangle exceeds skin palette capacity"); }
             if (p.parts.Len()>=4095) { return Empty("skin needs more than 4096 draws"); }
@@ -138,17 +151,17 @@ pub fn Build(a:ModSkinnedAsset.Asset,limit:int32)->Plan {
             p.vertices+=stream.part.vertices.Len();
             p.parts.Push(stream.part);
             stream=new Stream {part:PartNew()};
-            if (!map.Discover(a,i,0) || map.incoming.Len()>limit) {
+            if (!map.Discover(indices,bones,weights,i,0) || map.incoming.Len()>limit) {
                 return Empty("triangle exceeds skin palette capacity");
             }
         }
         stream.part.texture=texture;
-        stream.Triangle(a,i,map);
+        stream.Triangle(indices,bones,weights,i,map);
         i+=3;
     }
     p.vertices+=stream.part.vertices.Len();
     p.parts.Push(stream.part);
     p.triangles=count/3;
-    p.source=a.fingerprint; p.ok=true;
+    p.source=source; p.ok=true;
     return p;
 }

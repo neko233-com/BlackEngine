@@ -240,3 +240,42 @@ matching positive coordinate samples and two expected nonzero refusals.
 See [the developer CLI evidence](../../docs/gltf-import.md). No full
 historical suite, installed package, renderer/GPU, nonzero normal morph,
 or other-platform claim.
+
+
+### Detached CPU upload staging
+
+`PositionMorphAsset.CopyUploadGeometry()` copies the explicit weight-aware
+profile's base geometry, deltas and topology at the existing desktop batch
+limits. It carries no internal Asset, skeleton, clip or texture payload.
+The headless `src/render/MorphUpload.wang` bridge uses the same existing
+SkinBatches partitioner as ordinary skin rendering. Its opaque Plan owns
+the original little-endian 80-byte base layout, a separate 12-byte
+POSITION delta row, and 4-byte indices. Shared vertices crossing a draw
+break duplicate both streams with the same local-to-source map. Each
+batch retains its local-to-global palette and texture index. The combined
+packed geometry is capped at 64 MiB, independent of the existing
+importer limits; copies returned by its methods do not mutate the Plan.
+The previous renderer and shader ABI are unchanged.
+
+`PackActor(plan, pose)` builds a detached independent submission with the
+sampled float32 scalar weight and three four-float affine rows per
+batch-local joint, in the existing renderer's palette order (48 bytes
+per joint, independent 64 MiB packed palette cap). Invalid source or
+unrepresentable float32 values refuse. These are CPU reference allocations,
+not a per-frame GPU submission mechanism, and do not prove general GPU
+numeric parity. A future optional GPU stream must actually bind the
+delta and scalar and verify all rendering passes.
+
+Official Mac ARM64 Wang 1.0.11 CWANG=0: strict ownership 10 modules /
+354 functions / 81 structs. Two new original tests passed Source 2/2
+and native 2/2. A synthetic 224-byte BIN creates two triangles sharing
+two vertices across the joint limit of two, with exact maps [0,1] and
+[0,2]; the packed geometry is 576 bytes. Two independent actor weights
+0.5 and 1 and their actual palette row translations 2 and 3 produce
+vertex X values 3 and 5, matching the CPU oracle; detached data,
+retained refusal and invalid partition controls passed. One affected
+historical root SkinBatches test attempt was refused before execution
+by the existing unrelated root module alias `archive` (E_MODULE_ALIAS_CASE);
+the new cases use the actual factored partitioner. WBC was not rerun.
+No actual GPU, texture upload, render pass, installed package or other
+platform claim.
