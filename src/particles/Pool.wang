@@ -49,6 +49,11 @@ pub const LifetimeSmoothStep:int32=3;
 pub fn PoolCurvePoliciesValid(sizePolicy:int32,rgbPolicy:int32,alphaPolicy:int32)->bool{
     return sizePolicy>=0&&sizePolicy<=3&&rgbPolicy>=0&&rgbPolicy<=3&&alphaPolicy>=0&&alphaPolicy<=3;
 }
+// Explicit live-set clear. ScannedSlots counts logical slot iterations,
+// not per-field reads; a refused request publishes no partial receipt.
+pub class PoolClearReceipt {Ok:bool;Removed:int64;ScannedSlots:int64;}
+fn RefusedClear()->PoolClearReceipt{return new PoolClearReceipt{Ok:false,Removed:0,ScannedSlots:0};}
+
 pub class Pool {
     private valid: bool;
     private sizeCurvePolicy:int32;private rgbCurvePolicy:int32;private alphaCurvePolicy:int32;
@@ -141,6 +146,48 @@ pub class Pool {
         return i;
     }
 
+    // Clear uses one validation pass and, only for a nonempty live set,
+    // one commit pass. The temporary bitset distinguishes every free
+    // slot exactly; no retained owner/list replacement or per-frame work.
+    fn ClearLive(maxScans:int64)->PoolClearReceipt{
+        if(!self.valid||self.capacity<0||self.capacity>131072||self.active<0||self.active>self.capacity||
+           self.free_top!=self.capacity-self.active||maxScans<0||maxScans>262144||self.capacity>maxScans||
+           (self.active>0&&self.capacity>maxScans-self.capacity)){return RefusedClear();}
+        const n=self.capacity as int32;
+        if(self.state.Len()!=n||self.free.Len()!=n||self.px.Len()!=n||self.py.Len()!=n||self.pz.Len()!=n||
+           self.vx.Len()!=n||self.vy.Len()!=n||self.vz.Len()!=n||self.life.Len()!=n||self.life_max.Len()!=n||
+           self.tnorm.Len()!=n||self.size0.Len()!=n||self.size1.Len()!=n||
+           self.cr0.Len()!=n||self.cg0.Len()!=n||self.cb0.Len()!=n||self.ca0.Len()!=n||
+           self.cr1.Len()!=n||self.cg1.Len()!=n||self.cb1.Len()!=n||self.ca1.Len()!=n){return RefusedClear();}
+        // At most 16 KiB for the existing 131072-slot ceiling. The free
+        // active prefix must consist of distinct exactly inactive slots.
+        const seen=Bytes.New((n+7)/8);var live:int64=0;
+        var i:int32=0;
+        while(i<n){
+            const state=self.state.Get(i);
+            if(state==1){live+=1;}else if(state!=0){return RefusedClear();}
+            if((i as int64) < self.free_top){
+                const value=self.free.Get(i);
+                if(value<0||value>=self.capacity){return RefusedClear();}
+                const slot=value as int32;
+                if(self.state.Get(slot)!=0){return RefusedClear();}
+                const at=slot/8;var mask:int32=1;var bit:int32=0;
+                while(bit<slot%8){mask*=2;bit+=1;}
+                if((seen[at]/mask)%2!=0){return RefusedClear();}
+                seen[at]=seen[at]+mask;
+            }
+            i+=1;
+        }
+        if(live!=self.active){return RefusedClear();}
+        if(live==0){return new PoolClearReceipt{Ok:true,Removed:0,ScannedSlots:self.capacity};}
+        // Validation is complete. Canonical free slots use the existing
+        // preallocated lists. Dead attributes are not read or overwritten.
+        i=0;
+        while(i<n){self.state.Set(i,0);self.free.Set(i,i as int64);i+=1;}
+        self.active=0;self.free_top=self.capacity;self.sampleRevision= -1;
+        return new PoolClearReceipt{Ok:true,Removed:live,ScannedSlots:2*self.capacity};
+    }
+
     fn Kill(i: int64) {
         if (i < 0 || i >= self.capacity) {
             return;
@@ -224,6 +271,10 @@ pub fn PoolSpawn(
 pub fn PoolKill(p: Pool, i: int64) {
     p.Kill(i);
 }
+
+// Clear only live particles without replacing their source or resetting
+// emission state. Nonempty commit restores the canonical free-slot order.
+pub fn PoolClearLive(p:Pool,maxScans:int64)->PoolClearReceipt{return p.ClearLive(maxScans);}
 
 pub fn PoolActive(p: Pool) -> int64 {
     return p.active;
