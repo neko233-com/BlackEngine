@@ -11,6 +11,12 @@ MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows 
 Win32 宿主在构建中从兄弟 Wang 仓库的当前 Release 标签构建 ABI 2 静态运行时，需要 Rust `x86_64-pc-windows-msvc` 工具链。PE 内嵌经过校验的 Windows Wang 字节码、工程字节码和 BE2 场景。2D 和 3D 玩法桥接已在 Apple Silicon 上无窗口验证，Windows x64 打包、安装和 GPU 验证待补。源码热重载、嵌入 Editor Play、粒子和 Duo 联机暂时会明确报错。
 独立通道、行为和标准游戏探针会实际打开 XAudio2 默认输出设备进行零增益测试；没有可用音频设备时这项验证不能通过。
 
+Windows 静态 Embed **源码构建**要求事先独立准备并验证 Rust 工具链及离线 Cargo 缓存，不再从 PATH 自动选择 Rustup 代理或下载缺失组件。将 `BE_WINDOWS_ISOLATED_RUST_ROOT` 设为绝对普通目录，该目录必须与当前及默认 Rustup/Cargo home 不重叠，包含 `rustup/toolchains/<工具链名>` 与 `cargo`；工具链需包含 x64 MSVC 的 Cargo、rustc、组件清单和标准库。`BE_WINDOWS_RUST_TOOLCHAIN` 指定该已安装工具链的单一目录名；`BE_WINDOWS_RUST_CARGO_SHA256` 和 `BE_WINDOWS_RUST_RUSTC_SHA256` 必须分别设为**事先从可信发行来源验证过的**两个直接可执行文件的小写 SHA-256。构建以 `--locked --offline` 使用缓存；缺少依赖时明确失败，不自动联网补全。已准备好的静态 SDK 缓存无需重复构建。
+
+执行期间仅在子流程调用范围临时设置独立 `RUSTUP_HOME`、`CARGO_HOME`、明确的 `RUSTUP_TOOLCHAIN` 和 `RUSTC`，清除会覆盖编译器选择的包装器及继承的 Rust 标志，结束后恢复原进程环境。此限制旨在避免意外触发全局 Rustup 同步；它不是针对恶意工具或可信源码中主动联网行为的安全沙箱，不提供正式资格，也不改变现有 Wang 源码、SDK、签名或发行校验。
+
+Windows 本机先设置 `$env:CWANG='0'`，可用 `wang test tests/windows-isolated-rust-behavior --strict` 及其 `--native` 版本运行隔离行为测试：它使用合成文件和模拟进程调用，不运行 Cargo 或 Rustup。`tests/windows-isolated-rust-contract` 另有 VM、native、WBC 源码契约测试；这些检查均不能代替真实 Rust 构建或 SDK 资格验证。
+
 ### 可选的基础窗口适配
 
 源码 Player 入口默认保留工程指定的 `Width` / `Height` 行为。仅对 Windows gameplay 工程显式传入 `-AdaptiveDisplay` 时，顶层游戏窗口才尝试按显示器工作区选择客户区尺寸、响应 DPI/显示变化，并支持 F11 无边框全屏及恢复；不会修改系统显示模式。探针使用既有尺寸与 DPI 路径，Editor Play 不支持该选项。例：
