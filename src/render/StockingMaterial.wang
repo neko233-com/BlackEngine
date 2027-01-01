@@ -1,0 +1,159 @@
+// BlackEngine fitted knit shading. Reuse one Material per drawing worker.
+// Base, Lining and the final lit RGB are linear in [0,1]. The lining is
+// composited here, so an opaque pass can draw the garment without a second
+// surface or an alpha sort. No per-sample allocation or simulation state.
+@Version("1")
+
+fn Bound(x:float64,lo:float64,hi:float64,fallback:float64)->float64 {
+    if (!(x>= -1e30 && x<=1e30)) { return fallback; }
+    return Math.Min(hi,Math.Max(lo,x));
+}
+fn Sat(x:float64)->float64 { return Bound(x,0,1,0); }
+fn Linear(channel:float64)->float64 {
+    const c=Sat(channel);
+    if (c<=0.04045) { return c/12.92; }
+    return Math.Pow((c+0.055)/1.055,2.4);
+}
+fn Smooth(x:float64)->float64 {
+    const t=Sat(x);
+    return t*t*(3-2*t);
+}
+fn InvLength(x:float64,y:float64,z:float64)->float64 {
+    const q=x*x+y*y+z*z;
+    if (!(q>=1e-24 && q<=1e60)) { return 0; }
+    return 1.0/Math.Sqrt(q);
+}
+
+// Anisotropic GGX distribution and height-correlated Smith visibility.
+// t is the longitudinal yarn direction. The orthogonal component is
+// reconstructed from the projections of each unit vector onto t and n.
+fn Mask(nd:float64,td:float64,at2:float64,ab2:float64)->float64 {
+    return Math.Sqrt(nd*nd+td*td*at2+Math.Max(0,1-nd*nd-td*td)*ab2);
+}
+fn Highlight(nv:float64,nl:float64,tv:float64,tl:float64,lv:float64,
+             rough:float64,anis:float64)->float64 {
+    if (nl<=0 || nv<=0 || lv<= -0.9999999) { return 0; }
+    const invH=1.0/Math.Sqrt(2+2*lv);
+    const nh=Sat((nl+nv)*invH);
+    const th=(tl+tv)*invH;
+    const bh2=Math.Max(0,1-th*th-nh*nh);
+    // Yarn curvature limits peak intensity even at low water-film roughness.
+    const alpha=0.105+0.895*rough*rough;
+    const aspect2=1-0.85*anis;
+    const at2=alpha*alpha*aspect2;
+    const ab2=alpha*alpha/aspect2;
+    const d=th*th/at2+bh2/ab2+nh*nh;
+    const ndf=1.0/(3.141592653589793*alpha*alpha*d*d);
+    const vis=0.5/(nl*Mask(nv,tv,at2,ab2)+nv*Mask(nl,tl,at2,ab2));
+    const f=1-Sat((1+lv)*invH);
+    const fresnel=0.035+0.965*f*f*f*f*f;
+    return fresnel*ndf*vis*nl;
+}
+
+pub class Material {
+    // Outputs, overwritten on every Sample. Transmission is single-pass
+    // optical throughput to the lining, not the output framebuffer alpha.
+    r:float64; g:float64; b:float64;
+    roughness:float64; transmission:float64; coverage:float64; sheen:float64;
+    valid:bool; oriented:bool;
+
+    dyeR:float64; dyeG:float64; dyeB:float64; dryRough:float64;
+    liningR:float64; liningG:float64; liningB:float64;
+    depth:float64; anisotropy:float64; fuzz:float64;
+    lx:float64; ly:float64; lz:float64; lightOk:bool;
+    vx:float64; vy:float64; vz:float64; viewOk:bool;
+
+    pub fn Base(r:float64,g:float64,b:float64,roughness:float64) {
+        self.dyeR=Sat(r); self.dyeG=Sat(g); self.dyeB=Sat(b);
+        self.dryRough=Bound(roughness,0.08,1,0.48);
+    }
+    // Convenience entry for normalized sRGB paint swatches. For glTF
+    // baseColorFactor or decoded linear textures use Base directly.
+    pub fn Swatch(r:float64,g:float64,b:float64,roughness:float64) {
+        self.Base(Linear(r),Linear(g),Linear(b),roughness);
+    }
+    pub fn Lining(r:float64,g:float64,b:float64) {
+        self.liningR=Sat(r); self.liningG=Sat(g); self.liningB=Sat(b);
+    }
+    // depth is the optical depth at normal incidence, dry and unstrained.
+    pub fn Weave(depth:float64,anisotropy:float64,fuzz:float64) {
+        self.depth=Bound(depth,0,16,4.9);
+        self.anisotropy=Sat(anisotropy); self.fuzz=Sat(fuzz);
+    }
+    // Surface-to-source and surface-to-camera directions, in the same
+    // frame as the normal and yarn. New() starts with a Z-up studio setup.
+    pub fn Light(x:float64,y:float64,z:float64) {
+        const inv=InvLength(x,y,z); self.lightOk=inv>0;
+        if (self.lightOk) { self.lx=x*inv; self.ly=y*inv; self.lz=z*inv; }
+        else { self.lx=0; self.ly=0; self.lz=1; }
+    }
+    pub fn View(x:float64,y:float64,z:float64) {
+        const inv=InvLength(x,y,z); self.viewOk=inv>0;
+        if (self.viewOk) { self.vx=x*inv; self.vy=y*inv; self.vz=z*inv; }
+        else { self.vx=0; self.vy=0; self.vz=1; }
+    }
+
+    // stretch = posed/rest triangle area. A missing or collapsed triangle
+    // has no reliable stretch. Use the rest weave and mark the result invalid.
+    // A missing yarn tangent alone gives a valid isotropic result.
+    pub fn Sample(nx:float64,ny:float64,nz:float64,tx:float64,ty:float64,tz:float64,
+                  stretch:float64,wet:float64,cel:bool) {
+        const invN=InvLength(nx,ny,nz);
+        const areaOk=stretch>0 && stretch<=1e30;
+        self.valid=self.lightOk && self.viewOk && invN>0 && areaOk && wet>=0 && wet<=1;
+        var x=self.vx; var y=self.vy; var z=self.vz;
+        if (invN>0) { x=nx*invN; y=ny*invN; z=nz*invN; }
+        var nv=x*self.vx+y*self.vy+z*self.vz;
+        if (nv<0) { x= -x; y= -y; z= -z; nv= -nv; }
+        nv=Sat(nv);
+        const nl=Sat(x*self.lx+y*self.ly+z*self.lz);
+        const lv=Bound(self.lx*self.vx+self.ly*self.vy+self.lz*self.vz,-1,1,0);
+
+        const moisture=Sat(wet);
+        var area=1.0;
+        if (areaOk) { area=Bound(stretch,0.5,3,1); }
+        // Preserve yarn mass as a patch stretches. The finite grazing path
+        // accounts for light escaping around the sides of a knit loop.
+        const optical=self.depth/(area*(0.18+0.82*nv));
+        self.transmission=Math.Pow(2.718281828459045,-optical);
+        self.coverage=1-self.transmission;
+        self.roughness=Math.Max(0.08,self.dryRough*(1-0.48*moisture));
+
+        const tn=tx*x+ty*y+tz*z;
+        const ux=tx-tn*x; const uy=ty-tn*y; const uz=tz-tn*z;
+        const invT=InvLength(ux,uy,uz);
+        self.oriented=invT>0 && InvLength(tx,ty,tz)>1e-6*invT && invN>0;
+        var tv=0.0; var tl=0.0; var anis=0.0;
+        if (self.oriented) {
+            tv=(ux*self.vx+uy*self.vy+uz*self.vz)*invT;
+            tl=(ux*self.lx+uy*self.ly+uz*self.lz)*invT;
+            anis=self.anisotropy;
+        }
+        const edge=1-nv;
+        const pile=self.fuzz*edge*edge*(0.012+0.06*nl)*(1-moisture);
+        const spec=Highlight(nv,nl,tv,tl,lv,self.roughness,anis);
+        var direct=0.24+0.76*nl;
+        var glint=spec*(0.18+0.21*moisture)+pile;
+        if (cel) {
+            direct=0.35+0.42*Smooth((nl-0.22)/0.14)+0.23*Smooth((nl-0.71)/0.12);
+            glint=0.35*glint+0.011*Smooth((glint-0.004)/0.007)+0.023*Smooth((glint-0.021)/0.009);
+        }
+        self.sheen=self.coverage*Sat(glint);
+        const diffuse=self.coverage*(1-0.54*moisture)*direct*0.965;
+        const backing=self.transmission*direct;
+        self.r=Sat(self.dyeR*diffuse+self.liningR*backing+self.sheen);
+        self.g=Sat(self.dyeG*diffuse+self.liningG*backing+self.sheen);
+        self.b=Sat(self.dyeB*diffuse+self.liningB*backing+self.sheen);
+    }
+}
+
+pub fn New()->Material {
+    const m=new Material {
+        r:0,g:0,b:0,roughness:0.48,transmission:0,coverage:1,sheen:0,valid:false,oriented:false,
+        dyeR:0.008,dyeG:0.005,dyeB:0.010,dryRough:0.48,
+        liningR:0.45,liningG:0.22,liningB:0.153,depth:4.9,anisotropy:0.65,fuzz:0.22,
+        lx:0,ly:0,lz:1,lightOk:false,vx:0,vy: -1,vz:0,viewOk:true
+    };
+    m.Light(-0.45,-0.70,0.56);
+    return m;
+}
