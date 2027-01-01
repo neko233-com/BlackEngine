@@ -121,7 +121,7 @@ function Stop-Probe([int]$ExpectedUploads, [int]$ExpectedCommits=0) {
         throw "Unexpected embedded BAK1, device error or incorrect probe gain: $log"
     }
     if ($log -notmatch "(?m)^BE3 embedded bytes=$embeddedSize\r?$") { throw "Unexpected embedded texture: $log" }
-    if ($BaseScene -and ($log -notmatch "(?m)^BE2 resource=303 bytes=$($sceneBytes.Length) sha256=$sceneDigest\r?$" -or
+    if ($BaseScene -and ($log -notmatch "(?m)^BE2(?:/BEM3)? resource=303 bytes=$($sceneBytes.Length) sha256=$sceneDigest\r?$" -or
         $log -notmatch "(?m)^BE2 embedded triangles=$baseTriangles\r?$" -or
         $renderer.Required -ne $baseDepth)) {
         throw "Incorrect BE2 resource, GPU vertex count or texture depth: $log"
