@@ -132,3 +132,12 @@ Invoke-BeProcess $wang @('test','tests/Gesture.test.wang','--strict','--native')
 | 4 | 合批 | 100 个文本图元提交后 `batch_flush` 返回 **1** 次 draw call | PASS |
 | 5 | Text3D billboard | 前向 = normalize(pos − cam)，与相机方向一致 | PASS |
 | 6 | Text3D fixed | 保留作者给定朝向轴 | PASS |
+
+
+## 4. 固定高度虚拟列表：显式 SmoothScrollTo
+
+`VlSmoothScrollTo(vl,index,align,startUs,durationUs)` 为现有 retained-fixed 列表建立一次平滑滚动计划，不创建第二套列表或逐项控件。只支持已通过 `VlRetainedReady` 的固定高度配置；`align` 为 `top` / `center` / `bottom`，索引和目标偏移沿用原有对齐及边界限制。时间由调用者提供，单位为绝对微秒；持续时间为 1–60,000,000 微秒，结束时间先检查 int64 溢出。有效计划停止旧惯性，`Advance(nowUs)` 按绝对进度计算 smoothstep（t²(3−2t)），结束时精确落到目标。调用者独占一个活动计划并保证数据源在单次调用中稳定，不应混用两个计划或模拟线程；同一绝对时间的偏移不依赖中间采样次数。
+
+计划持有原列表的一次引用，`Active/Completed/Cancelled` 分别报告状态；非法创建为三个状态都 false，不改变列表。倒退时间拒绝，本计划仍有效；发现实际源数量、视口位置/尺寸、固定高度、间距、容量限制、缓存或外部偏移/速度改变时取消，不覆盖外部操作。显式 `Cancel()` 不改变当前列表位置。原 `VlScrollToIndex`、`VlSetVelocity`、`VlStep` 及可变高度配置保持原有行为。计划本身无逐帧分配，仍复用原有行控件、可见区与绘制路径；可见区首次扩大时可能增加行池，源标签回调仍可能分配，查询快照也可能创建对象。并非整个 UI 零分配或 FPS/GC 性能结论。
+
+实测：官方 Wang 1.0.11 Apple ARM64、`CWANG=0`，独立 `tests/virtual-smooth-scroll-contract/` strict 10 modules / 289 functions / 35 structs，ownership OK。三个小样本分别通过 Source 3/3 与 native 3/3（6 次实际通过）：同一时刻分区等价、行池预热后的构建数固定为 3、远端/居中/头部与原即时定位相同、倒退时间及外部几何/数量/偏移变化取消。十亿逻辑条目仅创建三个行控件，未分配十亿条数据。首次远端用例的可见首行预期误判了原有间隙规则；修正测试后两种定位均得到首行 999999997，前一行下边界刚好在视口上边界。最初的直接借用写入由 receiver-owned `VlSetVelocity` 委托修正。WBC 首个用例准备阶段拒绝（`E_WBC_INCOMPLETE: mandatory module global initializer cannot be lowered`，零实际执行），未重复。无实际 GUI、GPU、完整旧套件或物理设备验收。

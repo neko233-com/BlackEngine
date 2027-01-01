@@ -759,3 +759,72 @@ pub fn SparseRowRect(list:SparseVirtualList,index:int64)->VirtualLayoutMath.Rect
     return new VirtualLayoutMath.Rect{x:0.0,y:0.0,w:0.0,h:0.0};
 }
 pub fn SparseDraw(list:SparseVirtualList,b:VirtualListBatch.BatchBuilder){if(list.ready){VlDraw(list.base,b);}}
+
+
+// Explicit retained-fixed indexed scroll. One caller-clocked motion object
+// pins the existing list; no clock, per-frame motion allocation or new list.
+pub class SmoothScroll {
+    private owner:Rc<VirtualList>;private status:int32;
+    private startUs:int64;private lastUs:int64;private endUs:int64;
+    private start:float64;private target:float64;private expected:float64;
+    private count:int64;private x:float64;private y:float64;private w:float64;private h:float64;
+    private height:float64;private gap:float64;private cap:int64;
+    pub fn Active()->bool{return self.status==1;}
+    pub fn Completed()->bool{return self.status==2;}
+    pub fn Cancelled()->bool{return self.status==3;}
+    pub fn Cancel()->bool{
+        if(!self.Active()){return false;}self.status=3;return true;
+    }
+    // Absolute monotone caller time. A retrograde sample refuses without
+    // advancing; a changed geometry/count/offset cancels without touching it.
+    pub fn Advance(nowUs:int64)->bool{
+        if(!self.Active()||nowUs<self.lastUs){return false;}
+        const vl=self.owner.Get();
+        if(!vl.retained_fixed||vl.variable||!vl.RetainedReady()||
+           vl.source.Count()!=self.count||vl.view.x!=self.x||vl.view.y!=self.y||
+           vl.view.w!=self.w||vl.view.h!=self.h||vl.fixed_h!=self.height||
+           vl.spacing!=self.gap||vl.visible_cap!=self.cap||vl.scroll!=self.expected||
+           vl.velocity!=0.0||vl.cache.Len()!=0){self.status=3;return false;}
+        var next=self.target;
+        if(nowUs<self.endUs){
+            const elapsed=nowUs-self.startUs;const duration=self.endUs-self.startUs;
+            const t=(elapsed as float64)/(duration as float64);
+            const ease=t*t*(3.0-2.0*t);
+            next=self.start+(self.target-self.start)*ease;
+            next=CanvasClamp(next,Math.Min(self.start,self.target),Math.Max(self.start,self.target));
+        }
+        if(next!=self.expected){
+            vl.scroll=next;vl.Rebuild(true,-1,-1);
+            self.expected=vl.scroll;
+        }
+        self.lastUs=nowUs;
+        if(nowUs>=self.endUs){self.status=2;}
+        return true;
+    }
+}
+fn CanvasClamp(x:float64,lo:float64,hi:float64)->float64{
+    return Math.Max(lo,Math.Min(x,hi));
+}
+
+// Invalid plans are inactive (neither completed nor cancelled). The caller
+// keeps one exclusive motion; legacy direct offset/velocity changes remain
+// available, and an observed change invalidates this motion on Advance.
+pub fn VlSmoothScrollTo(vl:VirtualList,index:int64,align:string,startUs:int64,durationUs:int64)->SmoothScroll{
+    const n=vl.source.Count();
+    const p=new SmoothScroll{owner:Rc.New(vl),status:0,startUs:startUs,lastUs:startUs,endUs:startUs,
+        start:vl.scroll,target:vl.scroll,expected:vl.scroll,count:n,
+        x:vl.view.x,y:vl.view.y,w:vl.view.w,h:vl.view.h,height:vl.fixed_h,gap:vl.spacing,cap:vl.visible_cap};
+    if(!vl.retained_fixed||vl.variable||!vl.RetainedReady()||n<=0||
+       !VirtualListEvent.IsFinite(vl.scroll)||vl.cache.Len()!=0||
+       startUs<0||durationUs<=0||durationUs>60000000||startUs>9223372036854775807-durationUs||
+       (align!="top"&&align!="center"&&align!="bottom")){return p;}
+    const max=MaxOffset(vl);
+    if(vl.scroll<0.0||vl.scroll>max){return p;}
+    var idx=index;if(idx<0){idx=0;}if(idx>=n){idx=n-1;}
+    var target=RowTop(vl,idx);
+    if(align=="center"){target=target+vl.fixed_h/2.0-vl.view.h/2.0;}
+    else if(align=="bottom"){target=target+vl.fixed_h-vl.view.h;}
+    p.target=CanvasClamp(target,0.0,max);p.endUs=startUs+durationUs;
+    VlSetVelocity(vl,0.0);p.status=1;
+    return p;
+}
