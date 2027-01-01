@@ -11,11 +11,11 @@ Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 class BePresentation {
     struct Saved {
         unsigned handle=0,w=0,h=0,layers=0;
-        bool bc7=false;
+        bool bc7=false,wide=false;
         std::vector<float> vertices;
         std::vector<BYTE> pixels;
         unsigned upload(BeD3D12& gpu) const {
-            return layers ? gpu.texture(w,h,layers,pixels.data(),bc7)
+            return layers ? gpu.texture(w,h,layers,pixels.data(),bc7,wide)
                           : gpu.mesh(vertices.data(),vertices.size()*sizeof(float));
         }
     };
@@ -122,11 +122,11 @@ public:
         return meshId && !live.at(meshId).layers;
 #endif
     }
-    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false) try {
-        if (!BeD3D12::validTexture(w,h,layers,pixels)) return 0;
+    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false,bool wide=false) try {
+        if ((wide && bc7) || !BeD3D12::validTexture(w,h,layers,pixels,wide)) return 0;
         Saved item;
         item.w=w; item.h=h; item.layers=layers;
-        item.bc7=bc7;
+        item.bc7=bc7; item.wide=wide;
         item.pixels.assign(pixels,pixels+layers*(bc7 ? ((w+3)/4)*((h+3)/4)*16 : w*h*4));
         return save(std::move(item));
     } catch (const std::bad_alloc&) { return 0; }

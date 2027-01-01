@@ -132,17 +132,23 @@ function Get-BeEncodedLayers([byte[]]$Raw,[string]$Format,[string]$Dir,$Stats) {
     return ,$data
 }
 
-function Get-BeRawLayers([string[]]$Files,$Hashes,[string]$Dir,$Stats) {
+function Get-BeRawLayers([string[]]$Files,$Hashes,[string]$Dir,$Stats,[switch]$WideEmbeddedPng) {
     $recipe=(Get-BeTextureRecipe) -join ':'
+    if ($WideEmbeddedPng) {
+        if ($Files.Count -ne 1 -or [IO.Path]::GetExtension($Files[0]) -ine '.png') { throw 'WideEmbeddedPng requires one PNG source' }
+        $recipe+=':wide-embedded-png/1:'+(Get-BeSha256File "$PSScriptRoot/../src/tools/WidePng.wang")+':'+(Get-BeSha256File "$PSScriptRoot/../src/tools/CookWidePng.wang")
+    }
     $seen=@{};$ordered=[Collections.Generic.List[object]]::new()
     $miss=[Collections.Generic.List[object]]::new()
     foreach($file in $Files){
         $key=Get-BeLayerKey ($recipe+':'+[IO.Path]::GetExtension($file).ToLowerInvariant()+':'+$Hashes[$file])
         if(!$seen.ContainsKey($key)){
             $path=Get-BeLayerPath $Dir 'raw' $key
-            $bytes=Read-BeLayerCache $path (12+[Math]::Floor(16777216/$Files.Count))
+            $maxRaw=if($WideEmbeddedPng){33554444}else{12+[Math]::Floor(16777216/$Files.Count)}
+            $bytes=Read-BeLayerCache $path $maxRaw
             if($bytes){
-                try{& "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $bytes}
+                $wide=if($WideEmbeddedPng){@{WideEmbeddedPng=$true;EmbeddedPlatform='windows'}}else{@{}}
+                try{& "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $bytes @wide}
                 catch{$bytes=$null}
                 if($bytes -and $bytes[3] -ne 49){$bytes=$null}
             }
@@ -155,7 +161,7 @@ function Get-BeRawLayers([string[]]$Files,$Hashes,[string]$Dir,$Stats) {
     $Stats.decoded=$miss.Count
     if($miss.Count){
         $paths=@(foreach($item in $miss){$item.source})
-        $decoded=Invoke-BeTextureCook $paths $Hashes
+        $decoded=Invoke-BeTextureCook $paths $Hashes -WideEmbeddedPng:$WideEmbeddedPng
         if ($miss.Count -eq 1){$miss[0].raw=$decoded}
         else{
             $w=[BitConverter]::ToUInt16($decoded,4);$h=[BitConverter]::ToUInt16($decoded,6)

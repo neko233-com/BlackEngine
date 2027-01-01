@@ -211,8 +211,15 @@ struct TextureView {
     DWORD w{}, h{}, layers{};
     const BYTE* pixels = nullptr;
     bool bc7=false;
+    bool wide=false;
     bool decode(const BYTE* source,DWORD size,bool embedded=false) {
-        if (size<16 || size>16777228) return false;
+#ifdef BE_WIDE_EMBEDDED_PNG
+        wide=embedded;
+#else
+        wide=false;
+#endif
+        const DWORD maxBytes=wide ? 33554444u : 16777228u;
+        if (size<16 || size>maxBytes) return false;
         bc7=embedded && !std::memcmp(source,"BTB7",4);
         if (!std::memcmp(source,"BTX1",4)) {
             std::memcpy(&w,source+4,4);
@@ -224,7 +231,10 @@ struct TextureView {
             std::memcpy(&layers,source+8,4);
             if (layers<(bc7?1u:2u) || layers>64) return false;
         } else return false;
-        if (!w || !h || w>2048 || h>2048 || w*h>4194304/layers) return false;
+        if (wide && (bc7 || layers!=1 || std::memcmp(source,"BTX1",4))) return false;
+        const DWORD axis=wide ? 4096u : 2048u;
+        const DWORD pixelsMax=wide ? 8388608u : 4194304u;
+        if (!w || !h || w>axis || h>axis || w*h>pixelsMax/layers) return false;
         if (size!=12+layers*(bc7 ? ((w+3)/4)*((h+3)/4)*16 : w*h*4)) return false;
 #ifdef BE_PROJECT_SPRITES
         if (w!=512 || h!=512 || layers!=1) return false;
@@ -233,7 +243,13 @@ struct TextureView {
         return true;
     }
 
-    unsigned prepare(BePresentation& gpu) const { return gpu.texture(w,h,layers,pixels,bc7); }
+    unsigned prepare(BePresentation& gpu) const {
+#ifdef BE_WIDE_EMBEDDED_PNG
+        return gpu.texture(w,h,layers,pixels,bc7,wide);
+#else
+        return gpu.texture(w,h,layers,pixels,bc7);
+#endif
+    }
 };
 
 struct DetailMap {
@@ -259,7 +275,11 @@ struct DetailMap {
         static const BYTE white[] = {'B','T','X','1',1,0,0,0,1,0,0,0,255,255,255,255};
         const BYTE* source = embedded ? embedded : white;
         if (!file) size = embedded ? embeddedSize : sizeof(white);
-        if (size<16 || size>16777228) return false;
+        DWORD maxBytes=16777228;
+#ifdef BE_WIDE_EMBEDDED_PNG
+        if (!file) maxBytes=33554444;
+#endif
+        if (size<16 || size>maxBytes) return false;
         std::vector<BYTE> bytes(file ? size : 0);
         DWORD n;
         if (file && (!ReadFile(file,bytes.data(),size,&n,nullptr) || n!=size)) return false;

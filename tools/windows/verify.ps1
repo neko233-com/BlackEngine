@@ -1,9 +1,12 @@
 #requires -Version 7.5
 param([Parameter(Mandatory)][string]$Msi, [string]$BaseTexture, [string]$BaseAudio, [string]$Scene, [string]$GraphRgb, [string]$ExpectedIcon,
       [string]$BaseScene, [switch]$Game, [string]$Project, [switch]$Portrait, [switch]$Sprites,
-      [System.Collections.IDictionary]$Identity,
+      [System.Collections.IDictionary]$Identity,[switch]$WideEmbeddedPng,
       [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference = 'Stop'
+if ($WideEmbeddedPng -and (!$Game -or !$Project -or !$Identity -or $Sprites -or !$BaseTexture -or !$BaseScene)) {
+    throw 'WideEmbeddedPng verification requires an identified 3D project and embedded scene and texture'
+}
 $msiFile = Get-Item -LiteralPath $Msi
 . "$PSScriptRoot/identity.ps1"
 if ([bool]$Game -ne [bool]$Identity) { throw 'Project installation requires a player identity' }
@@ -79,5 +82,5 @@ if ($ExpectedIcon) {
     try { $bmp = $ico.ToBitmap(); try { $bmp.Save("$dir/app.png",[Drawing.Imaging.ImageFormat]::Png) } finally { $bmp.Dispose() } } finally { $ico.Dispose() }
     'Installed MSI icon and shortcut matched'
 }
-& "$PSScriptRoot/probe.ps1" $exe $dir -BaseTexture $BaseTexture -BaseAudio $BaseAudio -Scene $Scene -GraphRgb $GraphRgb -BaseScene $BaseScene -Game:$Game -Project $Project -Portrait:$Portrait -Sprites:$Sprites -Identity $Identity -GraphicsBackend $GraphicsBackend
+& "$PSScriptRoot/probe.ps1" $exe $dir -BaseTexture $BaseTexture -BaseAudio $BaseAudio -Scene $Scene -GraphRgb $GraphRgb -BaseScene $BaseScene -Game:$Game -Project $Project -Portrait:$Portrait -Sprites:$Sprites -Identity $Identity -GraphicsBackend $GraphicsBackend -WideEmbeddedPng:$WideEmbeddedPng
 "Installed and verified: $exe"

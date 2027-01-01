@@ -90,7 +90,7 @@ function Write-BeTextureFile([string]$Path,[byte[]]$Data,[ref]$Changed) {
         if ($Changed) { $Changed.Value=$true }
     } finally { [IO.File]::Delete($tmp) }
 }
-function Invoke-BeTextureCook([string[]]$Files,$Hashes) {
+function Invoke-BeTextureCook([string[]]$Files,$Hashes,[switch]$WideEmbeddedPng) {
     $root=Split-Path -Parent $PSScriptRoot
     $sandbox=$env:WANG_SANDBOX
     if ($sandbox) {
@@ -115,7 +115,8 @@ function Invoke-BeTextureCook([string[]]$Files,$Hashes) {
         $wang=Get-Wang
         Push-Location -LiteralPath $root
         try {
-            $app=Invoke-BeBuildBin -Wang $wang -Root $root -Entry 'src/tools/CookTexture.wang' -OutDir "$work/bin" -RequireOwnership -TimeoutSeconds 180 -SlotWaitSeconds 30 -ExtraArgs @('--backend','native','--no-plugins')
+            $entry=if($WideEmbeddedPng){'src/tools/CookWidePng.wang'}else{'src/tools/CookTexture.wang'}
+            $app=Invoke-BeBuildBin -Wang $wang -Root $root -Entry $entry -OutDir "$work/bin" -RequireOwnership -TimeoutSeconds 180 -SlotWaitSeconds 30 -ExtraArgs @('--backend','native','--no-plugins')
         } finally { Pop-Location }
         $lines=[Collections.Generic.List[string]]::new()
         Push-Location -LiteralPath $work
@@ -130,7 +131,8 @@ function Invoke-BeTextureCook([string[]]$Files,$Hashes) {
         }
         if ($lines.Count -ne 1 -or $lines[0] -cne 'BTX_OK') { throw 'Unexpected texture import result' }
         $bytes=[IO.File]::ReadAllBytes("$work/output.betex")
-        & "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $bytes
+        $wide=if($WideEmbeddedPng){@{WideEmbeddedPng=$true;EmbeddedPlatform='windows'}}else{@{}}
+        & "$PSScriptRoot/update-player.ps1" -Texture -ValidatePayload $bytes @wide
         return ,$bytes
     } finally { Close-BeRunCache $run }
 }

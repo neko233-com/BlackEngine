@@ -823,14 +823,21 @@ public:
     }
     void drop(unsigned id) { if (id) assets.erase(id); }
 
-    static bool validTexture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels) {
-        return pixels && w && h && layers && w<=2048 && h<=2048 && layers<=64 && w*h<=4194304/layers;
+    static bool validTexture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool wide=false) {
+#ifdef BE_WIDE_EMBEDDED_PNG
+        if (wide && layers!=1) return false;
+#else
+        if (wide) return false;
+#endif
+        const unsigned axis=wide ? 4096u : 2048u;
+        const unsigned pixelsMax=wide ? 8388608u : 4194304u;
+        return pixels && w && h && layers && w<=axis && h<=axis && layers<=64 && w*h<=pixelsMax/layers;
     }
     static bool validMesh(const float* data,size_t bytes) {
         return data && bytes && bytes%132==0 && bytes<=1048576*132;
     }
-    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false) try {
-        if (!validTexture(w,h,layers,pixels)) return 0;
+    unsigned texture(unsigned w,unsigned h,unsigned layers,const BYTE* pixels,bool bc7=false,bool wide=false) try {
+        if ((wide && bc7) || !validTexture(w,h,layers,pixels,wide)) return 0;
         auto desc=textureDesc(w,h,layers,bc7 ? DXGI_FORMAT_BC7_UNORM : rgba);
         const UINT rows=bc7 ? (h+3)/4 : h;
         const UINT rowBytes=bc7 ? ((w+3)/4)*16 : w*4;

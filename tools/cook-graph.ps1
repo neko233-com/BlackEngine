@@ -10,10 +10,12 @@ param(
     [string]$Project,
     [string]$AuditProfile,
     [switch]$Rebuild,
-    [switch]$Inspect
+    [switch]$Inspect,
+    [switch]$WideEmbeddedPng
 )
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
+if ($WideEmbeddedPng -and $Platform -cne 'windows') { throw 'WideEmbeddedPng is Windows-only' }
 . "$PSScriptRoot/wang.ps1"
 . "$PSScriptRoot/texture-source.ps1"
 function File-Hash([string]$Path) {
@@ -136,6 +138,7 @@ $inputs = [Dictionary[string,string]]::new([StringComparer]::Ordinal)
 $recipes = @{}
 $extensions = @{scene='bemesh'; texture='betex'; audio='beaudio'}
 $limits = @{scene=138674680; texture=16777228; audio=6291456}
+if ($WideEmbeddedPng) { $limits.texture=33554444 }
 $source = (Get-Item -LiteralPath $Graph).FullName
 if ([IO.FileInfo]::new($source).Length -gt 262144 -or [IO.File]::GetAttributes($source) -band [IO.FileAttributes]::ReparsePoint) {
     throw 'Invalid graph source'
@@ -160,7 +163,7 @@ function Cook-Leaf($leaf,[string]$Id,[string]$Tint) {
     if ($type -eq 'rgb') { return }
     if ($Platform -and $type -eq 'texture') {
         $hashes=$null
-        $r=& "$PSScriptRoot/cook-texture.ps1" -Texture $leaf.Value -Platform $Platform -Cache (Join-Path $base.FullName 'textures') -Rebuild:$Rebuild -CacheOnly -PassThru -SourceHashes ([ref]$hashes)
+        $r=& "$PSScriptRoot/cook-texture.ps1" -Texture $leaf.Value -Platform $Platform -Cache (Join-Path $base.FullName 'textures') -Rebuild:$Rebuild -CacheOnly -PassThru -SourceHashes ([ref]$hashes) -WideEmbeddedPng:$WideEmbeddedPng
         $leaf.Path=$r.path;$leaf.Digest=$r.sha256.ToLowerInvariant();$leaf.Limit=$limits.texture
         $plan.TextureCook=$r
         if($r.cacheHit){$hits.Add($Id)}else{$misses.Add($Id)}
