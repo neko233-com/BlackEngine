@@ -1106,6 +1106,11 @@ pub class MorphPalette {
     private count:int32; private values:List<float64>;
     pub fn IsValid() -> bool { return self.valid; }
     pub fn ErrorText() -> string { return self.problem; }
+    // Receiver-owned fixed storage; caller must complete all validation.
+    fn ReplaceValidated(values:List<float64>) {
+        var i:int32=0;
+        while (i<values.Len()) { self.values.Set(i,values.Get(i)); i+=1; }
+    }
 }
 
 fn PaletteError(error:string) -> MorphPalette {
@@ -1117,6 +1122,12 @@ fn PaletteError(error:string) -> MorphPalette {
 pub class MorphRestRig {
     ok:bool; error:string; source:string;
     nodes:List<Node>; order:List<int32>; joints:List<int32>; inverse:List<float64>;
+}
+
+// A detached animation-only descriptor, copied once for a shareable rig.
+// It carries no base positions, indices, textures, bones or morph deltas.
+pub class MorphAnimationRig {
+    rest:MorphRestRig; clips:List<Clip>;
 }
 
 fn RestCopyFloats(values:List<float64>) -> List<float64> {
@@ -1165,6 +1176,27 @@ pub class PositionMorphAsset {
             inverse:RestCopyFloats(self.assetCore.inverse)};
     }
 
+    pub fn CopyAnimationRig() -> MorphAnimationRig {
+        const rest=self.CopyRestRig();
+        const clips:List<Clip> = List.New();
+        if (!rest.ok) { return new MorphAnimationRig {rest:rest,clips:clips}; }
+        var i:int32=0;
+        while (i<self.assetCore.clips.Len()) {
+            const src=self.assetCore.clips.Get(i);
+            const tracks:List<Track> = List.New();
+            var k:int32=0;
+            while (k<src.tracks.Len()) {
+                const tr=src.tracks.Get(k);
+                tracks.Push(new Track {node:tr.node,path:tr.path,mode:tr.mode,
+                    times:RestCopyFloats(tr.times),values:RestCopyFloats(tr.values)});
+                k+=1;
+            }
+            clips.Push(new Clip {name:src.name,duration:src.duration,tracks:tracks});
+            i+=1;
+        }
+        return new MorphAnimationRig {rest:rest,clips:clips};
+    }
+
     pub fn Position(vertex:int32,weight:float64) -> MorphPoint {
         if (!self.valid || vertex<0 || vertex>=self.VertexCount() || !Finite(weight)) { return PointError("invalid morph position request"); }
         const p=vertex*3;
@@ -1175,26 +1207,40 @@ pub class PositionMorphAsset {
         return new MorphPoint {ok:true,error:"",x:x,y:y,z:z};
     }
 
-    // Exact affine 4x4 matrices in glTF column-major order, copied once.
-    // The fingerprint is the existing runtime identity hint, not security.
-    pub fn PreparePalette(source:string,values:List<float64>) -> MorphPalette {
-        if (!self.valid || source!=self.Fingerprint()) { return PaletteError("invalid morph palette source"); }
-        const count=self.JointCount();
-        if (values.Len()!=count*16) { return PaletteError("invalid morph palette shape"); }
+    fn PaletteProblem(source:string,values:List<float64>) -> string {
+        if (!self.valid || source!=self.Fingerprint()) { return "invalid morph palette source"; }
+        if (values.Len()!=self.JointCount()*16) { return "invalid morph palette shape"; }
         var i:int32=0;
         while (i<values.Len()) {
-            if (!Affine(values,i)) { return PaletteError("invalid morph palette matrix"); }
+            if (!Affine(values,i)) { return "invalid morph palette matrix"; }
             var k:int32=0;
             while (k<16) {
-                if (!FitsMorph(values.Get(i+k))) { return PaletteError("morph palette outside finite float32 range"); }
+                if (!FitsMorph(values.Get(i+k))) { return "morph palette outside finite float32 range"; }
                 k+=1;
             }
             i+=16;
         }
+        return "";
+    }
+
+    // Exact affine 4x4 matrices in glTF column-major order, copied once.
+    // The fingerprint is the existing runtime identity hint, not security.
+    pub fn PreparePalette(source:string,values:List<float64>) -> MorphPalette {
+        const issue=self.PaletteProblem(source,values);
+        if (issue!="") { return PaletteError(issue); }
         const owned:List<float64> = List.New();
-        i=0;
+        var i:int32=0;
         while (i<values.Len()) { owned.Push(values.Get(i)); i+=1; }
-        return new MorphPalette {valid:true,problem:"",source:source,count:count,values:owned};
+        return new MorphPalette {valid:true,problem:"",source:source,count:self.JointCount(),values:owned};
+    }
+
+    // Refresh the fixed owned snapshot in place only after every value
+    // passes. Refusal leaves the previous published coordinates available.
+    pub fn RefreshPalette(palette:MorphPalette,values:List<float64>) -> bool {
+        if (!self.valid || !palette.valid || palette.count!=self.JointCount() ||
+            palette.values.Len()!=self.JointCount()*16 || self.PaletteProblem(palette.source,values)!="") { return false; }
+        palette.ReplaceValidated(values);
+        return true;
     }
 
     // Apply bind-space position delta before the existing skin formula.

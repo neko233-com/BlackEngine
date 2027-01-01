@@ -179,3 +179,29 @@ refusals. The preceding three PositionMorph cases were not rerun.
 WBC retains the previous accessor graph limitation and was not rerun.
 No animated pose, animated morph weights, renderer/GPU, installed package
 or other-platform claim.
+
+
+### Shared skeletal animation pose
+
+`SkinPose.PrepareMorphAnimatedRig(asset)` copies the accepted skeleton and
+skeletal TRS clips once into a private geometry-free rig shared among
+actors. `TryNewMorphAnimatedPose(asset, rig)` owns independent existing
+Pose buffers and a checked private palette. `Sample(asset, rig, clip,
+seconds, blend)` stages the same existing skeletal pose before validating
+and refreshing the fixed palette; publication uses the same rig. A
+refusal retains the previous palette (an unexpected failed publish
+restores it or invalidates the pose). `Hold()` retains the actor's
+current blend origin. No new full rig, vertex or palette list is
+allocated during each sample. The morph weight remains an explicit
+`Coordinate(asset, vertex, axis, weight)` scalar: animated morph weights
+and renderer integration are still separate.
+
+Official Mac ARM64 Wang 1.0.11 CWANG=0: strict ownership 9 modules / 307
+functions / 68 structs. The new shared-rig case and the affected prior
+palette case each passed Source 1/1 and native 1/1 (four executions).
+Two actors sample different times, blend from a held frame, refuse
+invalid/foreign samples without changing the prior coordinate, and
+validate detached clip data and in-place palette refresh. Prior WBC
+accessor graph limitation was not rerun; no full historical suite,
+actual multi-clip vbuilder handoff, animated morph weight, renderer/GPU,
+installed package or other-platform claim.
