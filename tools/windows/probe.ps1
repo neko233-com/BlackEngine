@@ -1,9 +1,12 @@
 # Independent channels, then BE4: hot replacement and offline restart.
 # No player process receives a source asset path.
 param([string]$Exe,[string]$OutputDir,[string]$BaseTexture,[string]$BaseAudio,[string]$Scene,[string]$GraphRgb,[string]$BaseScene,
-      [switch]$Game,[string]$Project,[switch]$Portrait,[switch]$Sprites,[System.Collections.IDictionary]$Identity,[string]$ProbeAtlas,
+      [switch]$Game,[string]$Project,[switch]$Portrait,[switch]$Sprites,[System.Collections.IDictionary]$Identity,[string]$ProbeAtlas,[switch]$WideEmbeddedPng,
       [ValidateSet('d3d12')][string]$GraphicsBackend='d3d12')
 $ErrorActionPreference = 'Stop'
+if ($WideEmbeddedPng -and (!$Game -or !$Project -or !$Identity -or $Sprites -or !$BaseTexture -or !$BaseScene)) {
+    throw 'WideEmbeddedPng probe requires an identified 3D project and embedded scene and texture'
+}
 . "$PSScriptRoot/renderer-probe.ps1"
 $rendererName = $GraphicsBackend.ToUpperInvariant()
 $dir = [IO.Directory]::CreateDirectory($OutputDir).FullName
@@ -52,7 +55,7 @@ $updater = Join-Path (Split-Path -Parent $Exe) 'update-player.ps1'
 $bundleUpdater = Join-Path (Split-Path -Parent $Exe) 'update-bundle.ps1'
 $embeddedDepth = 1
 if ($BaseTexture) {
-    & $updater -Texture -EmbeddedPlatform windows -ValidatePayload ([IO.File]::ReadAllBytes($BaseTexture)) -LayerCount ([ref]$embeddedDepth)
+    & $updater -Texture -EmbeddedPlatform windows -ValidatePayload ([IO.File]::ReadAllBytes($BaseTexture)) -LayerCount ([ref]$embeddedDepth) -WideEmbeddedPng:$WideEmbeddedPng
     $textureDigest = (Get-FileHash -LiteralPath $BaseTexture).Hash
 }
 if ($BaseScene) {

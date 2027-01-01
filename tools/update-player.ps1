@@ -14,6 +14,7 @@ param(
     [Parameter(ParameterSetName='Check')][ref]$LayerCount,
     [Parameter(ParameterSetName='Check')][string]$EmbeddedPlatform,
     [Parameter(ParameterSetName='Check')][switch]$Independent,
+    [Parameter(ParameterSetName='Check')][switch]$WideEmbeddedPng,
     [switch]$Scene,
     [switch]$Texture,
     [switch]$Sprites,
@@ -44,10 +45,14 @@ if ($PSBoundParameters.ContainsKey('PairedTexture') -and (!$Scene -or !$PairedTe
     throw 'PairedTexture requires a nonempty texture and a bundle scene'
 }
 if (($Texture -and $Scene) -or ($Audio -and ($Texture -or $Scene))) { throw 'Select only one asset type' }
+if ($WideEmbeddedPng -and ($EmbeddedPlatform -cne 'windows' -or $Sprites -or $Independent -or
+    (!$Texture -and !($Scene -and $PairedTexture)))) {
+    throw 'WideEmbeddedPng is limited to Windows embedded PNG texture preflight'
+}
 $kind, $index, $suffix, $record, $limit = if ($Audio) {
     "BE5","audio.txt","beaudio","accepted.be5",6291456
 } elseif ($Texture) {
-    "BE3","texture.txt","betex","accepted.be3",16777228
+    "BE3","texture.txt","betex","accepted.be3",$(if ($WideEmbeddedPng) {33554444} else {16777228})
 } elseif ($Scene) {
     "BE2","scene.txt","bemesh","accepted.be2",$(if ($PSCmdlet.ParameterSetName -eq 'Check') {138674680} else {8650836})
 } else { "BE1","manifest.txt","rgb","accepted.be1",3 }
@@ -107,7 +112,8 @@ function Verify-Manifest([string]$Text) {
     return @{ Version=[int]$Matches[1]; Hash=$Matches[2] }
 }
 function Texture-Depth([byte[]]$Data) {
-    if (![BitConverter]::IsLittleEndian -or $Data.Length -lt 16 -or $Data.Length -gt 16777228) { throw 'Invalid texture header' }
+    $maxBytes=if ($WideEmbeddedPng) {33554444} else {16777228}
+    if (![BitConverter]::IsLittleEndian -or $Data.Length -lt 16 -or $Data.Length -gt $maxBytes) { throw 'Invalid texture header' }
     $blocks=$false
     switch -CaseSensitive ($ascii.GetString($Data,0,4)) {
         { ($_ -ceq 'BTA4' -and $EmbeddedPlatform -in 'ios','android') -or
@@ -131,8 +137,13 @@ function Texture-Depth([byte[]]$Data) {
         }
         default { throw 'Invalid texture header' }
     }
-    if ($width -lt 1 -or $width -gt 2048 -or $height -lt 1 -or $height -gt 2048 -or
-        1L*$width*$height*$depth -gt 4194304) { throw 'Invalid texture dimensions or length' }
+    $axis=if ($WideEmbeddedPng) {4096} else {2048}
+    $pixels=if ($WideEmbeddedPng) {8388608} else {4194304}
+    if ($WideEmbeddedPng -and ($ascii.GetString($Data,0,4) -cne 'BTX1' -or $depth -ne 1)) {
+        throw 'WideEmbeddedPng requires one uncompressed BTX1 layer'
+    }
+    if ($width -lt 1 -or $width -gt $axis -or $height -lt 1 -or $height -gt $axis -or
+        1L*$width*$height*$depth -gt $pixels) { throw 'Invalid texture dimensions or length' }
     $stride=if($blocks){16L*(($width+3) -shr 2)*(($height+3) -shr 2)}else{4L*$width*$height}
     if ($Data.Length -ne 12+$stride*$depth) { throw 'Invalid texture dimensions or length' }
     if ($Sprites -and ($width -ne 512 -or $height -ne 512 -or $depth -ne 1)) {

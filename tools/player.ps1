@@ -39,7 +39,8 @@ param(
     [switch]$ReadbackOnly,
     [string]$CompareProject,
     [switch]$AdaptiveDisplay,
-    [switch]$Msaa4
+    [switch]$Msaa4,
+    [switch]$WideEmbeddedPng
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
@@ -65,10 +66,16 @@ if ($Msaa4 -and ($Target -ne 'windows' -or !$Project -or $EditorPlay -or $Readba
 if ($Msaa4 -and $GraphicsBackend -notin 'auto','dx12','d3d12') {
     throw 'Msaa4 requires the Windows D3D12 backend'
 }
+if ($WideEmbeddedPng -and ($Target -ne 'windows' -or !$Project -or $EditorPlay -or $ReadbackOnly -or $comparison -or $Bundle)) {
+    throw 'WideEmbeddedPng requires a Windows project Player outside Editor Play, readback and bundle modes'
+}
 $presentationOptions=@{}
 $signedCodeOptions=@{}
 $presentationRequested=$PSBoundParameters.ContainsKey('PresentationUrl') -or $PSBoundParameters.ContainsKey('PresentationPublicKey') -or $PSBoundParameters.ContainsKey('PresentationChannel')
 $signedCodeRequested=$PSBoundParameters.ContainsKey('SignedCodeUrl') -or $PSBoundParameters.ContainsKey('SignedCodePublicKey') -or $PSBoundParameters.ContainsKey('SignedCodeChannel') -or $PSBoundParameters.ContainsKey('SignedCodeMinimumEpoch')
+if ($WideEmbeddedPng -and ($presentationRequested -or $signedCodeRequested -or $WatchCode)) {
+    throw 'WideEmbeddedPng is limited to the static embedded Player path'
+}
 if($presentationRequested -or $signedCodeRequested){
     if(!$Project -or $PreviewOnly -or $WatchCode -or $ReadbackOnly -or $comparison -or $AuditProfile){
         throw 'Online update channels require a formal project Player build'
@@ -223,6 +230,7 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     $androidIdentity = @{Package=$identity.applicationId;Label=$identity.title;VersionCode=$identity.build;VersionName=$identity.version}
     $sprites = $meta.template -ceq 'demo2d'
     if ($Msaa4 -and $sprites) { throw 'Msaa4 supports 3D projects only' }
+    if ($WideEmbeddedPng -and $sprites) { throw 'WideEmbeddedPng supports 3D projects only' }
     if ($hud -and $sprites) { throw 'The player-position HUD requires a 3D gameplay project' }
     $keyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$sprites
     $keyboardFingerprint = $keyboardMap -join ','
@@ -273,7 +281,7 @@ if ($Graph) {
     foreach ($arg in 'Scene','Texture','Audio') {
         if ($PSBoundParameters.ContainsKey($arg)) { throw "Graph cannot be combined with $arg" }
     }
-    $plan=& "$PSScriptRoot/cook-graph.ps1" -Graph $Graph -Project $Project -AssetGroup $AssetGroup -Platform $Target -Cache "$cacheRoot/graph-cache" @audit
+    $plan=& "$PSScriptRoot/cook-graph.ps1" -Graph $Graph -Project $Project -AssetGroup $AssetGroup -Platform $Target -Cache "$cacheRoot/graph-cache" -WideEmbeddedPng:$WideEmbeddedPng @audit
     "Assets: cooked=$($plan.Cooked -join ',') reused=$($plan.Reused -join ',')"
     if($audit.Count -and $plan.Audit.replaced -ne $plan.Audit.declared){
         throw 'Player requires a graph-only audit selection. Use audit stage separately for custom file sets.'
@@ -362,6 +370,7 @@ try {
     $asset = @{Width=$Width; Height=$Height}
     if ($AdaptiveDisplay) { $asset.AdaptiveDisplay=$true }
     if ($Msaa4) { $asset.Msaa4=$true }
+    if ($WideEmbeddedPng) { $asset.WideEmbeddedPng=$true }
     if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {
@@ -381,10 +390,10 @@ try {
     }
     $layers = 1
     if ($Texture) {
-        $cooked=if($Graph){$plan.TextureCook}else{& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Platform $Target -PassThru -CacheOnly}
+        $cooked=if($Graph){$plan.TextureCook}else{& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Platform $Target -PassThru -CacheOnly -WideEmbeddedPng:$WideEmbeddedPng}
         $asset.BaseTexture=$cooked.path
         "Texture: $($cooked.format) cacheHit=$($cooked.cacheHit) decoded=$($cooked.decoded) encoded=$($cooked.encoded) bytes=$($cooked.bytes)"
-        & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform $Target -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers)
+        & "$PSScriptRoot/update-player.ps1" -Texture -EmbeddedPlatform $Target -Sprites:$sprites -ValidatePayload ([IO.File]::ReadAllBytes($asset.BaseTexture)) -LayerCount ([ref]$layers) -WideEmbeddedPng:$WideEmbeddedPng
         # Windows verification also exercises signed, portable BTX1 updates.
         if($Target -eq 'windows' -and $sprites -and $cooked.format -eq 'bc7'){
             $asset.ProbeAtlas=(& "$PSScriptRoot/cook-texture.ps1" -Texture $Texture -Cache "$cacheRoot/graph-cache/textures" -PassThru -CacheOnly).path
