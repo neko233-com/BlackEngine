@@ -205,3 +205,38 @@ validate detached clip data and in-place palette refresh. Prior WBC
 accessor graph limitation was not rerun; no full historical suite,
 actual multi-clip vbuilder handoff, animated morph weight, renderer/GPU,
 installed package or other-platform claim.
+
+
+### Animated POSITION morph weight reference (opt-in)
+
+`ReadWeightAnimatedPositionMorph(data)` adds a separate
+`PositionMorphWeights/1` CPU reference profile. It admits one mesh and
+one mesh-owning node, one dense FLOAT VEC3 POSITION target per primitive,
+and optionally one matching dense FLOAT VEC3 NORMAL target only when
+every component is finite numeric zero. Nonzero NORMAL, TANGENT,
+sparse/multiple targets and unsupported weight interpolation are refused.
+Existing `Read`, `ReadBundle` and `ReadPositionMorph` keep their previous
+admission rules. An optional weight channel per clip targets the exact
+mesh-owning node, uses dense FLOAT SCALAR keys and LINEAR or STEP, and
+extends the clip duration when its last key is later than the last TRS
+key. Missing channels use the node weight override, mesh default, then
+zero. `TryNewWeightAnimatedPose(asset, rig)` publishes the sampled weight
+with the existing checked skeletal palette; invalid samples retain the
+previous state, and `Hold()` captures the blend origin. The explicit
+scalar pose API remains independent and intentionally overrides weights.
+Deltas apply before skinning; no renderer/GPU admission is implied.
+
+Official Mac ARM64 Wang 1.0.11 CWANG=0: strict ownership 9 modules / 332
+functions / 72 structs. Two new cases (default precedence, separate
+weight duration, STEP/LINEAR and blend/atomic refusal; zero NORMAL and
+malformed refusal) and one affected old palette/refusal case passed
+Source 3/3 and native 3/3. Prior WBC accessor graph limitation was not
+rerun. Dedicated CLI strict ownership 17 modules / 482 functions / 97
+structs and a native ARM64 build also passed. The genuine vbuilder
+two-clip GLB (7644 bytes, SHA-256
+`7fad02ebaceff4f9123bd380feed4a26b4778d4a24ea8ed6352a2efa284045ab`)
+was consumed unchanged: each of Source and native produced three
+matching positive coordinate samples and two expected nonzero refusals.
+See [the developer CLI evidence](../../docs/gltf-import.md). No full
+historical suite, installed package, renderer/GPU, nonzero normal morph,
+or other-platform claim.

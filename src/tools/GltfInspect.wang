@@ -7,6 +7,8 @@ import FileSystem;
 import "../../packages/wang-gltf/src/lib.wang" as ModGltf;
 import "../../packages/wang-gltf/src/SkinnedAsset.wang" as ModSkinnedAsset;
 import "../render/SkinUpload.wang" as ModSkinUpload;
+import "../../packages/wang-gltf/src/SkinPose.wang" as ModSkinPose;
+import JsonWire;
 @Version("1")
 
 class Loaded {
@@ -113,8 +115,99 @@ fn InspectSkinned(data: bytes) -> string {
         ",\"sampledClips\":" + ToString(i) + ",\"clipsTruncated\":" + ToString(i < asset.clips.Len());
 }
 
+// Explicit developer CPU reference. Parse every selector before any read.
+fn MorphReferenceInteger(text:string) -> int64 {
+    if (text.Len()<1 || text.Len()>20) { Panic("invalid position morph reference integer"); }
+    const raw=text.AsBytes();
+    const value=JsonWire.read_i64_window(raw,0,raw.Len());
+    if (!value.ok) { Panic("invalid position morph reference integer"); }
+    return value.value;
+}
+
+fn InspectPositionMorphReference(args:[string],animated:bool) {
+    if ((!animated && args.Len()!=6) || (animated && args.Len()!=5)) {
+        Panic("Usage: gltf-inspect <input.glb> --position-morph-reference <clip-index> <time-us> <weight-milli> <vertex-index> | --animated-position-morph-reference <clip-index> <time-us> <vertex-index>");
+    }
+    const clip=MorphReferenceInteger(args.Get(2));
+    const timeUs=MorphReferenceInteger(args.Get(3));
+    var weightMilli:int64=0;
+    var vertex:int64=0;
+    if (animated) { vertex=MorphReferenceInteger(args.Get(4)); }
+    else { weightMilli=MorphReferenceInteger(args.Get(4)); vertex=MorphReferenceInteger(args.Get(5)); }
+    // Keep integer-to-float conversion exactly representable before scaling.
+    if (clip< -1 || clip>2147483647 || vertex<0 || vertex>2147483647 ||
+        timeUs<0 || timeUs>2147483000000 || (clip== -1 && timeUs!=0) ||
+        weightMilli< -9007199254740991 || weightMilli>9007199254740991) {
+        Panic("position morph reference selector outside range");
+    }
+    const input=args.Get(0);
+    // This offline reference entry has a bounded held-file budget; it is
+    // independent of the regular importer and its larger library ceilings.
+    const opened=FileSystem.read_byte_buf_limited_large(input,8388608);
+    if (!opened.ok) { Panic("Invalid position morph GLB input: "+opened.kind); }
+    const asset=ModSkinnedAsset.ReadWeightAnimatedPositionMorph(opened.data);
+    if (!asset.IsValid()) { Panic("Invalid position morph GLB: "+asset.ErrorText()); }
+    const rig=ModSkinPose.PrepareMorphAnimatedRig(asset);
+    if (!rig.IsValid()) { Panic("Invalid position morph rig: "+rig.ErrorText()); }
+    if (clip>=rig.ClipCount() || vertex>=asset.VertexCount()) { Panic("position morph reference selector outside asset"); }
+    const seconds=(timeUs as float64)/1000000.0;
+    var weight=(weightMilli as float64)/1000.0;
+    var x=0.0; var y=0.0; var z=0.0;
+    var weightMode="explicit";
+    var extra=",\"weightMilli\":"+ToString(weightMilli);
+    if (animated) {
+        weightMode="animated"; extra="";
+        const pose=ModSkinPose.TryNewWeightAnimatedPose(asset,rig);
+        if (!pose.IsValid() || !pose.Sample(asset,rig,clip as int32,seconds,1.0)) {
+            Panic("Invalid animated position morph pose: "+pose.ErrorText());
+        }
+        weight=pose.Weight();
+        const px=pose.Coordinate(asset,vertex as int32,0);
+        const py=pose.Coordinate(asset,vertex as int32,1);
+        const pz=pose.Coordinate(asset,vertex as int32,2);
+        if (!px.ok || !py.ok || !pz.ok) { Panic("Invalid position morph coordinate"); }
+        x=px.value; y=py.value; z=pz.value;
+    } else {
+        // Explicit scalar overrides are intentional, not silent weight-track loss.
+        if (!asset.ValidateWeight(weight)) { Panic("Invalid explicit position morph weight"); }
+        const pose=ModSkinPose.TryNewMorphAnimatedPose(asset,rig);
+        if (!pose.IsValid() || !pose.Sample(asset,rig,clip as int32,seconds,1.0)) {
+            Panic("Invalid position morph pose: "+pose.ErrorText());
+        }
+        const px=pose.Coordinate(asset,vertex as int32,0,weight);
+        const py=pose.Coordinate(asset,vertex as int32,1,weight);
+        const pz=pose.Coordinate(asset,vertex as int32,2,weight);
+        if (!px.ok || !py.ok || !pz.ok) { Panic("Invalid position morph coordinate"); }
+        x=px.value; y=py.value; z=pz.value;
+    }
+    var name="";
+    var duration=0.0;
+    if (clip>=0) { name=rig.ClipName(clip as int32); duration=rig.ClipDuration(clip as int32); }
+    const nameOmitted=name.Len()>128;
+    if (nameOmitted) { name=""; }
+    // Deliberately not the ordinary/skinned asset-inspector success format;
+    // this cannot signal render admission or trigger asset metadata.
+    Io.Println("\{\"format\":\"blackengine.gltf-position-morph-reference/1\",\"ok\":true"+
+        ",\"profile\":\"PositionMorphWeights/1\",\"renderable\":false,\"input\":"+Json.Stringify(Json.FromString(input))+
+        ",\"fingerprint\":"+Json.Stringify(Json.FromString(asset.Fingerprint()))+
+        ",\"vertices\":"+ToString(asset.VertexCount())+",\"joints\":"+ToString(asset.JointCount())+
+        ",\"clips\":"+ToString(rig.ClipCount())+",\"clip\":"+ToString(clip)+
+        ",\"clipName\":"+Json.Stringify(Json.FromString(name))+",\"clipNameOmitted\":"+ToString(nameOmitted)+
+        ",\"clipDurationSeconds\":"+ToString(duration)+",\"timeUs\":"+ToString(timeUs)+
+        ",\"weightMode\":"+Json.Stringify(Json.FromString(weightMode))+",\"weight\":"+ToString(weight)+extra+
+        ",\"vertex\":"+ToString(vertex)+",\"coordinate\":["+ToString(x)+","+ToString(y)+","+ToString(z)+"]}");
+}
+
 // Shared entry for the installed CLI and the isolated tool project.
 pub fn Inspect(args: [string]) {
+    if (args.Len()>=2 && args.Get(1)=="--position-morph-reference") {
+        InspectPositionMorphReference(args,false);
+        return;
+    }
+    if (args.Len()>=2 && args.Get(1)=="--animated-position-morph-reference") {
+        InspectPositionMorphReference(args,true);
+        return;
+    }
     if (args.Len() < 1 || args.Len() > 2 || (args.Len() == 2 && args.Get(1) != "--skinned")) {
         Panic("Usage: gltf-inspect <input.gltf|input.glb> [--skinned]");
     }

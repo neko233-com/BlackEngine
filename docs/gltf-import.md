@@ -67,3 +67,27 @@ pwsh -NoProfile -File ./tools/cook-scene.ps1 -Scene assets/models.scene.json -Ou
 官方 Mac ARM64 Wang 1.0.11、CWANG=0，独立 GltfInspect 工程严格所有权检查通过（17 模块 / 411 函数 / 81 结构体）。实际 vbuilder 生成的 4524 B 自包含蒙皮 GLB，SHA-256 `089d8a783f1d09b0738d1ae5d91bf9d2a2a21635a4ff50641e63f86aacc6f5ce`，通过 Source 与独立 native CLI 的 `--skinned`，两端 JSON 完全一致：24 顶点、12 三角形、1 网格 / skin / 关节 / 动画，采样 `custom_gear_clip` 起点，60 关节预算下 1 批次、0 纹理与外部 buffer。真实 ARM64 native 可执行文件 646640 B，SHA-256 `ef5e2359203dab05ab6e0610d71e2047cbefe6f585bdf44f258318b528e8d10c`。
 
 同一 vbuilder 实际生成的合法 morph GLB（5940 B，SHA-256 `3659c818a5c616ba8e678b6682d661bdef84de30e231e9c4c8d3691fd7525772`）两端明确非零退出：`Invalid skinned GLB: unsupported morph mesh 0`；没有成功 JSON 或元数据侧车，未静默丢弃 morph。原模型哈希不变，本次独占测试副本与编译产物已清理。仅证明上述独立 headless CPU 导入路径；未重新验证项目资产 GUID 管线、PowerShell 调度、Full 打包、GPU/可见渲染或其他平台。
+
+
+## 双片段 POSITION morph 动画 CPU 参考（2027-01-01）
+
+独立开发工具新增两种显式模式，不改变普通资产检查、`--skinned` 或项目 GUID 管线：
+
+```text
+gltf-inspect <input.glb> --animated-position-morph-reference <clip-index> <time-us> <vertex-index>
+gltf-inspect <input.glb> --position-morph-reference <clip-index> <time-us> <weight-milli> <vertex-index>
+```
+
+首种按 GLB 权重轨道（LINEAR/STEP，无轨道则 node > mesh > 0）采样；第二种故意覆盖为显式标量权重。时间是整数微秒，顶点和片段为零基索引，片段 -1 表示静止姿态且时间须为 0。输入文件上限 8 MiB，选择参数先校验再读文件。输出为独立的 `blackengine.gltf-position-morph-reference/1` CPU 坐标报告，`renderable=false`，不生成元数据侧车。该 opt-in 路径只支持单一稠密 POSITION 目标；可附带全分量均为有限数值零的 NORMAL 目标，不忽略非零法线增量。详见包内说明。
+
+实际交接使用 vbuilder 原生导出逻辑 GlbRig.build / GltfFile.pack 生成的原始 7644 B GLB，SHA-256 `7fad02ebaceff4f9123bd380feed4a26b4778d4a24ea8ed6352a2efa284045ab`。30 顶点、12 三角形、1 关节、2 个命名动画，POSITION 增量为 +0.25 X，90 个 NORMAL 分量均为零，未删除或重写权重/法线轨道。
+
+官方 Mac ARM64 Wang 1.0.11、CWANG=0；独立工具严格所有权检查 17 模块 / 482 函数 / 97 结构体，native Mach-O ARM64 745712 B（SHA-256 `43130dbdd1a87a3a340dbc7d523f58c602734c1330c13662028755188d986ad3`）。同一原始输入的 Source 与 native 三项成功 JSON 均逐字节一致：
+
+| 模式 | 片段 / 时间 | 权重 | 顶点 0 |
+| --- | --- | ---: | --- |
+| 自动 | custom_shift_x / 750000 µs | 0.5 | (1.125, -1, 1) |
+| 自动 | custom_turn_z / 2000000 µs | 0.5 | (1.0000000000000004, 1, 0.875) |
+| 显式 | custom_shift_x / 750000 µs | 1 | (1.25, -1, 1) |
+
+两端旧 `--skinned` 仍以 `unsupported morph mesh 0` 拒绝；对不存在文件传入非规范整数 `01` 仍先拒绝参数。两个负例各返回 1，成功标准输出为空。原始模型与副本哈希不变，无侧车，本次消费端独占目录与编译产物已清理（1,525,288 B）。包级另有 3 个相关用例各通过 Source/native（6 次），严格检查 9 模块 / 332 函数 / 72 结构体。既有 WBC 访问器图限制未重复运行。不代表非零法线、GPU/可见渲染、Full 打包、已安装工具或其他平台已经支持。

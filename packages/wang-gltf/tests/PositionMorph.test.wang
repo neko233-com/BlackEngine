@@ -202,3 +202,104 @@ fn MorphAnimatedPoseSharesRigAndRetainsPreviousSample() {
     const unchanged=a.CoordinateWithPalette(0,0,1.0,palette);
     Assert(unchanged.ok && unchanged.value==11.0);
 }
+
+// One weight track extends beyond the final skeletal key; another clip
+// has no weight channel. The source inverse bind is retained.
+fn WeightModel() -> string {
+    const original=r#""animations":[{"name":"Move","samplers":[{"input":6,"output":7,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]}"#;
+    const animations=r#""animations":[{"name":"A","samplers":[{"input":6,"output":7,"interpolation":"LINEAR"},{"input":10,"output":11,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}},{"sampler":1,"target":{"node":1,"path":"weights"}}]},{"name":"B","samplers":[{"input":6,"output":7,"interpolation":"LINEAR"}],"channels":[{"sampler":0,"target":{"node":0,"path":"translation"}}]}]}"#;
+    return Model().Replace(r#""translation":[0,1,0]"#,r#""translation":[1,1,0],"scale":[2,1,1]"#)
+        .Replace(r#"{"mesh":0,"skin":0}"#,r#"{"mesh":0,"skin":0,"weights":[-0.25]}"#)
+        .Replace(r#""meshes":[{"primitives""#,r#""meshes":[{"weights":[0.25],"primitives""#)
+        .Replace(r#""byteLength":280"#,r#""byteLength":316"#)
+        .Replace(r#"}],"animations""#,r#"},{ "bufferView":0,"byteOffset":244,"componentType":5126,"count":2,"type":"SCALAR"},{"bufferView":0,"byteOffset":252,"componentType":5126,"count":2,"type":"SCALAR"},{"bufferView":0,"byteOffset":280,"componentType":5126,"count":3,"type":"VEC3"}],"animations""#)
+        .Replace(original,animations);
+}
+
+fn WeightData(text:string) -> bytes {
+    const raw=Data(text);
+    const data=Bytes.New(raw.Len()+36);
+    Assert(Binary.copy(data,0,raw,0,raw.Len()));
+    const at=raw.Len()-280;
+    Binary.write_le(data,8,4,data.Len()); Binary.write_le(data,at-8,4,316);
+    // Both skeletal key positions are (1,1,0), and initial scale is x2.
+    Binary.write_le(data,at+172,4,0x3f800000); Binary.write_le(data,at+176,4,0x3f800000);
+    Binary.write_le(data,at+184,4,0x3f800000); Binary.write_le(data,at+188,4,0x3f800000);
+    // Vertex 1 base x=1 and delta x=2. Weight track 0..2, 0..1.
+    Binary.write_le(data,at+220,4,0x40000000); Binary.write_le(data,at+224,4,0);
+    Binary.write_le(data,at+248,4,0x40000000); Binary.write_le(data,at+256,4,0x3f800000);
+    return data;
+}
+
+fn WeightRejected(data:bytes,reason:string) {
+    const a=Skin.ReadWeightAnimatedPositionMorph(data);
+    if (a.IsValid() || !a.ErrorText().Contains(reason)) { Panic("expected "+reason+" got "+a.ErrorText()); }
+    AssertEq(a.VertexCount(),0); Assert(!a.SampleMorphWeight(0,0.0).ok);
+}
+
+@Test
+fn WeightAnimationDefaultDurationBlendAndAtomic() {
+    const text=WeightModel();
+    const data=WeightData(text);
+    const old=Skin.ReadPositionMorph(data);
+    Assert(!old.IsValid() && old.ErrorText().Contains("unsupported animation path"));
+    const a=Skin.ReadWeightAnimatedPositionMorph(data);
+    if (!a.IsValid()) { Panic(a.ErrorText()); }
+    Assert(a.HasAnimatedWeightProfile() && a.InitialWeight()== -0.25);
+    const rig=SkinPose.PrepareMorphAnimatedRig(a);
+    Assert(rig.IsValid() && rig.ClipCount()==2 && rig.ClipName(0)=="A" && rig.ClipName(1)=="B");
+    Assert(rig.ClipDuration(0)==2.0 && rig.ClipDuration(1)==1.0);
+    const late=a.SampleMorphWeight(0,1.5);
+    Assert(late.ok && late.value==0.75);
+    const pose=SkinPose.TryNewWeightAnimatedPose(a,rig);
+    const independent=SkinPose.TryNewWeightAnimatedPose(a,rig);
+    Assert(pose.IsValid() && independent.IsValid());
+    const initial=pose.Coordinate(a,1,0);
+    Assert(initial.ok && initial.value==2.0 && pose.Weight()== -0.25 && pose.ClipIndex()== -1);
+    Assert(pose.Sample(a,rig,0,1.0,1.0));
+    const mid=pose.Coordinate(a,1,0);
+    Assert(mid.ok && mid.value==5.0 && pose.Weight()==0.5 && pose.Seconds()==1.0);
+    Assert(pose.Hold());
+    Assert(pose.Sample(a,rig,1,0.5,0.5));
+    const fade=pose.Coordinate(a,1,0);
+    Assert(fade.ok && fade.value==3.5 && pose.Weight()==0.125 && pose.ClipIndex()==1 && pose.Seconds()==0.5);
+    Assert(!pose.Sample(a,rig,99,1.0,1.0) && !pose.Sample(a,rig,0,1.0,-0.1));
+    const retained=pose.Coordinate(a,1,0);
+    Assert(retained.ok && retained.value==3.5 && pose.Weight()==0.125 && pose.ClipIndex()==1 && pose.Seconds()==0.5);
+    const other=independent.Coordinate(a,1,0);
+    Assert(other.ok && other.value==2.0 && independent.Weight()== -0.25);
+    Assert(pose.Sample(a,rig,1,0.5,1.0));
+    const reset=pose.Coordinate(a,1,0);
+    Assert(reset.ok && reset.value==2.0 && pose.Weight()== -0.25);
+
+    const mesh=Skin.ReadWeightAnimatedPositionMorph(WeightData(text.Replace(r#","weights":[-0.25]"#,"")));
+    Assert(mesh.IsValid() && mesh.InitialWeight()==0.25 && mesh.SampleMorphWeight(1,0.5).value==0.25);
+    const absent=Skin.ReadWeightAnimatedPositionMorph(WeightData(text.Replace(r#","weights":[-0.25]"#,"").Replace(r#""weights":[0.25],"#,"")));
+    Assert(absent.IsValid() && absent.InitialWeight()==0.0 && absent.SampleMorphWeight(1,0.5).value==0.0);
+}
+
+@Test
+fn WeightAnimationZeroNormalAndMalformedRefusal() {
+    const text=WeightModel();
+    const normal=text.Replace(r#"{"POSITION":9}"#,r#"{"POSITION":9,"NORMAL":12}"#);
+    const good=WeightData(normal);
+    Assert(Skin.ReadWeightAnimatedPositionMorph(good).IsValid());
+    Binary.write_le(good,good.Len()-316+280,4,0x3f800000);
+    WeightRejected(good,"nonzero NORMAL");
+    WeightRejected(WeightData(text.Replace(r#""target":{"node":1,"path":"weights"}"#,r#""target":{"node":0,"path":"weights"}"#)),"owner");
+    WeightRejected(WeightData(text.Replace(r#"{"sampler":1,"target":{"node":1,"path":"weights"}}"#,r#"{"sampler":1,"target":{"node":1,"path":"weights"}},{"sampler":1,"target":{"node":1,"path":"weights"}}"#)),"duplicate");
+    WeightRejected(WeightData(text.Replace(r#""byteOffset":252,"componentType":5126,"count":2"#,r#""byteOffset":252,"componentType":5126,"count":1"#)),"output");
+    WeightRejected(WeightData(text.Replace(r#"{"input":10,"output":11,"interpolation":"LINEAR"}"#,r#"{"input":10,"output":11,"interpolation":"CUBICSPLINE"}"#)),"interpolation");
+    const step=Skin.ReadWeightAnimatedPositionMorph(WeightData(text.Replace(r#"{"input":10,"output":11,"interpolation":"LINEAR"}"#,r#"{"input":10,"output":11,"interpolation":"STEP"}"#)));
+    Assert(step.IsValid() && step.SampleMorphWeight(0,1.0).value==0.0 && step.SampleMorphWeight(0,2.0).value==1.0);
+    const huge=WeightData(text);
+    Binary.write_le(huge,huge.Len()-316+256,4,0x7f7fffff);
+    const asset=Skin.ReadWeightAnimatedPositionMorph(huge);
+    Assert(asset.IsValid());
+    const rig=SkinPose.PrepareMorphAnimatedRig(asset);
+    const pose=SkinPose.TryNewWeightAnimatedPose(asset,rig);
+    Assert(pose.IsValid() && !pose.Sample(asset,rig,0,2.0,1.0));
+    Assert(pose.Weight()== -0.25 && pose.ClipIndex()== -1 && pose.Seconds()==0.0);
+    const old=pose.Coordinate(asset,1,0);
+    Assert(old.ok && old.value==2.0);
+}

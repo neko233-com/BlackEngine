@@ -205,9 +205,9 @@ pub class Asset {
         return "";
     }
 
-    fn Animations(doc:Gltf.Document,buffers:List<bytes>) -> string {
+    fn Animations(doc:Gltf.Document,buffers:List<bytes>,weightTracks:List<MorphWeightTrack>,weightSlots:int64) -> string {
         if (doc.Animations.Len()==0) { return "no animation clips"; }
-        var budget:int64=MAX_KEY_SLOTS;
+        var budget:int64=MAX_KEY_SLOTS-weightSlots;
         var i:int32=0;
         while (i<doc.Animations.Len()) {
             const anim=doc.Animations.Get(i);
@@ -228,6 +228,15 @@ pub class Asset {
                 if (ch.TargetNode<0 || ch.TargetNode>=self.nodes.Len() ||
                     ch.Sampler<0 || ch.Sampler>=anim.Samplers.Len()) { return "animation target/sampler out of range"; }
                 const node=ch.TargetNode as int32;
+                // Only the explicit weight profile supplies a fully checked
+                // row for every clip. Weights never enter the TRS sampler.
+                if (ch.TargetPath=="weights" && weightTracks.Len()>0) {
+                    const wt=weightTracks.Get(i);
+                    if (!wt.present) { return "unvalidated morph weight channel"; }
+                    clip.duration=Math.Max(clip.duration,wt.times.Get(wt.times.Len()-1));
+                    k+=1;
+                    continue;
+                }
                 if (self.nodes.Get(node).matrix.Len()!=0) { return "animation targets static matrix"; }
                 const key=ToString(node)+"/"+ch.TargetPath;
                 if (seen.Has(key)) { return "duplicate animation target "+key; }
@@ -875,19 +884,20 @@ fn ParseReject(problem:string) -> ParsedSkin {
 // Decode once when a client needs both the skin and material/mesh records.
 // The result owns neither the source byte buffer nor a copy of the BIN.
 pub fn ReadBundle(data:bytes) -> Bundle {
-    const parsed=ParseSkin(data,false);
+    const parsed=ParseSkin(data,false,false);
     if (!parsed.ok) { return Reject(parsed.error); }
     const bin=data.Slice(parsed.binStart,data.Len());
     const sizing=ValidateGeometry(parsed.document,bin);
     if (sizing!="") { return Reject(sizing); }
     const buffers:List<bytes> = List.New();
     buffers.Push(bin);
-    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,false);
+    const noWeights:List<MorphWeightTrack> = List.New();
+    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,false,noWeights,0);
     if (!asset.ok) { return Reject(asset.error); }
     return new Bundle {asset:asset,document:parsed.document};
 }
 
-fn ParseSkin(data:bytes,positionMorph:bool) -> ParsedSkin {
+fn ParseSkin(data:bytes,positionMorph:bool,weightAnimation:bool) -> ParsedSkin {
     if (data.Len()>MAX_FILE) { return ParseReject("GLB exceeds "+ToString(MAX_FILE)+" bytes"); }
     if (data.Len()<28 || Binary.read_le(data,0,4)!=0x46546c67 ||
         Binary.read_le(data,4,4)!=2 || Binary.read_le(data,8,4)!=data.Len() ||
@@ -909,7 +919,7 @@ fn ParseSkin(data:bytes,positionMorph:bool) -> ParsedSkin {
     if (issue!="") { return ParseReject(issue); }
     var weight=0.0;
     if (positionMorph) {
-        const info=MorphMetadata(root);
+        const info=MorphMetadata(root,weightAnimation);
         if (!info.ok) { return ParseReject(info.error); }
         weight=info.value;
     }
@@ -935,7 +945,7 @@ fn ValidateGeometry(doc:Gltf.Document,bin:bytes) -> string {
     return "";
 }
 
-fn DecodeAdmitted(data:bytes,bin:bytes,doc:Gltf.Document,buffers:List<bytes>,positionMorph:bool) -> Asset {
+fn DecodeAdmitted(data:bytes,bin:bytes,doc:Gltf.Document,buffers:List<bytes>,positionMorph:bool,weightTracks:List<MorphWeightTrack>,weightSlots:int64) -> Asset {
     const asset=Empty("");
     const images=asset.Textures(doc,bin);
     if (images!="") { return Empty(images); }
@@ -952,7 +962,7 @@ fn DecodeAdmitted(data:bytes,bin:bytes,doc:Gltf.Document,buffers:List<bytes>,pos
         }
         i+=1;
     }
-    const problem=asset.Animations(doc,buffers);
+    const problem=asset.Animations(doc,buffers,weightTracks,weightSlots);
     if (problem!="") { return Empty(problem); }
     // Catch accidental asset swaps of equal-sized skeletons. This is a
     // runtime identity hint only, never an integrity or authenticity check.
@@ -986,7 +996,7 @@ fn WeightRef(what:json) -> MorphWeight {
 
 // This is deliberately checked against raw JSON before generic ParseRoot.
 // Node weights are otherwise elided, and malformed targets may be defaulted.
-fn MorphMetadata(root:json) -> MorphWeight {
+fn MorphMetadata(root:json,weightAnimation:bool) -> MorphWeight {
     const meshes=Json.Get(root,"meshes");
     if (Json.Len(meshes)!=1) { return new MorphWeight {ok:false,error:"position morph requires one mesh",value:0.0}; }
     const mesh=Json.Get(meshes,"[0]");
@@ -999,11 +1009,12 @@ fn MorphMetadata(root:json) -> MorphWeight {
     }
     const nodes=Json.Get(root,"nodes");
     var owners:int32=0;
+    var ownerId:int32= -1;
     var i:int32=0;
     while (i<Json.Len(nodes)) {
         const node=Json.Get(nodes,"["+ToString(i)+"]");
         var owner=false;
-        if (Json.Has(node,"mesh") && Json.AsI64(Json.Get(node,"mesh"))==0) { owner=true; owners+=1; }
+        if (Json.Has(node,"mesh") && Json.AsI64(Json.Get(node,"mesh"))==0) { owner=true; owners+=1; ownerId=i; }
         if (Json.Has(node,"weights")) {
             if (!owner) { return new MorphWeight {ok:false,error:"morph weights require mesh owner",value:0.0}; }
             const result=WeightRef(Json.Get(node,"weights"));
@@ -1021,13 +1032,142 @@ fn MorphMetadata(root:json) -> MorphWeight {
             return new MorphWeight {ok:false,error:"position morph requires one target per primitive",value:0.0};
         }
         const target=Json.Get(targets,"[0]");
-        if (Json.Type(target)!="object" || Json.Keys(target).Len()!=1 ||
+        var keys=1;
+        if (weightAnimation && Json.Has(target,"NORMAL")) {
+            keys=2;
+            if (!Reference(target,"NORMAL")) { return new MorphWeight {ok:false,error:"invalid zero NORMAL target",value:0.0}; }
+        }
+        if (Json.Type(target)!="object" || Json.Keys(target).Len()!=keys ||
             !Json.Has(target,"POSITION") || !Reference(target,"POSITION")) {
             return new MorphWeight {ok:false,error:"only POSITION morph target supported",value:0.0};
         }
         i+=1;
     }
+    if (weightAnimation) {
+        const animations=Json.Get(root,"animations");
+        const accessors=Json.Len(Json.Get(root,"accessors"));
+        i=0;
+        while (i<Json.Len(animations)) {
+            const animation=Json.Get(animations,"["+ToString(i)+"]");
+            const channels=Json.Get(animation,"channels");
+            const samplers=Json.Get(animation,"samplers");
+            var k:int32=0;
+            while (k<Json.Len(channels)) {
+                const ch=Json.Get(channels,"["+ToString(k)+"]");
+                const target=Json.Get(ch,"target");
+                if (Json.AsString(Json.Get(target,"path"))=="weights") {
+                    if (Json.Type(target)!="object" || !Json.Has(target,"node") || !Reference(target,"node") ||
+                        Json.AsI64(Json.Get(target,"node"))!=ownerId || !Json.Has(ch,"sampler") || !Reference(ch,"sampler") ||
+                        Json.AsI64(Json.Get(ch,"sampler"))>=Json.Len(samplers)) {
+                        return new MorphWeight {ok:false,error:"invalid morph weight channel owner or sampler",value:0.0};
+                    }
+                    const sampler=Json.Get(samplers,"["+ToString(Json.AsI64(Json.Get(ch,"sampler")))+"]");
+                    if (!Json.Has(sampler,"input") || !Json.Has(sampler,"output") ||
+                        !Reference(sampler,"input") || !Reference(sampler,"output") ||
+                        Json.AsI64(Json.Get(sampler,"input"))>=accessors || Json.AsI64(Json.Get(sampler,"output"))>=accessors) {
+                        return new MorphWeight {ok:false,error:"invalid morph weight accessor reference",value:0.0};
+                    }
+                }
+                k+=1;
+            }
+            i+=1;
+        }
+    }
     return new MorphWeight {ok:true,error:"",value:weight};
+}
+
+class MorphWeightTrack {
+    present:bool; mode:string; times:List<float64>; values:List<float64>;
+}
+
+class MorphWeightTracks {
+    ok:bool; error:string; tracks:List<MorphWeightTrack>; slots:int64;
+}
+
+fn WeightTracksError(error:string) -> MorphWeightTracks {
+    return new MorphWeightTracks {ok:false,error:error,tracks:List.New(),slots:0};
+}
+
+fn WeightOwner(doc:Gltf.Document) -> int32 {
+    var i:int32=0;
+    while (i<doc.Nodes.Len()) {
+        if (doc.Nodes.Get(i).Mesh==0) { return i; }
+        i+=1;
+    }
+    return -1;
+}
+
+// First weight profile accepts one dense SCALAR FLOAT channel per clip,
+// only for the mesh owner. Check the aggregate before allocating any keys.
+fn DecodeWeightTracks(doc:Gltf.Document,bin:bytes,buffers:List<bytes>) -> MorphWeightTracks {
+    const owner=WeightOwner(doc);
+    if (owner<0) { return WeightTracksError("missing position morph owner"); }
+    var slots:int64=0;
+    var i:int32=0;
+    while (i<doc.Animations.Len()) {
+        const anim=doc.Animations.Get(i);
+        var found=false;
+        var k:int32=0;
+        while (k<anim.Channels.Len()) {
+            const ch=anim.Channels.Get(k);
+            if (ch.TargetPath=="weights") {
+                if (found || ch.TargetNode!=owner || ch.Sampler<0 || ch.Sampler>=anim.Samplers.Len()) {
+                    return WeightTracksError("duplicate or invalid morph weight channel");
+                }
+                found=true;
+                const sampler=anim.Samplers.Get(ch.Sampler as int32);
+                if (sampler.Interpolation!="LINEAR" && sampler.Interpolation!="STEP") {
+                    return WeightTracksError("unsupported morph weight interpolation");
+                }
+                if (!Format(doc,sampler.Input,"SCALAR","float",0)) { return WeightTracksError("invalid morph weight time accessor"); }
+                const count=doc.Accessors.Get(sampler.Input as int32).Count;
+                if (count>(MAX_KEY_SLOTS-slots)/2) { return WeightTracksError("morph weight key budget exceeded"); }
+                slots+=count*2;
+                if (!Format(doc,sampler.Output,"SCALAR","float",count)) { return WeightTracksError("invalid morph weight output"); }
+                const input=doc.Accessors.Get(sampler.Input as int32);
+                const output=doc.Accessors.Get(sampler.Output as int32);
+                if (input.HasSparse || output.HasSparse || input.BufferView<0 || output.BufferView<0) {
+                    return WeightTracksError("morph weight accessors must be dense");
+                }
+                if (Open(doc,buffers,sampler.Input).error!="" || Open(doc,buffers,sampler.Output).error!="") {
+                    return WeightTracksError("invalid morph weight range");
+                }
+            }
+            k+=1;
+        }
+        i+=1;
+    }
+    const tracks:List<MorphWeightTrack> = List.New();
+    i=0;
+    while (i<doc.Animations.Len()) {
+        const anim=doc.Animations.Get(i);
+        const row=new MorphWeightTrack {present:false,mode:"",times:List.New(),values:List.New()};
+        var k:int32=0;
+        while (k<anim.Channels.Len()) {
+            const ch=anim.Channels.Get(k);
+            if (ch.TargetPath=="weights") {
+                const sampler=anim.Samplers.Get(ch.Sampler as int32);
+                const input=Open(doc,buffers,sampler.Input);
+                const output=Open(doc,buffers,sampler.Output);
+                const count=doc.Accessors.Get(sampler.Input as int32).Count as int32;
+                var j:int32=0;
+                var last= -1.0;
+                while (j<count) {
+                    const time=input.value(bin,j,0);
+                    const value=output.value(bin,j,0);
+                    if (!Finite(time) || time<0.0 || time<=last || time>2147483.0) {
+                        return WeightTracksError("invalid morph weight time order or range");
+                    }
+                    if (!Finite(value)) { return WeightTracksError("nonfinite morph weight key"); }
+                    row.times.Push(time); row.values.Push(value); last=time; j+=1;
+                }
+                row.mode=sampler.Interpolation; row.present=true;
+            }
+            k+=1;
+        }
+        tracks.Push(row); i+=1;
+    }
+    return new MorphWeightTracks {ok:true,error:"",tracks:tracks,slots:slots};
 }
 
 class MorphDeltaRead {
@@ -1038,7 +1178,7 @@ fn DeltaReject(error:string) -> MorphDeltaRead {
     return new MorphDeltaRead {ok:false,error:error,values:List.New()};
 }
 
-fn DecodePositionDeltas(doc:Gltf.Document,bin:bytes,buffers:List<bytes>) -> MorphDeltaRead {
+fn DecodePositionDeltas(doc:Gltf.Document,bin:bytes,buffers:List<bytes>,weightAnimation:bool) -> MorphDeltaRead {
     const parts=doc.Meshes.Get(0).Primitives;
     var total:int64=0;
     // Validate every range and aggregate before allocating delta values.
@@ -1059,6 +1199,24 @@ fn DecodePositionDeltas(doc:Gltf.Document,bin:bytes,buffers:List<bytes>) -> Morp
         if (accessor.HasSparse || accessor.BufferView<0) { return DeltaReject("morph POSITION must be dense"); }
         const stream=Open(doc,buffers,id);
         if (stream.error!="") { return DeltaReject("invalid morph POSITION range"); }
+        if (weightAnimation && target.Has("NORMAL")) {
+            const normalId=target.Get("NORMAL");
+            if (!Format(doc,normalId,"VEC3","float",count)) { return DeltaReject("invalid zero NORMAL morph format or count"); }
+            const normal=doc.Accessors.Get(normalId as int32);
+            if (normal.HasSparse || normal.BufferView<0) { return DeltaReject("zero NORMAL morph must be dense"); }
+            const normalStream=Open(doc,buffers,normalId);
+            if (normalStream.error!="") { return DeltaReject("invalid zero NORMAL morph range"); }
+            var v:int32=0;
+            while (v<count) {
+                var n:int32=0;
+                while (n<3) {
+                    const delta=normalStream.value(bin,v,n);
+                    if (!Finite(delta) || delta!=0.0) { return DeltaReject("nonzero NORMAL morph unsupported"); }
+                    n+=1;
+                }
+                v+=1;
+            }
+        }
         i+=1;
     }
     const values:List<float64> = List.New();
@@ -1092,6 +1250,13 @@ pub class MorphPoint {
 
 pub class MorphCoordinate {
     ok:bool; error:string; value:float64;
+}
+
+pub class MorphWeightSample {
+    ok:bool; error:string; value:float64;
+}
+fn WeightSampleError(error:string) -> MorphWeightSample {
+    return new MorphWeightSample {ok:false,error:error,value:0.0};
 }
 
 fn PointError(error:string) -> MorphPoint {
@@ -1149,12 +1314,57 @@ fn RestCopyInts(values:List<int32>) -> List<int32> {
 pub class PositionMorphAsset {
     private valid:bool; private problem:string; private assetCore:Asset;
     private deltas:List<float64>; private initial:float64;
+    private maxBase:float64; private maxDelta:float64;
+    private weightAnimation:bool; private weightTracks:List<MorphWeightTrack>;
     pub fn IsValid() -> bool { return self.valid; }
     pub fn ErrorText() -> string { return self.problem; }
     pub fn Fingerprint() -> string { if (!self.valid) { return ""; } return self.assetCore.fingerprint; }
     pub fn VertexCount() -> int32 { if (!self.valid) { return 0; } return self.assetCore.positions.Len()/3; }
     pub fn JointCount() -> int32 { if (!self.valid) { return 0; } return self.assetCore.joints.Len(); }
     pub fn InitialWeight() -> float64 { return self.initial; }
+
+    pub fn HasAnimatedWeightProfile() -> bool { return self.valid && self.weightAnimation; }
+
+    // Fast common-case proof for every component. Extreme extrapolation
+    // whose conservative bound exceeds float32 falls back to the exact
+    // scan; valid cancellations are not rejected by an approximate bound.
+    pub fn ValidateWeight(weight:float64) -> bool {
+        if (!self.valid || !Finite(weight)) { return false; }
+        if (FitsMorph(self.maxBase+Math.Abs(weight)*self.maxDelta)) { return true; }
+        var i:int32=0;
+        while (i<self.deltas.Len()) {
+            if (!FitsMorph(self.assetCore.positions.Get(i)+weight*self.deltas.Get(i))) { return false; }
+            i+=1;
+        }
+        return true;
+    }
+
+    pub fn SampleMorphWeight(clip:int32,seconds:float64) -> MorphWeightSample {
+        if (!self.HasAnimatedWeightProfile() || clip< -1 || clip>=self.weightTracks.Len() ||
+            !Finite(seconds) || seconds<0.0 || seconds>2147483.0) { return WeightSampleError("invalid morph weight sample"); }
+        var value=self.initial;
+        if (clip>=0) {
+            const track=self.weightTracks.Get(clip);
+            if (track.present) {
+                var left:int32=0;
+                var right=track.times.Len()-1;
+                while (right-left>1) {
+                    const mid=left+(right-left)/2;
+                    if (seconds<track.times.Get(mid)) { right=mid; }
+                    else { left=mid; }
+                }
+                if (seconds>=track.times.Get(track.times.Len()-1)) { left=track.times.Len()-1; }
+                value=track.values.Get(left);
+                const t=track.times.Get(left);
+                if (left+1<track.times.Len() && seconds>t && track.mode=="LINEAR") {
+                    const u=(seconds-t)/(track.times.Get(left+1)-t);
+                    value=value*(1.0-u)+track.values.Get(left+1)*u;
+                }
+            }
+        }
+        if (!Finite(value)) { return WeightSampleError("nonfinite sampled morph weight"); }
+        return new MorphWeightSample {ok:true,error:"",value:value};
+    }
 
     // Only the checked skeleton is copied. Detached descriptor mutations
     // cannot affect the opaque morph asset or another rest pose.
@@ -1265,28 +1475,39 @@ pub class PositionMorphAsset {
 }
 
 fn MorphReject(error:string) -> PositionMorphAsset {
-    return new PositionMorphAsset {valid:false,problem:error,assetCore:Empty(error),deltas:List.New(),initial:0.0};
+    return new PositionMorphAsset {valid:false,problem:error,assetCore:Empty(error),deltas:List.New(),initial:0.0,
+        maxBase:0.0,maxDelta:0.0,weightAnimation:false,weightTracks:List.New()};
 }
 
-pub fn ReadPositionMorph(data:bytes) -> PositionMorphAsset {
-    const parsed=ParseSkin(data,true);
+pub fn ReadPositionMorph(data:bytes) -> PositionMorphAsset { return ReadMorphProfile(data,false); }
+
+pub fn ReadWeightAnimatedPositionMorph(data:bytes) -> PositionMorphAsset { return ReadMorphProfile(data,true); }
+
+fn ReadMorphProfile(data:bytes,weightAnimation:bool) -> PositionMorphAsset {
+    const parsed=ParseSkin(data,true,weightAnimation);
     if (!parsed.ok) { return MorphReject(parsed.error); }
     const bin=data.Slice(parsed.binStart,data.Len());
     const sizing=ValidateGeometry(parsed.document,bin);
     if (sizing!="") { return MorphReject(sizing); }
     const buffers:List<bytes> = List.New();
     buffers.Push(bin);
-    const decoded=DecodePositionDeltas(parsed.document,bin,buffers);
+    const decoded=DecodePositionDeltas(parsed.document,bin,buffers,weightAnimation);
     if (!decoded.ok) { return MorphReject(decoded.error); }
-    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,true);
+    var weights=new MorphWeightTracks {ok:true,error:"",tracks:List.New(),slots:0};
+    if (weightAnimation) { weights=DecodeWeightTracks(parsed.document,bin,buffers); }
+    if (!weights.ok) { return MorphReject(weights.error); }
+    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,true,weights.tracks,weights.slots);
     if (!asset.ok) { return MorphReject(asset.error); }
     if (decoded.values.Len()!=asset.positions.Len()) { return MorphReject("invalid position morph mapping"); }
     var i:int32=0;
+    var maxBase=0.0;
+    var maxDelta=0.0;
     while (i<decoded.values.Len()) {
-        if (!FitsMorph(asset.positions.Get(i)+parsed.weight*decoded.values.Get(i))) {
-            return MorphReject("initial morph position outside finite float32 range");
-        }
+        const base=asset.positions.Get(i); const delta=decoded.values.Get(i);
+        if (!FitsMorph(base+parsed.weight*delta)) { return MorphReject("initial morph position outside finite float32 range"); }
+        maxBase=Math.Max(maxBase,Math.Abs(base)); maxDelta=Math.Max(maxDelta,Math.Abs(delta));
         i+=1;
     }
-    return new PositionMorphAsset {valid:true,problem:"",assetCore:asset,deltas:decoded.values,initial:parsed.weight};
+    return new PositionMorphAsset {valid:true,problem:"",assetCore:asset,deltas:decoded.values,initial:parsed.weight,
+        maxBase:maxBase,maxDelta:maxDelta,weightAnimation:weightAnimation,weightTracks:weights.tracks};
 }
