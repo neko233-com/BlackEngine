@@ -1,0 +1,194 @@
+// Local deformation field for a fitted knitted tube. Create one Sleeve
+// per independently grabbed item. Only input mapping and mesh sampling use
+// floating point. The 60 Hz solver stores micrometres and micrometres/tick.
+//
+// u=0 is a fixed ring, u=1 is the open cuff. theta is the azimuth in radians
+// in the garment's rest frame. Sample returns a lift above the support and a
+// slide along the shaft in cm. For a tapered support, evaluate its surface
+// at the displaced height before adding lift. Apply skinning afterwards.
+@Version("1")
+
+const Around:int32=24;
+const Along:int32=12;
+const Count:int32=312;
+const Tau:float64=6.283185307179586;
+
+fn Limit(x:int64,lo:int64,hi:int64)->int64 {
+    if (x<lo) { return lo; }
+    if (x>hi) { return hi; }
+    return x;
+}
+fn Turn(theta:float64)->float64 {
+    const revolutions=theta/Tau;
+    return (revolutions-Math.Floor(revolutions))*(Around as float64);
+}
+fn Legal(u:float64,theta:float64)->bool {
+    return u>=0 && u<=1 && theta>= -1000000 && theta<=1000000;
+}
+fn Read(field:List<int64>,j:int32,k:int32,x:float64,y:float64)->float64 {
+    const a=(field.Get(j) as float64)*(1-x)+(field.Get(k) as float64)*x;
+    const b=(field.Get(j+Around) as float64)*(1-x)+(field.Get(k+Around) as float64)*x;
+    return (a*(1-y)+b*y)*0.0001;
+}
+
+pub class Sleeve {
+    valid:bool; held:bool; active:bool; tick:int64;
+    radial:float64; axial:float64;
+    lengthCm:float64; radiusCm:float64;
+    maxLift:int64; maxSlide:int64; maxDelta:int64;
+    pull:int64; slide:int64;
+    weight:List<int64>; r:List<int64>; z:List<int64>;
+    vr:List<int64>; vz:List<int64>;
+
+    // A zero-radius pick binds the nearest free node. Wider grips use the
+    // unrolled surface distance, including across the angular seam. Keep
+    // the patch in material coordinates as the mesh moves under the hand.
+    pub fn Grab(u:float64,theta:float64,patchCm:float64)->bool {
+        if (!self.valid || self.held || !Legal(u,theta) || u==0 ||
+            !(patchCm>=0 && patchCm<=self.lengthCm)) { return false; }
+        const col=Turn(theta);
+        const row=u*(Along as float64);
+        const pick=(Math.Round(col) as int32)%Around;
+        const band=Math.Max(1,Math.Round(row)) as int32;
+        const index=band*Around+pick;
+        const pitch=Tau*self.radiusCm/(Around as float64);
+        const step=self.lengthCm/(Along as float64);
+        for i in Around..Count {
+            const d=Math.Abs(((i%Around) as float64)-col);
+            const dx=Math.Min(d,(Around as float64)-d)*pitch;
+            const dy=(((i/Around) as float64)-row)*step;
+            const dd=dx*dx+dy*dy;
+            var w:int64=0;
+            if (i==index) { w=768; }
+            else if (dd<patchCm*patchCm) {
+                const q=1-dd/(patchCm*patchCm);
+                w=Math.Round(768*q*q) as int64;
+            }
+            self.weight.Set(i,w);
+        }
+        // Re-grabbing during return must not command a jump to the rest pose.
+        self.pull=self.r.Get(index); self.slide=self.z.Get(index);
+        self.held=true; self.active=true;
+        return true;
+    }
+
+    // Absolute offsets from rest, never accumulated pointer movement.
+    pub fn Drag(radialCm:float64,axialCm:float64)->bool {
+        if (!self.held || !(radialCm>= -1000000 && radialCm<=1000000 &&
+                             axialCm>= -1000000 && axialCm<=1000000)) { return false; }
+        self.pull=Limit(Math.Round(radialCm*10000) as int64,0,self.maxLift);
+        self.slide=Limit(Math.Round(axialCm*10000) as int64,-self.maxSlide,self.maxSlide);
+        return true;
+    }
+    pub fn Release() {
+        self.held=false;
+        self.pull=0; self.slide=0;
+    }
+
+    // Semi-implicit spring step. Compute every velocity from the same old
+    // displacement. The reinforced open edge transmits more hoop tension.
+    // Constants include dt and unit mass, scaled by 1024. The largest
+    // unforced mode is bounded by (56+4*162+4*92)/1024 with 760/1024 damping.
+    fn Accelerate() {
+        for i in Around..Count {
+            var l=i-1; var r=i+1;
+            if (i%Around==0) { l+=Around; }
+            if (r%Around==0) { r-=Around; }
+            const down=i-Around;
+            var up=i+Around;
+            var hoop:int64=108;
+            if (up>=Count) { up=i; hoop=162; }
+            const x=self.r.Get(i); const y=self.z.Get(i);
+            const fr=hoop*(self.r.Get(l)+self.r.Get(r)-2*x)+
+                92*(self.r.Get(down)+self.r.Get(up)-2*x)-56*x;
+            const fz=hoop*(self.z.Get(l)+self.z.Get(r)-2*y)+
+                92*(self.z.Get(down)+self.z.Get(up)-2*y)-48*y;
+            var vr=(760*self.vr.Get(i)+fr)/1024;
+            var vz=(760*self.vz.Get(i)+fz)/1024;
+            if (self.held) {
+                const w=self.weight.Get(i);
+                vr=(vr*(1024-w)+(self.pull-x)*w)/1024;
+                vz=(vz*(1024-w)+(self.slide-y)*w)/1024;
+            }
+            self.vr.Set(i,Limit(vr,-10000,10000));
+            self.vz.Set(i,Limit(vz,-10000,10000));
+        }
+    }
+
+    pub fn Step() {
+        if (!self.valid) { return; }
+        self.tick+=1;
+        if (!self.active) { return; }
+        self.Accelerate();
+        const delta=self.maxDelta;
+        // Contact is unilateral. A projected node loses its normal velocity.
+        // Sweep cuff to root first so the held edge can load adjacent rings.
+        for k in 0..(Count-Around) {
+            const i=Count-1-k;
+            const lift=self.r.Get(i)+self.vr.Get(i);
+            if (lift<=0 || lift>=self.maxLift) { self.vr.Set(i,0); }
+            self.r.Set(i,Limit(lift,0,self.maxLift));
+            const y=self.z.Get(i)+self.vz.Get(i);
+            var bounded=Limit(y,-self.maxSlide,self.maxSlide);
+            if (i+Around<Count) {
+                const above=self.z.Get(i+Around);
+                bounded=Limit(bounded,above-delta,above+delta);
+            }
+            if (bounded!=y) { self.vz.Set(i,0); }
+            self.z.Set(i,bounded);
+        }
+        // A second sweep from the fixed root enforces a positive Jacobian
+        // along every meridian, even for a grip immediately above the root.
+        var quiet=!self.held;
+        for i in Around..Count {
+            const below=self.z.Get(i-Around);
+            const y=self.z.Get(i);
+            const clipped=Limit(y,below-delta,below+delta);
+            if (y!=clipped) { self.z.Set(i,clipped); self.vz.Set(i,0); }
+            if (quiet && (self.r.Get(i)>40 || clipped>40 || clipped< -40 ||
+                self.vr.Get(i)>40 || self.vr.Get(i)< -40 ||
+                self.vz.Get(i)>40 || self.vz.Get(i)< -40)) { quiet=false; }
+        }
+        // Snap only a fully settled lattice (40 micrometres) to exact rest.
+        if (quiet) {
+            for i in Around..Count {
+                self.r.Set(i,0); self.z.Set(i,0); self.vr.Set(i,0); self.vz.Set(i,0);
+            }
+            self.active=false;
+        }
+    }
+
+    pub fn Sample(u:float64,theta:float64)->bool {
+        self.radial=0; self.axial=0;
+        if (!self.valid || !Legal(u,theta)) { return false; }
+        if (!self.active) { return true; }
+        const col=Turn(theta); const row=u*(Along as float64);
+        const x=(Math.Floor(col) as int32)%Around;
+        var y=Math.Floor(row) as int32;
+        if (y==Along) { y-=1; }
+        const j=y*Around+x; const k=y*Around+(x+1)%Around;
+        const fx=col-Math.Floor(col); const fy=row-(y as float64);
+        self.radial=Read(self.r,j,k,fx,fy);
+        self.axial=Read(self.z,j,k,fx,fy);
+        return true;
+    }
+}
+
+// Radius is the mean support radius at the cuff. Invalid dimensions leave
+// an inert instance and never cause unbounded allocation or division by zero.
+pub fn New(lengthCm:float64,radiusCm:float64)->Sleeve {
+    const s=new Sleeve {
+        valid:false,held:false,active:false,tick:0,radial:0,axial:0,
+        lengthCm:lengthCm,radiusCm:radiusCm,maxLift:0,maxSlide:0,maxDelta:0,
+        pull:0,slide:0,weight:List.New(),r:List.New(),z:List.New(),vr:List.New(),vz:List.New()
+    };
+    if (!(lengthCm>=0.5 && lengthCm<=300 && radiusCm>=0.25 && radiusCm<=100)) { return s; }
+    s.maxLift=Math.Round(radiusCm*12500) as int64;
+    s.maxSlide=Math.Round(lengthCm*4500) as int64;
+    s.maxDelta=Math.Floor(lengthCm*7200/(Along as float64)) as int64;
+    for i in 0..Count {
+        s.weight.Push(0); s.r.Push(0); s.z.Push(0); s.vr.Push(0); s.vz.Push(0);
+    }
+    s.valid=true;
+    return s;
+}
