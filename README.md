@@ -65,7 +65,7 @@ Headless 为纯软件渲染/CLI；NodeProof 为确定性玩法回放验证，并
 
 ## 游戏硬件
 
-[BlackEngine Hardware](packages/BlackEngine-Hardware/README.md) 提供 Wang 手柄状态、可配置的动作映射、模拟轴死区、连接代号、断线清理和自定义 BLE 通知解码。Web 宿主支持标准手柄与用户主动选择的 GATT 外设。
+[BlackEngine Hardware](packages/BlackEngine-Hardware/README.md) 提供 Wang 手柄状态、按键边沿、可调摇杆死区、动作映射和震动优先级。可选桌面原生宿主提供 Apple Silicon 的 GameController/CoreBluetooth/IOHID、Linux x64 的 evdev/hidraw/BlueZ，以及 Windows x64 的 XInput/HID/Bluetooth GATT；支持明确选择的 USB CDC 串口及软件流。通过 `be hardware build-apple|build-linux|build-windows build/NEW_DIR` 独立构建，设备写入默认关闭。Linux/Windows ARM64 宿主尚未提供，物理设备尚未验收。Web 宿主继续支持标准手柄与用户主动选择的 GATT 外设。
 
 ## AI 游戏开发评测
 

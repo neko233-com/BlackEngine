@@ -6,17 +6,19 @@ fn Bit(value: int64, flag: int64) -> bool { return value / flag % 2 == 1; }
 
 pub fn Merge(a: int64, b: int64) -> int64 {
     Assert(a >= 0 && a <= 255 && b >= 0 && b <= 255);
+    if (a == 0 || a == b) { return b; }
+    if (b == 0) { return a; }
     var result = a;
     var flag: int64 = 1;
-    while (flag <= 128) {
+    while (flag <= b) {
         if (Bit(b, flag) && !Bit(a, flag)) { result += flag; }
         flag *= 2;
     }
     return result;
 }
 
-fn Axis(value: int64, was: bool) -> bool {
-    return value >= 45 || (was && value > 32);
+fn Axis(value: int64, was: bool, enter: int64, leave: int64) -> bool {
+    return value >= enter || (was && value > leave);
 }
 
 pub class Pad {
@@ -29,13 +31,40 @@ pub class Pad {
     lastTick: int64;
     timeout: int64;
     directions: int64;
+    axisX: int64;
+    axisY: int64;
+    buttons: int64;
+    private enter: int64;
+    private leave: int64;
     bindings: List<int64>;
+    private mapped: List<int64>;
+
+    // Hardware profiles are configured before attachment. The lower
+    // release threshold keeps a noisy stick from retriggering each tick.
+    pub fn Thresholds(enter: int64, leave: int64) -> bool {
+        if (self.connected || leave < 0 || enter <= leave || enter > 127) { return false; }
+        self.enter = enter;
+        self.leave = leave;
+        return true;
+    }
 
     // Slot order: left, right, up, down, west, north, south. The host
     // reserves bit 128 for an explicit reset, never a peripheral report.
     pub fn Bind(slot: int32, mask: int64) -> bool {
         if (self.connected || slot < 0 || slot >= 7 || mask < 0 || mask > 127) { return false; }
+        if (self.bindings.Get(slot) == mask) { return true; }
         self.bindings.Set(slot, mask);
+        // Build once off the input path. An unmodified pad needs no table.
+        self.mapped.Clear();
+        self.mapped.Push(0);
+        for i in 0..7 {
+            const n = self.mapped.Len();
+            const action = self.bindings.Get(i as int32);
+            for j in 0..n {
+                const combined = Merge(self.mapped.Get(j as int32), action);
+                self.mapped.Push(combined);
+            }
+        }
         return true;
     }
 
@@ -45,6 +74,9 @@ pub class Pad {
         self.released = 0;
         self.sequence = -1;
         self.directions = 0;
+        self.axisX = 0;
+        self.axisY = 0;
+        self.buttons = 0;
     }
 
     pub fn Attach() -> int64 {
@@ -63,7 +95,7 @@ pub class Pad {
     }
 
     pub fn Expire(tick: int64) -> bool {
-        if (!self.connected || self.lastTick < 0 || tick < self.lastTick || tick - self.lastTick < self.timeout) { return false; }
+        if (!self.connected || self.sequence < 0 || self.lastTick < 0 || tick < self.lastTick || tick - self.lastTick < self.timeout) { return false; }
         self.Clear();
         self.lastTick = tick;
         return true;
@@ -78,27 +110,26 @@ pub class Pad {
         self.Expire(tick);
         const delta = (seq + 256 - self.sequence) % 256;
         if (self.sequence >= 0 && (delta == 0 || delta >= 128)) { return false; }
-        var dirs: int64 = 0;
-        if (Axis(-x, Bit(self.directions, 1))) { dirs += 1; }
-        if (Axis(x, Bit(self.directions, 2))) { dirs += 2; }
-        if (Axis(-y, Bit(self.directions, 4))) { dirs += 4; }
-        if (Axis(y, Bit(self.directions, 8))) { dirs += 8; }
-        self.directions = dirs;
-        const physical = Merge(dirs, buttons);
-        var mask: int64 = 0;
-        var flag: int64 = 1;
-        for i in 0..7 {
-            if (Bit(physical, flag)) { mask = Merge(mask, self.bindings.Get(i as int32)); }
-            flag *= 2;
-        }
-        flag = 1;
-        while (flag < 128) {
-            if (Bit(mask, flag) && !Bit(self.held, flag)) { self.pending = Merge(self.pending, flag); }
-            if (!Bit(mask, flag) && Bit(self.held, flag)) { self.released = Merge(self.released, flag); }
-            flag *= 2;
-        }
         self.sequence = seq;
         self.lastTick = tick;
+        if (self.axisX == x && self.axisY == y && self.buttons == buttons) { return true; }
+        self.axisX = x;
+        self.axisY = y;
+        self.buttons = buttons;
+        var dirs: int64 = 0;
+        if (Axis(-x, Bit(self.directions, 1), self.enter, self.leave)) { dirs += 1; }
+        if (Axis(x, Bit(self.directions, 2), self.enter, self.leave)) { dirs += 2; }
+        if (Axis(-y, Bit(self.directions, 4), self.enter, self.leave)) { dirs += 4; }
+        if (Axis(y, Bit(self.directions, 8), self.enter, self.leave)) { dirs += 8; }
+        self.directions = dirs;
+        var mask = Merge(buttons, dirs);
+        if (self.mapped.Len() != 0) { mask = self.mapped.Get(mask as int32); }
+        if (mask == self.held) { return true; }
+        // Each operand is a subset of the union. Subtracting it leaves
+        // exactly the changed bits, including overlapping physical bindings.
+        const combined = Merge(mask, self.held);
+        self.pending = Merge(self.pending, combined - self.held);
+        self.released = Merge(self.released, combined - mask);
         self.held = mask;
         return true;
     }
@@ -124,5 +155,6 @@ pub class Pad {
 pub fn New(timeout: int64) -> Pad {
     Assert(timeout > 0);
     return new Pad {generation:0, connected:false, held:0, pending:0, released:0,
-        sequence:-1, lastTick:-1, timeout:timeout, directions:0, bindings:[1,2,4,8,16,32,64]};
+        sequence:-1, lastTick:-1, timeout:timeout, directions:0, axisX:0, axisY:0, buttons:0,
+        enter:45, leave:32, bindings:[1,2,4,8,16,32,64], mapped:List.New()};
 }

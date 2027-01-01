@@ -1,0 +1,176 @@
+import "../../../packages/BlackEngine-Hardware/src/Controller.wang" as Controller;
+import "../../../packages/BlackEngine-Hardware/src/Native.wang" as Native;
+@Version("1")
+
+@Test
+fn PreserveAnalogSamplesAcrossDigitalDeadZone() {
+    const g = Native.New(10);
+    Assert(g.Feed("+ 7 usb 1", 0));
+    Assert(g.Feed("= 7 010000887f", 1));
+    Assert(g.pad.axisX == 8 && g.pad.axisY == -1 && g.pad.held == 0);
+    Assert(g.Feed("= 7 010144FF01", 2));
+    Assert(g.pad.axisX == 127 && g.pad.axisY == -127 && g.pad.buttons == 68);
+    Assert(g.pad.held == 70 && g.pad.TakePressed() == 70);
+    Assert(g.Feed("= 7 010244ff01", 11) && g.pad.TakePressed() == 0);
+    Assert(g.pad.Frame(12) == 70 && g.pad.Frame(21) == 0);
+    Assert(g.pad.buttons == 0 && g.pad.axisX == 0 && g.pad.axisY == 0);
+}
+
+@Test
+fn DisconnectDiscardsOutputAndRejectsStaleGenerations() {
+    const g = Native.New(20);
+    Assert(g.Feed("+ 1 ble 1", 0));
+    Assert(g.Feed("= 1 0100408080", 0));
+    Assert(g.Rumble(20, 200, 180, 100, 2));
+    Assert(g.Feed("- 1", 1) && g.Output(21) == "");
+    Assert(!g.Feed("+ 1 ble 1", 2) && !g.Feed("+ 2 hid 1", 2));
+    Assert(g.Feed("+ 2 hid 0", 3));
+    Assert(!g.Feed("= 1 0102408080", 4) && !g.Feed("- 1", 4));
+    Assert(g.pad.Frame(4) == 0 && !g.Rumble(22, 20, 20, 100, 1));
+    Assert(g.Feed("= 2 0102028080", 5) && g.pad.Frame(5) == 2);
+}
+
+@Test
+fn MotorPrioritiesAndCutoff() {
+    const g = Native.New(5);
+    Assert(g.Feed("+ 12 pad 1", 1));
+    Assert(g.Rumble(100, 60, 30, 500, 0));
+    Assert(g.Rumble(104, 210, 130, 100, 2));
+    Assert(!g.Rumble(105, 120, 255, 1000, 1));
+    Assert(g.Output(115) == "R 12 210 130 80" && g.Output(115) == "");
+    Assert(!g.Rumble(116, 1, 1, 10, 0));
+    Assert(g.Rumble(120, 0, 0, 0, 0));
+    Assert(!g.Rumble(121, 10, 10, 100, 3));
+    Assert(g.Output(121) == "R 12 0 0 0");
+    Assert(g.Rumble(125, 0, 20, 30, 1));
+    Assert(g.Output(156) == "R 12 0 0 0");
+    Assert(!g.Rumble(155, 180, 0, 10, 1));
+    Assert(!g.Rumble(156, 256, 0, 10, 1));
+    Assert(!g.Rumble(156, 100, 100, 23, 1));
+    Assert(!g.Rumble(156, 1, 1, 1000, 4));
+    Assert(g.Feed("! 12", 2) && !g.writable && !g.Rumble(200, 1, 1, 10, 0));
+    Assert(g.Feed("= 12 0101048080", 2) && g.pad.Frame(2) == 4);
+}
+
+@Test
+fn BurstBeforeFrameRetainsTapAndNewestPose() {
+    const link = Native.New(10);
+    const q: Channel<string> = Channel.Create(8);
+    Assert(link.Pump(q, 0) == 0);
+    q.Send("+ 1 serial 1");
+    q.Send("= 1 01fe408080");
+    q.Send("= 1 01ff008080");
+    q.Send("= 1 010000ff80");
+    q.Send("= 1 0100000180");
+    Assert(link.Pump(q, 4) == 4);
+    Assert(link.pad.Frame(4) == 66 && link.pad.Frame(4) == 2 && link.pad.TakeReleased() == 64);
+    Assert(link.Rumble(130, 10, 50, 80, 1));
+    Assert(link.Pump(q, 14) == 0 && link.pad.held == 0 && link.Output(140) == "R 1 0 0 0");
+    Assert(link.Pump(q, 24) == 0 && link.Output(150) == "");
+    q.Send("");
+    link.Pump(q, 25);
+    Assert(!link.pad.connected);
+    q.Close();
+}
+
+@Test
+fn RejectMalformedAndInvalidHostLines() {
+    const link = Native.New(10);
+    for bad in ["", "+ 0 pad 1", "+ 2 unknown 1", "+ 1 usb 2", "+ 10 ble", "+ -1 pad 0", "= 0 0100028080"] {
+        Assert(!link.Feed(bad, 1));
+    }
+    Assert(link.Feed("+ 31 ble 1", 2));
+    for line in ["= 31 01010280", "= 31 0101028080aa", "= 31 01010080zz", "= 31 0101ff8080",
+                 "= 31 0101000080", "= 31 0201028080", "= 32 0101028080", "! 1", "- 31 extra"] {
+        Assert(!link.Feed(line, 3));
+    }
+    Assert(link.pad.sequence == -1 && link.writable && link.pad.connected);
+}
+
+fn SlowMask(a: int64, b: int64) -> int64 {
+    var n: int64 = 0;
+    var flag: int64 = 1;
+    while (flag <= 128) {
+        if ((a / flag) % 2 == 1 || (b / flag) % 2 == 1) { n += flag; }
+        flag *= 2;
+    }
+    return n;
+}
+
+@Test
+fn AllRemappedButtonCombinationsAndEdgesMatchScalar() {
+    const pad = Controller.New(200);
+    const map: List<int64> = [0, 65, 16, 48, 7, 65, 12];
+    for i in 0..7 { Assert(pad.Bind(i as int32, map.Get(i as int32))); }
+    const id = pad.Attach();
+    var old: int64 = 0;
+    for i in 0..128 {
+        const raw = i as int64;
+        var mask: int64 = 0;
+        var flag: int64 = 1;
+        for j in 0..7 {
+            if (raw / flag % 2 == 1) { mask = SlowMask(mask, map.Get(j as int32)); }
+            flag *= 2;
+        }
+        Assert(pad.Sample(id, raw, raw, raw, 0, 0));
+        const merged = SlowMask(old,mask);
+        Assert(pad.held == mask && pad.TakePressed() == merged-old && pad.TakeReleased() == merged-mask);
+        old = mask;
+    }
+    Assert(pad.Detach(id) && pad.Bind(0, 127));
+    Assert(pad.Sample(pad.Attach(), 200, 0, 1, 0, 0) && pad.held == 127);
+}
+
+@Test
+fn ThresholdsChangeWithoutAlteringRawStick() {
+    const p = Controller.New(10);
+    Assert(!p.Thresholds(10, 10) && !p.Thresholds(128, 6) && !p.Thresholds(20, -1));
+    Assert(p.Thresholds(16, 8));
+    const id = p.Attach();
+    Assert(!p.Thresholds(90, 45));
+    Assert(p.Sample(id, 1, 1, 0, 15, 0) && p.axisX == 15 && p.held == 0);
+    Assert(p.Sample(id, 2, 2, 0, 16, 0) && p.TakePressed() == 2);
+    Assert(p.Sample(id, 3, 3, 0, 9, 0) && p.held == 2);
+    Assert(p.Sample(id, 4, 4, 0, 8, 0) && p.TakeReleased() == 2);
+    Assert(p.Sample(id, 5, 5, 0, -16, 16) && p.Frame(5) == 9);
+}
+
+@Test
+fn WakeMarkerNeverExtendsADeviceLease() {
+    const g = Native.New(10);
+    Assert(g.Feed("+ 1 ble 1", 0) && g.Feed("= 1 0101408080", 100));
+    Assert(!g.Feed(".", 109) && g.pad.held == 64 && g.pad.lastTick == 100);
+    Assert(!g.Feed(".", 110) && g.pad.held == 0 && g.pad.TakePressed() == 0);
+    Assert(g.Output(110) == "R 1 0 0 0");
+    Assert(!g.Feed(".", 200) && g.Output(200) == "");
+}
+
+@Test
+fn CurrentGamepadReportSurvivesDuplicateWithoutExtraTaps() {
+    const g = Native.New(80);
+    Assert(g.Feed("+ 4 pad 1", 0));
+    Assert(g.Feed("= 4 01ff408080", 1) && g.pad.TakePressed() == 64);
+    Assert(!g.Feed("= 4 01ff008080", 2) && g.pad.held == 64);
+    Assert(g.Feed("= 4 0100408080", 4) && g.pad.TakePressed() == 0);
+    Assert(g.Feed("+ 5 pad 0", 5) && !g.writable && g.pad.held == 0);
+    Assert(!g.Feed("= 4 0101408080", 6) && g.pad.held == 0);
+}
+
+@Test
+fn FocusLossStopsMotorsAndDrainsInactivePackets() {
+    const link = Native.New(100);
+    Assert(link.Feed("+ 1 pad 1", 0) && link.Feed("= 1 0101408080", 0));
+    Assert(link.Rumble(1, 80, 70, 100, 1));
+    link.Focus(false);
+    Assert(link.pad.Frame(1) == 0 && link.Output(2) == "R 1 0 0 0");
+    Assert(!link.Feed("= 1 0102028080", 2) && !link.Rumble(3, 50, 50, 10, 0));
+    link.Focus(true);
+    Assert(link.pad.Frame(3) == 0 && link.Feed("= 1 0103028080", 4));
+    Assert(link.pad.Frame(4) == 2);
+    link.Focus(false);
+    Assert(link.Feed("- 1", 5) && link.Feed("+ 2 usb 0", 6));
+    Assert(!link.Feed("= 2 0101078080", 6));
+    link.Focus(true);
+    Assert(link.pad.Frame(7) == 0 && link.Feed("= 2 0102088080", 7));
+    Assert(link.pad.Frame(7) == 8 && !link.writable);
+}

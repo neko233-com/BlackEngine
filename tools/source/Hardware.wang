@@ -1,0 +1,139 @@
+// Platform SDKs build only the opt-in OS adapter. The Wang program always
+// uses the engine's verified standalone compiler, including cross builds.
+import "Host.wang" as Host;
+import OperatingSystem as OS;
+@Version("1")
+
+pub fn X64(data: bytes, windows: bool) -> bool {
+    if (data.Len() < 64) { return false; }
+    if (!windows) {
+        return data[0] == 127 && data[1] == 69 && data[2] == 76 && data[3] == 70 &&
+            data[4] == 2 && data[5] == 1 && data[18] == 62 && data[19] == 0;
+    }
+    if (data[0] != 77 || data[1] != 90 || data[62] != 0 || data[63] != 0) { return false; }
+    const pe = data[60] + data[61]*256;
+    return pe >= 64 && pe+26 <= data.Len() && data[pe] == 80 && data[pe+1] == 69 &&
+        data[pe+2] == 0 && data[pe+3] == 0 && data[pe+4] == 100 && data[pe+5] == 134 &&
+        data[pe+24] == 11 && data[pe+25] == 2;
+}
+
+fn Apple(dir: string, monitor: string) -> string {
+    const base = "platforms/macos/hardware/";
+    const app = dir + "/BlackEngineHardware.app";
+    const mac = app + "/Contents/MacOS";
+    const host = mac + "/HardwareHost";
+    const root = Host.Root();
+    Host.Dir(mac);
+    Host.Copy(base+"Info.plist",app+"/Contents/Info.plist");
+    Host.Copy(monitor,mac+"/Monitor");
+    Host.Run(Host.Tool("chmod"),["755",mac+"/Monitor"],root);
+    const flags: List<string> = ["swiftc","-swift-version","5","-target","arm64-apple-macos13.0","-O","-parse-as-library"];
+    for name in ["Host","Gamepad","BLE","HID","Serial"] {
+        const file = base + name + ".swift";
+        Host.Safe(file);
+        flags.Push(file);
+    }
+    flags.Push("-o");
+    flags.Push(host);
+    Host.Run(Host.Tool("xcrun"),flags,root);
+    Host.Run(Host.Tool("codesign"),["--force","--sign","-",mac+"/Monitor"],root);
+    Host.Run(Host.Tool("codesign"),["--force","--sign","-",app],root);
+    Host.Run(Host.Tool("codesign"),["--verify","--deep","--strict",app],root);
+    return mac;
+}
+
+fn Desktop(dir: string, monitor: string, windows: bool, includes: string) -> string {
+    const root = Host.Root();
+    const out = dir + "/host";
+    Host.Fresh(out);
+    Host.Safe("platforms/hardware/wire.h");
+    const flags: List<string> = ["-std=gnu11","-O2","-Wall","-Wextra","-Werror"];
+    if (windows) {
+        const src = "platforms/windows/hardware/Host.c";
+        Host.Safe(src);
+        Host.Safe("platforms/windows/hardware/Devices.h");
+        for f in ["-municode",src,"-lsetupapi","-lhid","-lcfgmgr32","-o",out+"/HardwareHost.exe"] { flags.Push(f); }
+        Host.Run("x86_64-w64-mingw32-gcc",flags,root);
+        Host.Copy(monitor,out+"/Monitor.exe");
+    } else {
+        const src = "platforms/linux/hardware/Host.c";
+        Host.Safe(src);
+        Host.Safe("platforms/linux/hardware/BlueZ.h");
+        if (includes == "") {
+            for f in [src,"-pthread","-lsystemd","-o",out+"/HardwareHost"] { flags.Push(f); }
+            Host.Run(Host.Tool("cc"),flags,root);
+        } else {
+            const cmd: List<string> = ["--context","kiri","run","--rm","--pull","never","--network","none",
+                "--platform","linux/amd64","-v",root+"/platforms:/src:ro","-v",Host.Absolute(includes)+":/include:ro",
+                "-v",Host.Absolute(out)+":/out","blackengine-kiri-linux:local","gcc"];
+            for f in flags { cmd.Push(f); }
+            for f in ["-I/include","/src/linux/hardware/Host.c","-pthread","-l:libsystemd.so.0","-o","/out/HardwareHost"] { cmd.Push(f); }
+            Host.Run("docker",cmd,root);
+        }
+        Host.Copy(monitor,out+"/Monitor");
+        Host.Run(Host.Tool("chmod"),["755",out+"/Monitor"],root);
+    }
+    return out;
+}
+
+pub fn Run(args: List<string>) {
+    Host.Need(OS.env("CWANG") == "0", "Set CWANG=0");
+    const mode = Host.Arg(args,1);
+    const usage = "Use be hardware build-apple|build-linux|build-windows|bench build/NEW_DIR [--kiri-include build/SDK/usr/include]";
+    Host.Need(["build-apple","build-linux","build-windows","bench"].Contains(mode),usage);
+    var includes = "";
+    if (mode == "build-linux" && args.Len() == 5 && args.Get(3) == "--kiri-include") {
+        includes = Host.Local(args.Get(4));
+        Host.Safe(includes + "/systemd/sd-bus.h");
+        Host.Need(includes.StartsWith("build/") && Host.File(includes + "/systemd/sd-bus.h"),usage);
+    } else { Host.Need(args.Len() == 3,usage); }
+    const dir = Host.Local(args.Get(2));
+    Host.Need(dir.StartsWith("build/"), "Use a fresh directory under build/");
+    const compiler = Host.GetWang(false);
+    const root = Host.Root();
+    const builder = Host.Target();
+    const windows = mode == "build-windows";
+    var target = builder;
+    var ext = Host.Ext();
+    const flags: List<string> = ["build-bin"];
+    var example = "Monitor";
+    if (mode == "bench") { example = "Throughput"; }
+    const entry = "packages/BlackEngine-Hardware/examples/" + example + ".wang";
+    flags.Push(entry);
+    if (mode == "build-apple") { Host.Need(builder == "macos-arm64","Apple Silicon required"); }
+    if (windows || mode == "build-linux") {
+        var system = "linux";
+        ext = "";
+        if (windows) { system = "windows"; ext = ".exe"; }
+        else { Host.Need(builder == "linux-x64" || (includes != "" && !Host.Win()),"Use Linux x64 or specify --kiri-include on a POSIX host"); }
+        target = system + "-x64";
+        flags.Push("--target");
+        flags.Push(system);
+    }
+    Host.Run(compiler,["check",entry,"--ownership"],root);
+    Host.Fresh(dir);
+    for f in ["--no-plugins","--out",dir+"/bin"] { flags.Push(f); }
+    Host.Run(compiler,flags,root);
+    const exe = dir + "/bin/blackengine-hardware" + ext;
+    if (mode == "bench") {
+        Io.Println(Host.Run(Host.Absolute(exe),[],root));
+        return;
+    }
+    var folder = "";
+    if (mode == "build-apple") { folder = Apple(dir,exe); }
+    else { folder = Desktop(dir,exe,windows,includes); }
+    const host = folder + "/HardwareHost" + ext;
+    const monitor = folder + "/Monitor" + ext;
+    if (mode != "build-apple") {
+        Host.Need(X64(Sys.FsReadByteBuf(host),windows) && X64(Sys.FsReadByteBuf(monitor),windows),"Expected x64 host and monitor");
+    }
+    const info = Host.Report();
+    Host.Text(info,"host",Host.Absolute(host));
+    Host.Text(info,"target",target);
+    Host.Text(info,"builder",builder);
+    if (target == builder) { Host.Text(info,"capabilities",Host.Run(Host.Absolute(host),["--status"],root)); }
+    Host.Text(info,"compilerSha256",Host.Digest(compiler));
+    Host.Text(info,"monitorSha256",Host.Digest(monitor));
+    Host.Text(info,"hostSha256",Host.Digest(host));
+    Host.Print(info);
+}

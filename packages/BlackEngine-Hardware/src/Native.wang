@@ -1,0 +1,185 @@
+// Hardware host protocol. The reader owns stdin; only the game thread
+// mutates the link. No blocking read or device discovery on the frame path.
+import "Controller.wang" as Controller;
+import "Bluetooth.wang" as Ble;
+import "Records.wang" as Records;
+@Version("1")
+
+fn Number(raw: string) -> int64 {
+    if (raw.Len() < 1 || raw.Len() > 9) { return -1; }
+    var n: int64 = 0;
+    for ch in raw.AsBytes() {
+        if (ch < 48 || ch > 57) { return -1; }
+        n = n * 10 + ch - 48;
+    }
+    return n;
+}
+
+fn Nibble(c: int32) -> int32 {
+    if (c >= 48 && c <= 57) { return c - 48; }
+    if (c >= 97 && c <= 102) { return c - 87; }
+    if (c >= 65 && c <= 70) { return c - 55; }
+    return -1;
+}
+
+pub class Link {
+    pad: Controller.Pad;
+    kind: string;
+    session: int64;
+    writable: bool;
+    private focused: bool;
+    private packet: bytes;
+    private prefix: string;
+    private low: int64;
+    private high: int64;
+    private priority: int64;
+    private untilMs: int64;
+    private dirty: bool;
+    private clockMs: int64;
+
+    pub fn Close() {
+        self.pad.Detach(self.pad.generation);
+        self.kind = "";
+        self.writable = false;
+        self.dirty = false;
+        self.untilMs = 0;
+        self.priority = -1;
+    }
+
+    // Keep processing connection changes while inactive. Drain old reports
+    // before regaining focus so a delayed edge cannot enter the next scene.
+    pub fn Focus(active: bool) {
+        if (self.focused == active) { return; }
+        self.focused = active;
+        if (self.kind == "") { return; }
+        if (active) { self.pad.Attach(); }
+        else {
+            self.pad.Detach(self.pad.generation);
+            self.CancelFeedback();
+        }
+    }
+
+    fn CancelFeedback() {
+        self.low = 0;
+        self.high = 0;
+        self.untilMs = 0;
+        self.priority = -1;
+        self.dirty = self.writable;
+    }
+
+    // A host session is strictly increasing. Packets never carry arbitrary
+    // device addresses, report IDs, or raw output bytes back to a device.
+    pub fn Feed(line: string, tick: int64) -> bool {
+        if (line.Len() > 64 || tick < 0) { return false; }
+        if (line == ".") { self.Expire(tick); return false; }
+        if (line.StartsWith("= ")) {
+            if (!self.pad.connected || line.Len() != self.prefix.Len() + 10 || !line.StartsWith(self.prefix)) { return false; }
+            const data = line.AsBytes();
+            for i in 0..5 {
+                const k = i as int32;
+                const offset = self.prefix.Len() + k*2;
+                const a = Nibble(data[offset]);
+                const b = Nibble(data[offset+1]);
+                if (a < 0 || b < 0) { return false; }
+                self.packet[k] = a*16+b;
+            }
+            return Ble.Notify(self.pad, self.pad.generation, tick, self.packet);
+        }
+        const fields = line.Split(" ");
+        if (fields.Len() < 2) { return false; }
+        const token = Number(fields.Get(1));
+        const op = fields.Get(0);
+        if (op == "+") {
+            if (fields.Len() != 4 || token <= self.session) { return false; }
+            const kind = fields.Get(2);
+            const feedback = fields.Get(3);
+            if (!["pad","usb","hid","ble","serial"].Contains(kind) ||
+                (feedback != "0" && feedback != "1") || (kind == "hid" && feedback != "0")) { return false; }
+            self.Close();
+            self.session = token;
+            self.prefix = "= " + ToString(token) + " ";
+            self.kind = kind;
+            self.writable = feedback == "1";
+            if (self.focused) { self.pad.Attach(); }
+            return true;
+        }
+        if (token != self.session || self.kind == "") { return false; }
+        if (op == "-" && fields.Len() == 2) { self.Close(); return true; }
+        if (op == "!" && fields.Len() == 2) {
+            self.writable = false;
+            self.dirty = false;
+            return true;
+        }
+        return false;
+    }
+
+    // At most one pending effect. Higher priority preempts a running effect;
+    // equal priority replaces it. Explicit stop always wins.
+    pub fn Rumble(nowMs: int64, low: int64, high: int64, duration: int64, priority: int64) -> bool {
+        if (!self.writable || !self.pad.connected || nowMs < self.clockMs || nowMs > 9223372036854774807 ||
+            low < 0 || low > 255 || high < 0 || high > 255 || duration < 0 || duration > 1000 ||
+            duration % 10 != 0 || priority < 0 || priority > 3) { return false; }
+        self.clockMs = nowMs;
+        const stop = low + high == 0 && duration == 0;
+        if (!stop && (low + high == 0 || duration == 0 || (self.dirty && self.low + self.high == 0) ||
+            (nowMs < self.untilMs && priority < self.priority))) { return false; }
+        self.low = low;
+        self.high = high;
+        self.untilMs = nowMs + duration;
+        self.priority = priority;
+        self.dirty = true;
+        return true;
+    }
+
+    // Return at most one command per flush. Never replay an expired pulse.
+    pub fn Output(nowMs: int64) -> string {
+        if (!self.dirty || !self.writable || nowMs < self.clockMs) { return ""; }
+        self.dirty = false;
+        self.clockMs = nowMs;
+        const prefix = "R " + ToString(self.session) + " ";
+        const left = (self.untilMs - nowMs) / 10 * 10;
+        if (left <= 0) { return prefix + "0 0 0"; }
+        return prefix + ToString(self.low) + " " + ToString(self.high) + " " + ToString(left);
+    }
+
+    // Drain a bounded snapshot before simulation. Later arrivals wait for
+    // the next pump. An empty queue never waits for the input task.
+    pub fn Pump(inbox: Channel<string>, tick: int64) -> int32 {
+        const n = inbox.Len();
+        var accepted: int32 = 0;
+        for i in 0..n {
+            const line = inbox.Receive();
+            if (line == "") { self.Close(); break; }
+            if (self.Feed(line, tick)) { accepted += 1; }
+        }
+        self.Expire(tick);
+        return accepted;
+    }
+
+    pub fn Expire(tick: int64) {
+        if (self.pad.Expire(tick)) { self.CancelFeedback(); }
+    }
+}
+
+pub fn New(timeoutTicks: int64) -> Link {
+    return new Link {pad:Controller.New(timeoutTicks), kind:"", session:0, writable:false, focused:true, prefix:"",
+        packet:Bytes.New(5), low:0, high:0, priority:-1, untilMs:0, dirty:false, clockMs:0};
+}
+
+fn ReadInput(inbox: Channel<string>) {
+    const reader = Records.New();
+    while (true) {
+        const line = reader.Next();
+        inbox.Send(line);
+        if (line == "") { inbox.Close(); return; }
+    }
+}
+
+pub fn WriteFeedback(link: Link, nowMs: int64) {
+    const line = link.Output(nowMs);
+    if (line != "") { Sys.OsStdioWrite("stdout", line + "\n"); }
+}
+
+pub fn Start(inbox: Channel<string>) -> Task {
+    return Task.Launch(ReadInput, inbox);
+}
