@@ -13,10 +13,12 @@ param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDi
     [int[]]$GamepadMap, [int[]]$KeyboardMap,
     [string]$SignedCodeUrl, [string]$SignedCodePublicKey, [string]$SignedCodeChannel, [long]$SignedCodeMinimumEpoch,
     [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel,
-    [switch]$AdaptiveDisplay)
+    [switch]$AdaptiveDisplay,
+    [switch]$Msaa4)
 
 $ErrorActionPreference = 'Stop'
 $GraphicsBackend=(& "$PSScriptRoot/graphics.ps1" -Backend $GraphicsBackend).Id
+if ($Msaa4 -and $GraphicsBackend -cne 'd3d12') { throw 'Msaa4 requires the Windows D3D12 backend' }
 . "$PSScriptRoot/../player-boundary.ps1"
 foreach ($path in $Entry,$Scene,$BaseScene,$MainScene,$BaseTexture,$BaseAudio,$SignedCodePublicKey,$PresentationPublicKey,"$IconDir/app.ico") {
     Assert-BePlayerInput $path
@@ -26,6 +28,7 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
 }
 if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a cooked BaseScene and staged Wang Entry' }
 if ($AdaptiveDisplay -and (!$Game -or $EditorPlay)) { throw 'AdaptiveDisplay requires a project game outside Editor Play' }
+if ($Msaa4 -and (!$Game -or $Sprites -or $EditorPlay)) { throw 'Msaa4 requires a 3D project game outside Editor Play' }
 if ($Hud -and !$Game) { throw 'Hud requires project gameplay' }
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires a Wang game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires a Wang game' }
@@ -121,6 +124,7 @@ if ($Game) {
     $postVolume=& "$root/tools/read-post-settings.ps1" -Project $Project -Digest ([ref]$postDigest)
 }
 $postEnabled=$null -ne $postVolume -and $postVolume.enabled
+if ($Msaa4 -and ($postEnabled -or $presentationRequested)) { throw 'Msaa4 does not yet support post processing or presentation' }
 if ($Game -or $Project -or $PSBoundParameters.ContainsKey('Identity')) {
     if (!$Game -or !$Project -or !$Identity -or $Version) { throw 'Project games require an identity, not a separate MSI version' }
     $layout=Get-PlayerLayout $Identity
@@ -178,6 +182,7 @@ $temp = [IO.Directory]::CreateTempSubdirectory('be-win-').FullName
 try {
     $resources = @("/DBE_WIDTH=$Width","/DBE_HEIGHT=$Height")
     if ($AdaptiveDisplay) { $resources += '/DBE_ADAPTIVE_DISPLAY=1' }
+    if ($Msaa4) { $resources += '/DBE_MSAA4=1' }
     Copy-Item -LiteralPath "$IconDir/app.ico" -Destination "$temp/app.ico"
     Copy-Item -LiteralPath "$PSScriptRoot/BlackEngine.manifest" -Destination "$temp/BlackEngine.manifest"
     $rcLines = @('1 24 "BlackEngine.manifest"','101 ICON "app.ico"')

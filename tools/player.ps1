@@ -38,7 +38,8 @@ param(
     [string]$GraphicsBackend='auto',
     [switch]$ReadbackOnly,
     [string]$CompareProject,
-    [switch]$AdaptiveDisplay
+    [switch]$AdaptiveDisplay,
+    [switch]$Msaa4
 )
 $ErrorActionPreference = 'Stop'
 . "$PSScriptRoot/player-boundary.ps1"
@@ -57,6 +58,12 @@ if (Get-BeInstalledBundle) {
 $comparison=$PSBoundParameters.ContainsKey('CompareProject')
 if ($AdaptiveDisplay -and ($Target -ne 'windows' -or !$Project -or $EditorPlay -or $ReadbackOnly -or $comparison)) {
     throw 'AdaptiveDisplay requires a Windows project Player outside Editor Play and readback-only modes'
+}
+if ($Msaa4 -and ($Target -ne 'windows' -or !$Project -or $EditorPlay -or $ReadbackOnly -or $comparison)) {
+    throw 'Msaa4 requires a Windows 3D project Player outside Editor Play and readback-only modes'
+}
+if ($Msaa4 -and $GraphicsBackend -notin 'auto','dx12','d3d12') {
+    throw 'Msaa4 requires the Windows D3D12 backend'
 }
 $presentationOptions=@{}
 $signedCodeOptions=@{}
@@ -215,6 +222,7 @@ if ($PSBoundParameters.ContainsKey('Project')) {
     if (![string]::Equals($settings.title,$identity.title,[StringComparison]::Ordinal)) { throw 'Project title changed while reading settings' }
     $androidIdentity = @{Package=$identity.applicationId;Label=$identity.title;VersionCode=$identity.build;VersionName=$identity.version}
     $sprites = $meta.template -ceq 'demo2d'
+    if ($Msaa4 -and $sprites) { throw 'Msaa4 supports 3D projects only' }
     if ($hud -and $sprites) { throw 'The player-position HUD requires a 3D gameplay project' }
     $keyboardMap = & "$PSScriptRoot/keyboard-map.ps1" -Project $Project -Sprites:$sprites
     $keyboardFingerprint = $keyboardMap -join ','
@@ -353,6 +361,7 @@ function Scene-Module {
 try {
     $asset = @{Width=$Width; Height=$Height}
     if ($AdaptiveDisplay) { $asset.AdaptiveDisplay=$true }
+    if ($Msaa4) { $asset.Msaa4=$true }
     if ($hud -and $Target -in 'windows','android','web') { $asset.Hud=$hud }
     if ($PreviewOnly -and !$comparison) { $asset.PreviewOnly=$true }
     if ($IconSvg) {

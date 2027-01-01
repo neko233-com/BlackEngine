@@ -19,6 +19,12 @@ pwsh -NoProfile -File tools/windows/test-present.ps1 -GraphicsBackend d3d12 -Exe
 
 给打包命令加 `-VerifyInstall` 会在本机安装或升级该应用的 MSI，核对注册表、快捷方式、图标、程序与更新器哈希，并运行安装路径下的硬件探针。安装证据在 `build/windows/projects/<applicationId>/<version>-<build>/installed/`。对预设 demo2d 使用相同命令。
 
+### 可选 4× 几何抗锯齿
+
+Windows 3D gameplay 项目可显式使用 `tools/player.ps1 windows -Project <项目> -Msaa4` 请求 D3D12 4× 多重采样；不传开关保持原有单采样路径。此阶段不支持 2D、后处理、演出频道或粒子组合，传入不兼容选项会报错，不静默回退。设备必须支持目标颜色格式的多重采样 resolve，以及颜色和深度格式各自的 4× 质量级别；不支持时构建出的程序启动报错。
+
+4× 颜色和深度目标需要额外显存，窗口改变尺寸时会重建；最终先 resolve 到单采样交换链，再绘制 HUD。MSAA 改善几何边缘覆盖，但不会生成 mipmap、改善纹理细节或替代高 DPI UI，也不保证消除时间闪烁。不同 GPU、分辨率、设备丢失及性能应单独验证；此选项不构成 Windows 发行资格。
+
 ## 命令与复验
 
 ```powershell
