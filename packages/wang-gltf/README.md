@@ -93,7 +93,11 @@ For simple staged sampling, `Prepare(asset, clipIndex, seconds)` evaluates chann
 
 ### Bounds and verification
 
-Import rejects GLBs over 64 MiB and JSON chunks over 4 MiB. The metadata scan allows depth 64, 262,144 tokens and 8,192 bytes per token. Collection limits include 8,192 nodes, 8,192 meshes and 8,192 inverse matrices. All meshes together share a budget of 8,192 primitives, 262,144 vertices and 1,048,576 indices. Reusing an accessor across primitives counts each copy. The aggregate animation budget charges five scalar slots per ordinary key and thirteen per cubic key, up to 4,194,304 slots. Key times cannot exceed 2,147,483 seconds. These are input limits. Decoded arrays, temporary accessors and metadata consume additional memory. Import once outside the frame loop.
+When a host needs metadata and a skinned asset, use `SkinnedAsset.ReadBundle(data)`. Check `bundle.asset.ok` before using `bundle.document`. A failure publishes neither partial geometry nor a usable document. The loader validates the JSON window and constructs one DOM for both metadata checks and typed fields. Dense geometry streams from the BIN into the final skin arrays. Sparse overrides still use the validated accessor decoder. `Read(data)` remains the asset-only entry point.
+
+The loader admits up to 512 MiB per GLB and 32 MiB per JSON chunk, with depth 64, up to 4,194,304 tokens and 8,192 bytes per token. Accessor and buffer-view tables each allow 262,144 entries. Other top-level arrays, inverse matrices and the sum of primitives each allow 65,536. These are ceilings. Storage grows with the actual input.
+
+Before geometry decoding, the loader counts up to 4,194,304 vertices and 16,777,216 indices across primitives, charging every use of a shared accessor. Animations share 33,554,432 scalar slots, charging five per ordinary key and thirteen per cubic key. An individual accessor still has a ceiling of 16,777,216 scalar components. Key times cannot exceed 2,147,483 seconds. Input bytes, decoded arrays, metadata and temporary storage all consume memory. Import once outside the frame loop.
 
 Each pose preallocates `62 × nodeCount + 32 × jointCount + 16` float64 slots for local, held, pending, world, palette and scratch data. This excludes collection overhead. Published buffers keep their identity across samples. Matrix range checks cover the model-space pose. The renderer is responsible for later actor transforms and vertex arithmetic.
 

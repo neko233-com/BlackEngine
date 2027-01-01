@@ -1,10 +1,27 @@
 // Self-contained skinned GLB. Arrays are indexed in source node, skin
 // palette and concatenated (mesh index, primitive index) order respectively.
-import "lib.wang" as gltf;
-import binary;
-import jsonwire;
-import checksum;
+import "lib.wang" as Gltf;
+import Binary;
+import JsonWire;
+import Checksum;
 @Version("1")
+
+// These are ceilings, not reservations. Scan only the declared JSON window,
+// count each primitive instance before allocating decoded vertex data, and
+// account for animation expansion independently from the file size.
+const MAX_FILE:int32=536870912;
+const MAX_JSON:int32=33554432;
+const MAX_TOKENS:int32=4194304;
+const MAX_OBJECTS:int32=65536;
+const MAX_RECORDS:int32=262144;
+const MAX_VERTICES:int64=4194304;
+const MAX_INDICES:int64=16777216;
+const MAX_KEY_SLOTS:int64=33554432;
+
+pub class Bundle {
+    asset:Asset;
+    document:Gltf.Document;
+}
 
 pub class Node {
     name:string; parent:int32; trs:List<float64>; matrix:List<float64>;
@@ -30,10 +47,10 @@ pub class Asset {
     indices:List<int32>; bones:List<int32>; weights:List<float64>; clips:List<Clip>;
     uvs:List<float64>; triangleTextures:List<int32>; textures:List<Texture>;
 
-    fn Skeleton(doc:gltf.Document,buffers:List<bytes>) -> string {
+    fn Skeleton(doc:Gltf.Document,buffers:List<bytes>) -> string {
         const n=doc.Nodes.Len();
-        if (n<1 || n>8192 || doc.Skins.Len()!=1 || doc.Meshes.Len()<1) {
-            return "expected one skin, skinned meshes and 1..8192 nodes";
+        if (n<1 || n>MAX_OBJECTS || doc.Skins.Len()!=1 || doc.Meshes.Len()<1) {
+            return "expected one skin, skinned meshes and 1.."+ToString(MAX_OBJECTS)+" nodes";
         }
         const owners:List<int32> = List.New();
         var i:int32=0;
@@ -175,8 +192,8 @@ pub class Asset {
         // decode separately and publish exactly one slot per skin joint.
         if (!Format(doc,ibm,"MAT4","float",0)) { return "expected FLOAT MAT4 inverse bind per joint"; }
         const available=doc.Accessors.Get(ibm as int32).Count;
-        if (available<count || available>8192) { return "invalid inverse bind count"; }
-        const matrices=gltf.DecodeAccessor(doc,buffers,ibm);
+        if (available<count || available>MAX_OBJECTS) { return "invalid inverse bind count"; }
+        const matrices=Gltf.DecodeAccessor(doc,buffers,ibm);
         if (!matrices.Ok) { return matrices.Error; }
         i=0;
         while (i<count*16) {
@@ -187,9 +204,9 @@ pub class Asset {
         return "";
     }
 
-    fn Animations(doc:gltf.Document,buffers:List<bytes>) -> string {
+    fn Animations(doc:Gltf.Document,buffers:List<bytes>) -> string {
         if (doc.Animations.Len()==0) { return "no animation clips"; }
-        var budget:int64=4194304;
+        var budget:int64=MAX_KEY_SLOTS;
         var i:int32=0;
         while (i<doc.Animations.Len()) {
             const anim=doc.Animations.Get(i);
@@ -230,8 +247,8 @@ pub class Asset {
                 budget-=count*(1+4*factor);
                 if (!Format(doc,sampler.Output,kind,role,count*factor)) { return "invalid animation output"; }
                 const component=doc.Accessors.Get(sampler.Output as int32).ComponentType;
-                const input=gltf.DecodeAccessor(doc,buffers,sampler.Input);
-                const output=gltf.DecodeAccessor(doc,buffers,sampler.Output);
+                const input=Gltf.DecodeAccessor(doc,buffers,sampler.Input);
+                const output=Gltf.DecodeAccessor(doc,buffers,sampler.Output);
                 if (!input.Ok || !output.Ok) { return "bad animation accessor "+input.Error+output.Error; }
                 var j:int32=0;
                 var last= -1.0;
@@ -277,7 +294,7 @@ pub class Asset {
         return "";
     }
 
-    fn Textures(doc:gltf.Document,bin:bytes) -> string {
+    fn Textures(doc:Gltf.Document,bin:bytes) -> string {
         // Validate every view before allocating copies. Slot limits also
         // apply when several samplers refer to the same compressed image.
         var i:int32=0;
@@ -303,7 +320,7 @@ pub class Asset {
             const view=doc.BufferViews.Get(image.BufferView as int32);
             const at=view.ByteOffset as int32;
             const size=view.ByteLength as int32;
-            pixels-=binary.read_be(bin,at+16,4)*binary.read_be(bin,at+20,4);
+            pixels-=Binary.read_be(bin,at+16,4)*Binary.read_be(bin,at+20,4);
             encoded-=view.ByteLength;
             if (pixels<0 || encoded<0) { return "texture pixel or encoded byte budget exceeded"; }
             // Exact byte ranges may be shared even through distinct image
@@ -311,7 +328,7 @@ pub class Asset {
             const key=view.ByteOffset*67108864+view.ByteLength;
             if (!payloads.Has(key)) {
                 const png=Bytes.New(size);
-                if (!binary.copy(png,0,bin,at,size)) { return "invalid PNG byte range"; }
+                if (!Binary.copy(png,0,bin,at,size)) { return "invalid PNG byte range"; }
                 payloads.Set(key,png);
             }
             const tex=new Texture {data:payloads.Get(key),mag:9729,min:9729,wrapS:10497,wrapT:10497};
@@ -328,9 +345,10 @@ pub class Asset {
         return "";
     }
 
-    fn Primitive(doc:gltf.Document,buffers:List<bytes>,p:gltf.Primitive) -> string {
+    fn Primitive(doc:Gltf.Document,buffers:List<bytes>,p:Gltf.Primitive) -> string {
         if (p.Mode!=4 || p.Targets.Len()>0) { return "only TRIANGLES without morph targets"; }
         const attrs=p.Attributes;
+        const bin=buffers.Get(0);
         if (!attrs.Has("POSITION") || !attrs.Has("NORMAL") || !attrs.Has("JOINTS_0") || !attrs.Has("WEIGHTS_0")) {
             return "missing POSITION/NORMAL/JOINTS_0/WEIGHTS_0";
         }
@@ -342,13 +360,12 @@ pub class Asset {
         if (!Format(doc,pos,"VEC3","float",0)) { return "invalid POSITION"; }
         const count=doc.Accessors.Get(pos as int32).Count;
         const base=self.positions.Len()/3;
-        if (count>262144-base) { return "vertex budget exceeded"; }
         if (!Format(doc,normal,"VEC3","float",count)) { return "invalid NORMAL"; }
         if (!Format(doc,joints,"VEC4","joint",count)) { return "invalid JOINTS_0"; }
         if (!Format(doc,weights,"VEC4","unit",count)) { return "invalid WEIGHTS_0"; }
         if (p.Material< -1 || p.Material>=doc.Materials.Len()) { return "invalid material index"; }
         var texture:int32= -1;
-        var uv=new gltf.AccessorData {Ok:true,Error:"",Count:0,Components:0,Values:List.New()};
+        var uv=Blank();
         if (p.Material>=0) {
             const mat=doc.Materials.Get(p.Material as int32);
             if (mat.Pbr.BaseColorFactor.Len()!=4 ||
@@ -364,31 +381,31 @@ pub class Asset {
                 if (!attrs.Has("TEXCOORD_0")) { return "missing TEXCOORD_0"; }
                 const id=attrs.Get("TEXCOORD_0");
                 if (!Format(doc,id,"VEC2","unit",count)) { return "invalid TEXCOORD_0"; }
-                uv=gltf.DecodeAccessor(doc,buffers,id);
-                if (!uv.Ok) { return "bad TEXCOORD_0 "+uv.Error; }
+                uv=Open(doc,buffers,id);
+                if (uv.error!="") { return "bad TEXCOORD_0 "+uv.error; }
             }
         }
-        const xyz=gltf.DecodeAccessor(doc,buffers,pos);
-        const normals=gltf.DecodeAccessor(doc,buffers,normal);
-        const ids=gltf.DecodeAccessor(doc,buffers,joints);
-        const ws=gltf.DecodeAccessor(doc,buffers,weights);
-        if (!xyz.Ok || !normals.Ok || !ids.Ok || !ws.Ok) {
-            return "bad vertex accessor "+xyz.Error+normals.Error+ids.Error+ws.Error;
+        const xyz=Open(doc,buffers,pos);
+        const normals=Open(doc,buffers,normal);
+        const ids=Open(doc,buffers,joints);
+        const ws=Open(doc,buffers,weights);
+        if (xyz.error!="" || normals.error!="" || ids.error!="" || ws.error!="") {
+            return "bad vertex accessor "+xyz.error+normals.error+ids.error+ws.error;
         }
-        var rgba=new gltf.AccessorData {Ok:true,Error:"",Count:0,Components:0,Values:List.New()};
+        var rgba=Blank();
         if (attrs.Has("COLOR_0")) {
             const a=attrs.Get("COLOR_0");
             if (!Format(doc,a,"VEC3","unit",count) && !Format(doc,a,"VEC4","unit",count)) { return "invalid COLOR_0"; }
-            rgba=gltf.DecodeAccessor(doc,buffers,a);
-            if (!rgba.Ok) { return rgba.Error; }
+            rgba=Open(doc,buffers,a);
+            if (rgba.error!="") { return rgba.error; }
         }
         var i:int32=0;
         while (i<count) {
             var k:int32=0;
             var length=0.0;
             while (k<3) {
-                const x=xyz.Values.Get(i*3+k);
-                const n=normals.Values.Get(i*3+k);
+                const x=xyz.value(bin,i,k);
+                const n=normals.value(bin,i,k);
                 if (!Finite(x) || !Finite(n)) { return "nonfinite vertex"; }
                 self.positions.Push(x); self.normals.Push(n);
                 length+=n*n;
@@ -396,8 +413,8 @@ pub class Asset {
             }
             if (Math.Abs(length-1.0)>0.002) { return "non-unit normal"; }
             if (texture>=0) {
-                const u=uv.Values.Get(i*2);
-                const v=uv.Values.Get(i*2+1);
+                const u=uv.value(bin,i,0);
+                const v=uv.value(bin,i,1);
                 if (!Finite(u) || !Finite(v)) { return "nonfinite TEXCOORD_0"; }
                 self.uvs.Push(u); self.uvs.Push(v);
             } else if (self.textures.Len()>0) {
@@ -406,14 +423,14 @@ pub class Asset {
             var sum=0.0;
             k=0;
             while (k<4) {
-                const id=ids.Values.Get(i*4+k);
-                const w=ws.Values.Get(i*4+k);
+                const id=ids.value(bin,i,k);
+                const w=ws.value(bin,i,k);
                 if (id<0.0 || id>=self.joints.Len() as float64) { return "JOINTS_0 index out of palette"; }
                 if (!Finite(w) || w<0.0 || w>1.0) { return "invalid weight"; }
                 self.bones.Push(id as int32);
                 sum+=w;
                 var color=1.0;
-                if (k<rgba.Components) { color=rgba.Values.Get(i*rgba.Components+k); }
+                if (k<rgba.comps) { color=rgba.value(bin,i,k); }
                 if (!Finite(color) || color<0.0 || color>1.0) { return "invalid vertex color"; }
                 if (p.Material>=0) {
                     const factor=doc.Materials.Get(p.Material as int32).Pbr.BaseColorFactor.Get(k);
@@ -425,22 +442,18 @@ pub class Asset {
             }
             if (!(sum>0.0)) { return "zero weight sum"; }
             k=0;
-            while (k<4) { self.weights.Push(ws.Values.Get(i*4+k)/sum); k+=1; }
+            while (k<4) { self.weights.Push(ws.value(bin,i,k)/sum); k+=1; }
             i+=1;
         }
         i=0;
         if (p.Indices== -1) {
-            if (count%3!=0 || count>1048576-self.indices.Len()) { return "invalid implicit triangle count"; }
             while (i<count) { self.indices.Push(base+i); i+=1; }
         } else {
-            if (!Format(doc,p.Indices,"SCALAR","index",0)) { return "invalid index accessor"; }
             const size=doc.Accessors.Get(p.Indices as int32).Count;
-            if (size%3!=0) { return "invalid triangle index count"; }
-            if (size>1048576-self.indices.Len()) { return "index budget exceeded"; }
-            const tri=gltf.ReadIndices(doc,buffers,p.Indices);
-            if (!tri.Ok) { return tri.Error; }
-            while (i<tri.Values.Len()) {
-                const id=tri.Values.Get(i);
+            const tri=Open(doc,buffers,p.Indices);
+            if (tri.error!="") { return tri.error; }
+            while (i<size) {
+                const id=tri.value(bin,i,0) as int64;
                 if (id<0 || id>=count) { return "triangle index out of range"; }
                 self.indices.Push(base+id as int32); i+=1;
             }
@@ -453,22 +466,63 @@ pub class Asset {
     }
 }
 
+// Dense attributes stream directly from the GLB. Sparse overlays still use
+// the full decoder, preserving its index order and layout checks.
+class Stream {
+    error:string; comps:int32; first:int32; step:int32;
+    size:int32; format:int64; unit:bool; sparse:List<float64>;
+    fn value(bin:bytes,row:int32,c:int32) -> float64 {
+        if (self.sparse.Len()!=0) { return self.sparse.Get(row*self.comps+c); }
+        return Gltf.ComponentValue(bin,self.first+row*self.step+c*self.size,self.format,self.unit);
+    }
+}
+
+fn Blank() -> Stream {
+    return new Stream{error:"",comps:0,first:0,step:0,size:0,format:0,unit:false,sparse:List.New()};
+}
+
+// All accessors pass Format first. The container has one embedded BIN, and
+// the reader lives only for the duration of its owning primitive decode.
+fn Open(doc:Gltf.Document,buffers:List<bytes>,index:int64) -> Stream {
+    const acc=doc.Accessors.Get(index as int32);
+    const result=Blank();
+    result.comps=Gltf.ComponentCount(acc.Type);
+    if (acc.HasSparse) {
+        const expanded=Gltf.DecodeAccessor(doc,buffers,index);
+        result.error=expanded.Error;
+        result.sparse=expanded.Values;
+        return result;
+    }
+    const view=doc.BufferViews.Get(acc.BufferView as int32);
+    result.size=Gltf.ComponentSize(acc.ComponentType);
+    const width=result.comps*result.size;
+    var stride=view.ByteStride;
+    if (stride==0) { stride=width; }
+    result.error=Gltf.RangeError(acc,view,buffers.Get(0).Len(),stride,width);
+    if (result.error!="") { return result; }
+    result.first=(view.ByteOffset+acc.ByteOffset) as int32;
+    result.step=stride as int32;
+    result.format=acc.ComponentType;
+    result.unit=acc.Normalized;
+    return result;
+}
+
 fn Finite(v:float64) -> bool { return v-v==0.0; }
 
 // Bounded container preflight only. A renderer must still verify the full
 // chunk stream and decode the scanlines before accepting this texture.
 fn PngHeader(bin:bytes,at:int32,size:int32) -> string {
-    if (size<63 || binary.read_be(bin,at,4)!=0x89504e47 || binary.read_be(bin,at+4,4)!=0x0d0a1a0a ||
-        binary.read_be(bin,at+8,4)!=13 || binary.read_be(bin,at+12,4)!=0x49484452) {
+    if (size<63 || Binary.read_be(bin,at,4)!=0x89504e47 || Binary.read_be(bin,at+4,4)!=0x0d0a1a0a ||
+        Binary.read_be(bin,at+8,4)!=13 || Binary.read_be(bin,at+12,4)!=0x49484452) {
         return "invalid PNG signature or IHDR";
     }
-    const width=binary.read_be(bin,at+16,4);
-    const height=binary.read_be(bin,at+20,4);
+    const width=Binary.read_be(bin,at+16,4);
+    const height=Binary.read_be(bin,at+20,4);
     if (width<1 || width>4096 || height<1 || height>4096) { return "PNG dimensions outside 1..4096"; }
     if (bin[at+24]!=8 || (bin[at+25]!=2 && bin[at+25]!=6) || bin[at+26]!=0 ||
         bin[at+27]!=0 || bin[at+28]!=0) { return "expected noninterlaced RGB8 or RGBA8 PNG"; }
-    const crc=checksum.new_crc32();
-    if (!crc.write_window(bin,at+12,17) || crc.sum()!=binary.read_be(bin,at+29,4)) { return "invalid PNG IHDR CRC"; }
+    const crc=Checksum.new_crc32();
+    if (!crc.write_window(bin,at+12,17) || crc.sum()!=Binary.read_be(bin,at+29,4)) { return "invalid PNG IHDR CRC"; }
     return "";
 }
 
@@ -493,7 +547,7 @@ fn Singular(m:List<float64>,i:int32) -> bool {
     return m.Get(i)*a-m.Get(i+1)*b+m.Get(i+2)*c==0.0;
 }
 
-fn Format(doc:gltf.Document,id:int64,kind:string,role:string,count:int64) -> bool {
+fn Format(doc:Gltf.Document,id:int64,kind:string,role:string,count:int64) -> bool {
     if (id<0 || id>=doc.Accessors.Len()) { return false; }
     const a=doc.Accessors.Get(id as int32);
     if (a.Type!=kind || a.Count<1 || (count>0 && count!=a.Count)) { return false; }
@@ -524,7 +578,7 @@ fn Reference(obj:json,key:string) -> bool {
     const index=Json.Get(obj,key);
     if (Json.Type(index)!="int" && Json.Type(index)!="float") { return false; }
     const value=Json.AsF64(index);
-    return value>=0.0 && value<8192.0 && Math.Floor(value)==value;
+    return value>=0.0 && value<(MAX_RECORDS as float64) && Math.Floor(value)==value;
 }
 
 fn SamplerValue(s:json,key:string) -> bool {
@@ -601,8 +655,13 @@ fn TextureMetadata(root:json) -> string {
 // Json.Parse reports malformed JSON by aborting the caller. Validate the
 // exact UTF-8 window first, including a safe numeric range for float32 data.
 // Check properties the general-purpose loader otherwise defaults or drops.
-fn Metadata(scan:jsonwire.Scan) -> string {
-    if (!scan.ok) { return "malformed or oversized GLB JSON"; }
+fn Syntax(data:bytes,length:int32) -> string {
+    var limit=length;
+    if (limit>MAX_TOKENS) { limit=MAX_TOKENS; }
+    const scan=JsonWire.scan_window(data,20,length,length,64,limit);
+    if (!scan.ok) {
+        return "GLB JSON "+scan.code+" at byte "+ToString(scan.at)+" (max tokens "+ToString(limit)+", depth 64)";
+    }
     var i:int32=0;
     while (i<scan.tokens.Len()) {
         const token=scan.tokens.Get(i);
@@ -625,7 +684,10 @@ fn Metadata(scan:jsonwire.Scan) -> string {
         }
         i+=1;
     }
-    const root=Json.Parse(scan.data.AsString());
+    return "";
+}
+
+fn Metadata(root:json) -> string {
     if (Json.Type(root)!="object") { return "GLB root must be an object"; }
     if (Json.Has(root,"extensionsRequired") && Json.Len(Json.Get(root,"extensionsRequired"))>0) {
         return "required glTF extensions unsupported";
@@ -634,12 +696,15 @@ fn Metadata(scan:jsonwire.Scan) -> string {
         return "optional glTF extensions unsupported";
     }
     const fields="nodes scenes meshes skins animations accessors buffers bufferViews materials textures images samplers cameras".Split(" ");
-    i=0;
+    var i:int32=0;
     while (i<fields.Len()) {
         const key=fields.Get(i);
         if (Json.Has(root,key)) {
             const entries=Json.Get(root,key);
-            if (Json.Type(entries)!="array" || Json.Len(entries)>8192) { return "invalid or oversized "+key; }
+            if (Json.Type(entries)!="array") { return "invalid "+key+" array"; }
+            var limit=MAX_OBJECTS;
+            if (key=="accessors" || key=="bufferViews") { limit=MAX_RECORDS; }
+            if (Json.Len(entries)>limit) { return key+" count "+ToString(Json.Len(entries))+" exceeds "+ToString(limit); }
         }
         i+=1;
     }
@@ -710,7 +775,7 @@ fn Metadata(scan:jsonwire.Scan) -> string {
         }
         i+=1;
     }
-    var remaining:int32=8192;
+    var remaining:int32=MAX_OBJECTS;
     i=0;
     while (i<Json.Len(meshes)) {
         const mesh=Json.Get(meshes,"["+ToString(i)+"]");
@@ -752,26 +817,80 @@ fn Attributes(parts:json) -> string {
     return "";
 }
 
-pub fn Read(data:bytes) -> Asset {
-    if (data.Len()<28 || data.Len()>67108864 || binary.read_le(data,0,4)!=0x46546c67 ||
-        binary.read_le(data,4,4)!=2 || binary.read_le(data,8,4)!=data.Len() ||
-        binary.read_le(data,12,4)>4194304 || binary.read_le(data,16,4)!=0x4e4f534a) {
-        return Empty("invalid GLB size or JSON chunk");
+// Declared counts are int64. Check before adding or narrowing them.
+// A shared accessor may be referenced by many primitives or sparse records,
+// so neither encoded bytes nor the number of accessors bounds decoded size.
+fn GeometrySize(doc:Gltf.Document) -> string {
+    var vertices:int64=0;
+    var indices:int64=0;
+    for mesh in doc.Meshes {
+        for p in mesh.Primitives {
+            if (!p.Attributes.Has("POSITION")) { return "missing POSITION"; }
+            const pos=p.Attributes.Get("POSITION");
+            if (!Format(doc,pos,"VEC3","float",0)) { return "invalid POSITION"; }
+            const n=doc.Accessors.Get(pos as int32).Count;
+            if (n>MAX_VERTICES-vertices) {
+                return "vertex budget exceeded ("+ToString(vertices)+" + "+ToString(n)+", max "+ToString(MAX_VERTICES)+")";
+            }
+            vertices+=n;
+            var size=n;
+            if (p.Indices>=0) {
+                if (!Format(doc,p.Indices,"SCALAR","index",0)) { return "invalid index accessor"; }
+                size=doc.Accessors.Get(p.Indices as int32).Count;
+            }
+            if (size%3!=0) { return "invalid triangle index count"; }
+            if (size>MAX_INDICES-indices) {
+                return "index budget exceeded ("+ToString(indices)+" + "+ToString(size)+", max "+ToString(MAX_INDICES)+")";
+            }
+            indices+=size;
+        }
     }
-    const lengthJson=binary.read_le(data,12,4);
-    if (lengthJson<4 || lengthJson%4!=0 || lengthJson>data.Len()-28) { return Empty("bad JSON chunk length"); }
+    return "";
+}
+
+fn Reject(problem:string) -> Bundle {
+    return new Bundle {asset:Empty(problem),document:Gltf.InvalidDocument(problem)};
+}
+
+pub fn Read(data:bytes) -> Asset {
+    const loaded=ReadBundle(data);
+    return loaded.asset;
+}
+
+// Decode once when a client needs both the skin and material/mesh records.
+// The result owns neither the source byte buffer nor a copy of the BIN.
+pub fn ReadBundle(data:bytes) -> Bundle {
+    if (data.Len()>MAX_FILE) { return Reject("GLB exceeds "+ToString(MAX_FILE)+" bytes"); }
+    if (data.Len()<28 || Binary.read_le(data,0,4)!=0x46546c67 ||
+        Binary.read_le(data,4,4)!=2 || Binary.read_le(data,8,4)!=data.Len() ||
+        Binary.read_le(data,16,4)!=0x4e4f534a) {
+        return Reject("invalid GLB size or JSON chunk");
+    }
+    const lengthJson=Binary.read_le(data,12,4);
+    if (lengthJson<4 || lengthJson%4!=0 || lengthJson>data.Len()-28) { return Reject("bad JSON chunk length"); }
+    if (lengthJson>MAX_JSON) { return Reject("GLB JSON exceeds "+ToString(MAX_JSON)+" bytes"); }
     const binAt=20+lengthJson as int32;
-    if (binary.read_le(data,binAt+4,4)!=0x004e4942 ||
-        binary.read_le(data,binAt,4)!=data.Len()-binAt-8) { return Empty("expected one embedded BIN chunk"); }
-    const syntax=jsonwire.scan_window(data,20,lengthJson as int32,4194304,64,262144);
-    const issue=Metadata(syntax);
-    if (issue!="") { return Empty(issue); }
-    const glb=gltf.ParseGlb(data);
-    if (!glb.Ok) { return Empty(glb.Error); }
-    const doc=glb.Document;
-    if (doc.Buffers.Len()!=1 || doc.Buffers.Get(0).Uri!="" || glb.Bin.Len()==0) { return Empty("expected a single embedded BIN"); }
+    if (Binary.read_le(data,binAt+4,4)!=0x004e4942 ||
+        Binary.read_le(data,binAt,4)!=data.Len()-binAt-8 || (data.Len()-binAt-8)%4!=0) {
+        return Reject("expected one aligned embedded BIN chunk");
+    }
+    const syntax=Syntax(data,lengthJson as int32);
+    if (syntax!="") { return Reject(syntax); }
+    const root=Json.Parse(data.Slice(20,binAt).AsString());
+    const issue=Metadata(root);
+    if (issue!="") { return Reject(issue); }
+    const doc=Gltf.ParseRoot(root);
+    if (!doc.Ok) { return Reject("invalid_glb_json:"+doc.Error); }
+    const asset=Decode(data,binAt+8,doc);
+    if (!asset.ok) { return Reject(asset.error); }
+    return new Bundle {asset:asset,document:doc};
+}
+
+fn Decode(data:bytes,binStart:int32,doc:Gltf.Document) -> Asset {
+    const bin=data.Slice(binStart,data.Len());
+    if (doc.Buffers.Len()!=1 || doc.Buffers.Get(0).Uri!="" || bin.Len()==0) { return Empty("expected a single embedded BIN"); }
     const length=doc.Buffers.Get(0).ByteLength;
-    if (length<1 || length>glb.Bin.Len() || glb.Bin.Len()-length>3) { return Empty("invalid BIN length"); }
+    if (length<1 || length>bin.Len() || bin.Len()-length>3) { return Empty("invalid BIN length"); }
     var i:int32=0;
     while (i<doc.BufferViews.Len()) {
         const v=doc.BufferViews.Get(i);
@@ -780,10 +899,12 @@ pub fn Read(data:bytes) -> Asset {
             v.ByteStride%4!=0) { return Empty("invalid bufferView"); }
         i+=1;
     }
+    const sizing=GeometrySize(doc);
+    if (sizing!="") { return Empty(sizing); }
     const buffers:List<bytes> = List.New();
-    buffers.Push(glb.Bin);
+    buffers.Push(bin);
     const asset=Empty("");
-    const images=asset.Textures(doc,glb.Bin);
+    const images=asset.Textures(doc,bin);
     if (images!="") { return Empty(images); }
     const err=asset.Skeleton(doc,buffers);
     if (err!="") { return Empty(err); }
@@ -802,7 +923,7 @@ pub fn Read(data:bytes) -> Asset {
     if (problem!="") { return Empty(problem); }
     // Catch accidental asset swaps of equal-sized skeletons. This is a
     // runtime identity hint only, never an integrity or authenticity check.
-    asset.fingerprint=ToString(data.Len())+"-"+ToString(checksum.crc32(data));
+    asset.fingerprint=ToString(data.Len())+"-"+ToString(Checksum.crc32(data));
     asset.ok=true;
     return asset;
 }
