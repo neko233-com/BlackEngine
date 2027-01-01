@@ -1,6 +1,7 @@
 # Native Win32 ABI, appended to the temporary Wang AOT translation unit.
 param([Parameter(Mandatory)][string]$Unit)
 $ErrorActionPreference = 'Stop'
+Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value (Get-Content -Raw -LiteralPath "$PSScriptRoot/adaptive-display.h")
 Add-Content -LiteralPath $Unit -Encoding utf8NoBOM -Value @'
 
 #include <windows.h>
@@ -226,6 +227,9 @@ struct PlayerPresents {
 
 struct WindowInput {
     PlayerAudio& audio;
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    BeAdaptiveDisplay display;
+#endif
 #ifdef BE_PLAYER_HUD
     std::vector<RECT> hudHits;
     int64_t hudClick=0;
@@ -452,6 +456,9 @@ struct WindowInput {
 };
 static LRESULT CALLBACK playerWindow(HWND win,UINT msg,WPARAM key,LPARAM data) {
     auto input=reinterpret_cast<WindowInput*>(GetWindowLongPtrW(win,GWLP_USERDATA));
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    if (input && !input->audio.probe && input->display.handle(win,msg,key,data)) return 0;
+#endif
 #ifdef BE_PROFILE_IDS
     if (input) {
         if (msg==WM_APP+33) return input->inspect(win,key,data);

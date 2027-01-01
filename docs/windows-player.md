@@ -10,6 +10,19 @@ MSVC x64 工具、Windows SDK 的 UCRT 与桌面头文件/库、WiX 5、Windows 
 
 Win32 宿主在构建中从兄弟 Wang 仓库的当前 Release 标签构建 ABI 2 静态运行时，需要 Rust `x86_64-pc-windows-msvc` 工具链。PE 内嵌经过校验的 Windows Wang 字节码、工程字节码和 BE2 场景。2D 和 3D 玩法桥接已在 Apple Silicon 上无窗口验证，Windows x64 打包、安装和 GPU 验证待补。源码热重载、嵌入 Editor Play、粒子和 Duo 联机暂时会明确报错。
 独立通道、行为和标准游戏探针会实际打开 XAudio2 默认输出设备进行零增益测试；没有可用音频设备时这项验证不能通过。
+
+### 可选的基础窗口适配
+
+源码 Player 入口默认保留工程指定的 `Width` / `Height` 行为。仅对 Windows gameplay 工程显式传入 `-AdaptiveDisplay` 时，顶层游戏窗口才尝试按显示器工作区选择客户区尺寸、响应 DPI/显示变化，并支持 F11 无边框全屏及恢复；不会修改系统显示模式。探针使用既有尺寸与 DPI 路径，Editor Play 不支持该选项。例：
+
+```powershell
+pwsh -NoProfile -File ./tools/player.ps1 windows -Project ./MyGame -PreviewOnly -OutDir ./build/adaptive-preview -AdaptiveDisplay
+```
+
+这是基础窗口适配而不是完整的显示设置系统：手动调整或最大化后不提供恢复自动模式的菜单，分辨率选择和持久化尚未实现，Snap/快捷键、真实跨屏 DPI 和 GPU 玩家路径仍需各自验证。Per-Monitor V2 不可用时将提示画面可能不够清晰；可用性不构成 Windows 发行资格。
+
+源码契约检查可运行 `wang test tests/windows-adaptive-contract/src/WindowsAdaptiveDisplay.test.wang --strict` 和相同命令的 `--native` 版本；这只检查选项和条件编译接线，不等于 Win32 消息测试。得到可信 Windows Player 后，可分别对默认和 opt-in 产物运行 `pwsh -NoProfile -File tools/windows/test-present.ps1 -Exe <Player.exe> -GraphicsBackend d3d12`，该现有检查覆盖窗口尺寸变化、最小化/恢复及呈现；它本身不覆盖 F11、跨屏 DPI 或显示拓扑变化。当前 Win32 事件探针尚未纳入此仓库的 Wang 持续测试，正式 Player 和多屏验证仍需单独完成。
+
 如果 PATH 上没有合适的 WiX，可用 .NET SDK 安装到本仓库的构建目录：
 
 ```powershell

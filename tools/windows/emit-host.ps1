@@ -496,7 +496,12 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #endif
     playerJournal.begin();
     PlayerAudio audio(probe);
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    if (!probe) { if (!BeEnableAdaptiveDpi()) BeWarnDpiFallback(); }
+    else SetProcessDPIAware();
+#else
     SetProcessDPIAware();
+#endif
     WNDCLASSW wc{};
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = playerWindow;
@@ -527,9 +532,26 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     const int clientW = probe ? 960 : int(BE_WIDTH*fit);
     const int clientH = probe ? 540 : int(BE_HEIGHT*fit);
 #endif
+    int outerX=area.left+(area.right-area.left-clientW-dx)/2;
+    int outerY=area.top+(area.bottom-area.top-clientH-dy)/2;
+    int outerW=clientW+dx, outerH=clientH+dy;
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    if (!probe) {
+        // Create within the primary work area first, then measure the actual
+        // non-client frame at this window's current DPI before fitting.
+        outerX=area.left; outerY=area.top;
+        outerW=area.right-area.left; outerH=area.bottom-area.top;
+    }
+#endif
     HWND win = CreateWindowW(wc.lpszClassName, L"BlackEngine Player", windowStyle,
-        area.left+(area.right-area.left-clientW-dx)/2, area.top+(area.bottom-area.top-clientH-dy)/2, clientW+dx, clientH+dy, nullptr, nullptr, app, nullptr);
+        outerX,outerY,outerW,outerH, nullptr, nullptr, app, nullptr);
     if (!win) return 3;
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    if (!probe && !BeAdaptiveInitialWindow(win,area)) {
+        DestroyWindow(win);
+        throw std::runtime_error("Unable to fit the display work area. Viewport dimensions must be below 16384 pixels per axis.");
+    }
+#endif
     WindowInput input{audio};
 #ifdef BE_PROJECT_GAME
     if (referenceKeys) {
@@ -543,6 +565,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
     input.linkHost=input.linked && profile.id=="p1";
 #endif
     SetWindowLongPtrW(win,GWLP_USERDATA,reinterpret_cast<LONG_PTR>(&input));
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+    if (!probe) input.display.bind(win);
+#endif
 
     BeWindowsState state;
     beLoadResource(state,314);
@@ -1070,6 +1095,9 @@ int WINAPI wWinMain(HINSTANCE app, HINSTANCE, PWSTR args, int show) try {
 #endif
             WaitMessage(); continue;
         }
+#if defined(BE_PROJECT_GAME) && defined(BE_ADAPTIVE_DISPLAY) && !defined(BE_EDITOR_PLAY)
+        if (w>=16384 || h>=16384) throw std::runtime_error("Display viewport exceeds the supported 16383 pixels per axis; resize the window.");
+#endif
         // Shared frame layout in floats: vp[16], sun[4], frame[4],
         // actor poses[17][4], lift, fit and viewport[2].
         float constants[96]{};
