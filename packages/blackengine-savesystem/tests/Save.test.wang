@@ -96,3 +96,62 @@ fn autosave_rotation_and_config(){
     Assert(!SaveSystem.LoadConfig(c, r#"{"currentVersion":1,"maxSlots":1,"autoSlots":-2}"#));
     AssertEq(c.LastError, "bad_auto_slots");
 }
+
+class VerifyIntermediate implements SaveSystem.Migrator {
+    fn Apply(fromVersion: int64, toVersion: int64, payload: string) -> string {
+        if (fromVersion != 2 || toVersion != 3 || payload != r#"{"name":"old","v2":true}"#) { return "not-json"; }
+        return r#"{"name":"old","v2":true,"v3":1}"#;
+    }
+}
+
+@Test
+fn FailedLateMigrationNeverCommitsIntermediateSlot() {
+    const original = r#"{"name":"old"}"#;
+    const checksum = SaveSystem.Checksum(original);
+    const s = SaveSystem.New(3, 4, 0);
+    Assert(SaveSystem.WriteSlot(s, "old", original));
+    const slot = SaveSystem.FindSlot(s, "old");
+    slot.Version = 1;
+    const sequence = slot.Sequence;
+    Assert(SaveSystem.AddMigration(s, 1, 2, new AddFlag { Field: "v2" }));
+    Assert(!SaveSystem.MigrateSlot(s, "old"));
+    AssertEq(s.LastError, "no_migration");
+    AssertEq(slot.Version, 1);
+    AssertEq(slot.Payload, original);
+    AssertEq(slot.Checksum, checksum);
+    AssertEq(slot.Sequence, sequence);
+    Assert(SaveSystem.AddMigration(s, 2, 3, new VerifyIntermediate {}));
+    Assert(SaveSystem.MigrateSlot(s, "old"));
+    const finalPayload = r#"{"name":"old","v2":true,"v3":1}"#;
+    AssertEq(slot.Version, 3);
+    AssertEq(slot.Payload, finalPayload);
+    AssertEq(slot.Checksum, SaveSystem.Checksum(finalPayload));
+    AssertEq(slot.Sequence, sequence);
+
+    const invalid = SaveSystem.New(3, 4, 0);
+    Assert(SaveSystem.WriteSlot(invalid, "old", original));
+    const invalidSlot = SaveSystem.FindSlot(invalid, "old");
+    invalidSlot.Version = 1;
+    Assert(SaveSystem.AddMigration(invalid, 1, 2, new AddFlag { Field: "v2" }));
+    Assert(SaveSystem.AddMigration(invalid, 2, 3, new BadMigrator {}));
+    Assert(!SaveSystem.MigrateSlot(invalid, "old"));
+    AssertEq(invalid.LastError, "migration_failed");
+    AssertEq(invalidSlot.Version, 1);
+    AssertEq(invalidSlot.Payload, original);
+    AssertEq(invalidSlot.Checksum, checksum);
+    AssertEq(invalidSlot.Sequence, 1);
+
+    const overshoot = SaveSystem.New(3, 4, 0);
+    Assert(SaveSystem.WriteSlot(overshoot, "old", original));
+    const overshootSlot = SaveSystem.FindSlot(overshoot, "old");
+    overshootSlot.Version = 1;
+    Assert(SaveSystem.AddMigration(overshoot, 1, 2, new AddFlag { Field: "v2" }));
+    // A handler that would fail if called proves the overshoot is refused first.
+    Assert(SaveSystem.AddMigration(overshoot, 2, 4, new BadMigrator {}));
+    Assert(!SaveSystem.MigrateSlot(overshoot, "old"));
+    AssertEq(overshoot.LastError, "no_migration");
+    AssertEq(overshootSlot.Version, 1);
+    AssertEq(overshootSlot.Payload, original);
+    AssertEq(overshootSlot.Checksum, checksum);
+    AssertEq(overshootSlot.Sequence, 1);
+}
