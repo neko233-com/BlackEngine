@@ -8,8 +8,13 @@ function Read-FrameSet($path,$backend) {
     $log=Get-Content -LiteralPath "$path/renderer.txt"
     $markers=@($log -match '^\S+ renderer:')
     if (!$markers.Count -or @($markers -cnotmatch "^$backend renderer: ").Count) { throw "Wrong backend: $path" }
-    $resources=@($log -match '^BE(2 resource=303 bytes=\d+|3 embedded) sha256=' | Sort-Object -Unique)
-    if ($resources.Count -ne 2) { throw 'Missing or inconsistent BE2 and BE3 resources' }
+    # Normalize the historical BE2 label and the current BE2/BEM3 label while
+    # retaining the exact resource id, byte count and full digest for parity.
+    $sceneResources=@($log -match '^BE2(?:/BEM3)? resource=303 bytes=[0-9]+ sha256=[0-9a-fA-F]{64}$' |
+        ForEach-Object { $_ -replace '^BE2/BEM3 resource=', 'BE2 resource=' } | Sort-Object -Unique)
+    $textureResources=@($log -match '^BE3 embedded sha256=[0-9a-fA-F]{64}$' | Sort-Object -Unique)
+    if ($sceneResources.Count -ne 1 -or $textureResources.Count -ne 1) { throw 'Missing or inconsistent BE2 and BE3 resources' }
+    $resources=@($sceneResources[0],$textureResources[0])
     $frames=Get-Content -Raw -LiteralPath "$path/frames.json"|ConvertFrom-Json
     $images=@(Get-ChildItem -LiteralPath $path -Filter '*.png' -File | Where-Object BaseName -in $frames.tag | Sort-Object Name)
     [pscustomobject]@{renderer=$markers[0];resources=$resources;frames=$frames;images=$images}
