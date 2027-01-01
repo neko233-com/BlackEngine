@@ -1,0 +1,255 @@
+// Editor lane: editor-layer YAML / line-format save/load dispatch tests.
+//
+// Exercises the public EditorSave / EditorLoad / EditorLoadText entry points
+// (not the SceneIoYaml serializer alone): extension dispatch, content detection,
+// byte-stable line format, uppercase extension, asset field round trip.
+
+import FileSystem;
+import "../../../src/editor/Editor.wang" as ModEditor;
+import "../../../src/editor/History.wang" as ModHistory;
+import "../../../src/editor/SceneIo.wang" as ModSceneIo;
+import "../../../src/editor/SceneIoYaml.wang" as ModSceneIoYaml;
+import "../../../src/core/Scene.wang" as ModScene;
+
+@Version("1")
+
+fn Close(a: float64, b: float64) -> bool {
+    return Math.Abs(a - b) < 1e-6;
+}
+
+fn TempPath(name: string) -> string {
+    return FileSystem.join(FileSystem.temp_dir("be-editor-yaml"), name);
+}
+
+fn AssertEntityMatches(a: ModScene.Entity, b: ModScene.Entity) {
+    AssertEq(a.id, b.id);
+    AssertEq(a.name, b.name);
+    Assert(Close(a.transform.position.x, b.transform.position.x));
+    Assert(Close(a.transform.position.y, b.transform.position.y));
+    Assert(Close(a.transform.position.z, b.transform.position.z));
+    AssertEq(a.material.albedo, b.material.albedo);
+    AssertEq(a.visible, b.visible);
+}
+
+@Test
+fn SceneReadersRejectIncompleteFieldsAndUnrepresentableNumbers() {
+    Assert(!ModSceneIo.IntegerToken("-9223372036854775809"));
+    Assert(!ModSceneIo.TryDocFromText("entity 9 Moon cube true 0,0\n").ok);
+    Assert(!ModSceneIo.TryDocFromText("ambient 0.2e+\n").ok);
+    Assert(!ModSceneIo.TryDocFromText("ambient 1e999\n").ok);
+    Assert(!ModSceneIo.TryDocFromText("light 0,1,0 18446744073709551616 0.75 true\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromYaml("version: 1\nentities:\n  - id: 9\n    position: [1,2]\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromYaml("version: 1\nentities:\n  - id: 9223372036854775808\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromYaml("version: 1\nentities:\n  - id: 9\n    name: \"Sun\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromYaml("version: 2\nentities: []\n").ok);
+}
+
+@Test
+fn SceneFilesRequireAnActualSceneRecord() {
+    Assert(!ModSceneIoYaml.TryDocFromPathText("empty.scene", "").ok);
+    Assert(!ModSceneIoYaml.TryDocFromPathText("notes.yml", "notes: just a text file\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromPathText("metadata.yml", "version: 1\nnotes: not a scene\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromPathText("wrong.scene", "version: 1\nentities: []\n").ok);
+    Assert(ModSceneIoYaml.TryDocFromPathText("cleared.scene", "# BlackEngine scene v1\n").ok);
+    Assert(ModSceneIoYaml.TryDocFromPathText("cleared.yml", "entities: []\n").ok);
+    Assert(ModSceneIoYaml.TryDocFromPathText("old.scene", "entity 19 Moon cube true 0,0,0 0,0,0 1,1,1 16777215\n").ok);
+}
+
+@Test
+fn SceneFileIdsMustBeUnique() {
+    const first = "entity 4 Ace cube true 0,0,0 0,0,0 1,1,1 7\n";
+    const repeated = "entity 4 Moon plane true 0,0,0 0,0,0 1,1,1 9\n";
+    Assert(!ModSceneIoYaml.TryDocFromPathText("duplicate.scene", first + repeated).ok);
+    Assert(!ModSceneIoYaml.TryDocFromPathText("duplicate.yml", "version: 1\nentities:\n  - id: 4\n    name: Ace\n  - id: +04\n    name: Moon\n").ok);
+    const result = ModSceneIoYaml.TryDocFromPathText("unique.yml", "version: 1\nentities:\n  - id: 4\n    name: Ace\n  - id: 0\n    name: Moon\n");
+    Assert(result.ok);
+    AssertEq(result.doc.sc.entities.Len(), 2);
+    AssertEq(result.doc.sc.entities.Get(0).id, 4);
+    AssertEq(result.doc.sc.entities.Get(1).id, 0);
+}
+
+@Test
+fn SceneFilesRejectReservedNegativeIds() {
+    Assert(!ModSceneIoYaml.TryDocFromPathText("reserved.scene", "entity -1 Moon plane true 0,0,0 0,0,0 1,1,1 7\n").ok);
+    Assert(!ModSceneIoYaml.TryDocFromPathText("reserved.yml", "version: 1\nentities:\n  - id: -1\n    name: Moon\n").ok);
+}
+
+@Test
+fn SceneSaveRejectsDuplicateIdsAndKeepsLastFile() {
+    const st = ModEditor.EditorNew(640, 360);
+    const path = TempPath("scene.yaml");
+    Assert(ModEditor.EditorSave(st, path) > 0);
+    const prior = FileSystem.read_text(path);
+    st.doc.sc.entities.Get(1).id = st.doc.sc.entities.Get(0).id;
+    st.dirty = true;
+    AssertEq(ModEditor.EditorSave(st, path), -1);
+    Assert(st.dirty);
+    AssertEq(FileSystem.read_text(path), prior);
+}
+
+@Test
+fn SceneSaveRejectsNegativeIdBeforeItBecomesZero() {
+    const st = ModEditor.EditorNew(640, 360);
+    const path = TempPath("scene.txt");
+    Assert(ModEditor.EditorSave(st, path) > 0);
+    const prior = FileSystem.read_text(path);
+    st.doc.sc.entities.Get(1).id = -1;
+    st.dirty = true;
+    AssertEq(ModEditor.EditorSave(st, path), -1);
+    Assert(st.dirty);
+    AssertEq(FileSystem.read_text(path), prior);
+}
+
+@Test
+fn SceneReadersKeepSignedAndScientificScalars() {
+    Assert(ModSceneIo.IntegerToken("-9223372036854775808"));
+    Assert(ModSceneIo.IntegerToken("+9223372036854775807"));
+    const line = ModSceneIo.TryDocFromText("ambient .5\nentity +9 Moon cube true 1e-2,+2,-.5 0,0,0 1,1,1 5\n");
+    Assert(line.ok);
+    AssertEq(line.doc.sc.ambient, 0.5);
+    const e = line.doc.sc.entities.Get(0);
+    AssertEq(e.id, 9);
+    AssertEq(e.transform.position.x, 0.01);
+    AssertEq(e.transform.position.y, 2.0);
+    AssertEq(e.transform.position.z, -0.5);
+
+    const yaml = ModSceneIoYaml.TryDocFromYaml("version: 1\nambient: +.5e0\nentities:\n  - id: 9\n    name: Moon\n    position: [1E-2,+2,-.5]\n    albedo: 5\n");
+    Assert(yaml.ok);
+    AssertEq(yaml.doc.sc.ambient, line.doc.sc.ambient);
+    AssertEntityMatches(e, yaml.doc.sc.entities.Get(0));
+}
+
+@Test
+fn YamlSaveLoadRoundTripsDocFields() {
+    const st = ModEditor.EditorNew(640, 360);
+    ModSceneIo.DocAssetSet(st.doc, 1, "assets/char hero.png");
+    const hero = st.doc.sc.entities.Get(1 as int32);
+    hero.name = "Big Cube";
+
+    const path = TempPath("scene.yaml");
+    const n = ModEditor.EditorSave(st, path);
+    AssertNe(n, 0);
+
+    const raw = FileSystem.read_text(path);
+    Assert(raw.StartsWith("version: 1"));
+    Assert(raw.Contains("asset: \"assets/char hero.png\""));
+
+    const st2 = ModEditor.EditorNew(640, 360);
+    ModEditor.EditorLoad(st2, path);
+
+    AssertEq(st2.doc.sc.entities.Len(), st.doc.sc.entities.Len());
+    var i: int64 = 0;
+    while (i < st.doc.sc.entities.Len()) {
+        AssertEntityMatches(
+            st.doc.sc.entities.Get(i as int32),
+            st2.doc.sc.entities.Get(i as int32));
+        i += 1;
+    }
+    AssertEq(ModSceneIo.DocAssetGet(st2.doc, 1), "assets/char hero.png");
+    Assert(Close(st2.doc.cam.fov_deg, 55.0));
+    Assert(Close(st2.doc.sc.ambient, 0.22));
+}
+
+@Test
+fn LineFormatSaveLoadSaveIsByteIdentical() {
+    const st = ModEditor.EditorNew(640, 360);
+    const path = TempPath("scene.scene");
+
+    const n = ModEditor.EditorSave(st, path);
+    AssertNe(n, 0);
+    const raw1 = FileSystem.read_text(path);
+    Assert(raw1.StartsWith("# BlackEngine scene v1\n"));
+    // The line format carries no YAML colon keys.
+    Assert(!raw1.Contains("ambient:"));
+
+    ModEditor.EditorLoad(st, path);
+    const raw2 = ModSceneIo.DocToText(st.doc);
+    AssertEq(raw1, raw2);
+}
+
+@Test
+fn LoadTextAutoDetectsBothFormats() {
+    const st = ModEditor.EditorNew(640, 360);
+    const want = st.doc;
+
+    // Line format text -> line parser.
+    const lineText = ModSceneIo.DocToText(want);
+    ModEditor.EditorLoadText(st, lineText);
+    AssertEq(st.doc.sc.entities.Len(), want.sc.entities.Len());
+    AssertEq(ModSceneIo.DocToText(st.doc), lineText);
+
+    // YAML text -> YAML parser.
+    const yamlText = ModSceneIoYaml.DocToYaml(want);
+    ModEditor.EditorLoadText(st, yamlText);
+    AssertEq(st.doc.sc.entities.Len(), want.sc.entities.Len());
+    AssertEq(ModSceneIoYaml.DocToYaml(st.doc), yamlText);
+}
+
+@Test
+fn UppercaseExtensionIsYaml() {
+    const st = ModEditor.EditorNew(640, 360);
+    const path = TempPath("SCENE.YAML");
+    ModEditor.EditorSave(st, path);
+    const raw = FileSystem.read_text(path);
+    Assert(raw.StartsWith("version: 1"));
+
+    const st2 = ModEditor.EditorNew(640, 360);
+    ModEditor.EditorLoad(st2, path);
+    AssertEq(st2.doc.sc.entities.Len(), st.doc.sc.entities.Len());
+}
+
+@Test
+fn YamlAssetWithSpacesAndQuotesSurvivesRoundTrip() {
+    const st = ModEditor.EditorNew(640, 360);
+    const asset = "assets/hero \"main\".png";
+    ModSceneIo.DocAssetSet(st.doc, 0, asset);
+    const path = TempPath("assets.yml");
+    ModEditor.EditorSave(st, path);
+
+    const raw = FileSystem.read_text(path);
+    Assert(raw.Contains("asset: \"assets/hero \\\"main\\\".png\""));
+
+    const st2 = ModEditor.EditorNew(640, 360);
+    ModEditor.EditorLoad(st2, path);
+    AssertEq(ModSceneIo.DocAssetGet(st2.doc, 0), asset);
+}
+
+
+@Test
+fn InvalidSceneTextPreservesLiveEditingState() {
+    const st = ModEditor.EditorNew(640, 360);
+    ModEditor.EditorSelect(st, 1);
+    Assert(ModEditor.EditorAttachCamera(st, 1));
+    ModEditor.EditorMove(st, 1.0, 0.0, 0.0);
+    const prior = ModSceneIoYaml.DocToYaml(st.doc);
+    const undo = ModHistory.HistoryUndoCount(st.history);
+    const redo = ModHistory.HistoryRedoCount(st.history);
+    const dirty = st.dirty;
+    const panelDirty = st.panel_dirty;
+    Assert(undo > 0);
+    Assert(!ModEditor.EditorTryLoadText(st, "ambient 0.2e+\n"));
+    Assert(!ModEditor.EditorTryLoadText(st, "version: 1\nentities:\n  - id: 4\n    position: [1,2]\n"));
+    Assert(!ModEditor.EditorTryLoadText(st, ""));
+    Assert(!ModEditor.EditorTryLoadText(st, "version: 1\nnotes: not a scene\n"));
+    Assert(!ModEditor.EditorTryLoadText(st, "entity 4 Ace cube true 0,0,0 0,0,0 1,1,1 7\nentity 4 Moon plane true 0,0,0 0,0,0 1,1,1 9\n"));
+    Assert(!ModEditor.EditorTryLoadText(st, "version: 1\nentities:\n  - id: 4\n    name: Ace\n  - id: +04\n    name: Moon\n"));
+    Assert(!ModEditor.EditorTryLoadText(st, "version: 1\nentities:\n  - id: -1\n    name: Moon\n"));
+    // The legacy void entry must refuse too, without panic or loss of state.
+    ModEditor.EditorLoadText(st, "ambient 0.2e+\n");
+    AssertEq(ModSceneIoYaml.DocToYaml(st.doc), prior);
+    AssertEq(st.selected, 1);
+    AssertEq(ModHistory.HistoryUndoCount(st.history), undo);
+    AssertEq(ModHistory.HistoryRedoCount(st.history), redo);
+    Assert(ModEditor.EditorHasCamera(st, 1));
+    AssertEq(st.dirty, dirty);
+    AssertEq(st.panel_dirty, panelDirty);
+
+    Assert(ModEditor.EditorTryLoadText(st, "# BlackEngine scene v1\n"));
+    AssertEq(st.doc.sc.entities.Len(), 0);
+    AssertEq(st.selected, -1);
+    AssertEq(ModHistory.HistoryUndoCount(st.history), 0);
+    AssertEq(ModHistory.HistoryRedoCount(st.history), 0);
+    Assert(!ModEditor.EditorHasCamera(st, 1));
+    Assert(ModEditor.EditorTryLoadText(st, prior));
+    AssertEq(ModSceneIoYaml.DocToYaml(st.doc), prior);
+}
