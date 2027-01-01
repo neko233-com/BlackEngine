@@ -119,3 +119,42 @@ try {
 ```
 
 The macOS arm64 VM and native suites exercise [binary decoding](tests/Gltf.test.wang), [multi-mesh skinning, PNG metadata, UVs, packed keys, shared inverse binds and malformed input](tests/SkinnedAsset.test.wang), and [weighted skinning, independent actors, held transitions and interpolation](tests/SkinPose.test.wang). The multi-mesh fixtures check the colors, indices and animated positions of three primitives from two meshes, plus mixed textured and untextured triangles, shared PNG storage and sampler defaults. The [ChronoArena fixture](../../examples/ChronoArena/art/WarriorCheck.wang) also checks the original character's bind vertices and samples its clips through the CPU path. These checks do not measure GPU rendering or validate Windows, Linux or mobile targets.
+
+
+## Explicit PositionMorph/1 CPU reference
+
+`SkinnedAsset.ReadPositionMorph(data)` is a separate opt-in path for one
+skinned mesh with exactly one dense FLOAT VEC3 POSITION target per primitive,
+in the same concatenated vertex order as the base geometry. Existing
+`Read`, `ReadBundle`, `Asset`, and ordinary inspector/renderer admission
+still reject morph targets and mesh/node weights. The morph result is opaque:
+there is no base-only Asset accessor that can silently discard the target.
+
+The profile checks unique raw JSON keys, exactly one mesh owner, finite
+single mesh/default weight (zero when absent) and optional node override,
+one closed POSITION target, same accessor count, dense range and finite
+delta. Extra delta storage grows only after the aggregate limit of 1,048,576
+vertices (24 MiB of logical float64 components, excluding overhead) and
+geometry/range checks. Explicit weights may be negative or exceed one;
+nonfinite and composed float32-range overflow are refused, not clamped.
+NORMAL/TANGENT targets, sparse targets, multiple targets, multiple meshes,
+and animation channels targeting weights remain unsupported.
+
+`Position(vertex, weight)` returns a detached checked local coordinate.
+`PreparePalette(fingerprint, values)` admits and privately copies exactly
+16 finite affine float32-range components per joint. It validates once, then
+`CoordinateWithPalette(vertex, axis, weight, palette)` applies the position
+delta before the existing four-influence column-major skinning formula.
+The fingerprint is the existing length/CRC runtime hint, not security.
+The matrix snapshot is caller-supplied, not a dynamic pose provider; this
+stage does not claim rendering, normals/tangents, GPU or dynamic weights.
+
+Official Mac ARM64 Wang 1.0.11 CWANG=0: strict ownership 8 modules / 258
+functions / 61 structs. Three focused original synthetic tests passed
+Source VM 3/3 and native 3/3 (six executions), including ordinary base
+read and old explicit morph refusal, negative/extrapolated weights, initial
+node override, multi-primitive mapping, nonidentity palette oracle, detached
+palette and malformed input refusal. WBC had zero executed cases and three
+unsupported (E_WBC_INCOMPLETE through DecodeAccessor/ReadF32); no fallback.
+No full historical suite, installed package, actual vbuilder morph admission,
+GPU/renderer or other-platform claim in this stage.

@@ -1,0 +1,124 @@
+// Original tiny synthetic data, no imported commercial asset or renderer.
+import "../src/SkinnedAsset.wang" as Skin;
+import "SkinnedFixture.wang" as Fixture;
+import Binary;
+@Version("1")
+
+fn Model() -> string {
+    const part=Fixture.Part().Replace(r#""indices":4"#,r#""targets":[{"POSITION":9}],"indices":4"#);
+    return Fixture.Model().Replace(Fixture.Part(),part)
+        .Replace(r#""byteOffset":208,"componentType":5126,"count":6"#,
+                 r#""byteOffset":208,"componentType":5126,"count":3"#);
+}
+
+fn Data(text:string) -> bytes {
+    const data=Fixture.Fixture(text);
+    const at=data.Len()-280+208;
+    // First vertex delta (2,-1,0.5); second (-0.5,1,0); third zero.
+    Binary.write_le(data,at,4,0x40000000);
+    Binary.write_le(data,at+4,4,0xbf800000);
+    Binary.write_le(data,at+8,4,0x3f000000);
+    Binary.write_le(data,at+12,4,0xbf000000);
+    Binary.write_le(data,at+16,4,0x3f800000);
+    return data;
+}
+
+fn Rejected(data:bytes,reason:string) {
+    const a=Skin.ReadPositionMorph(data);
+    if (a.IsValid() || !a.ErrorText().Contains(reason)) { Panic("expected "+reason+" got "+a.ErrorText()); }
+    AssertEq(a.VertexCount(),0);
+    AssertEq(a.JointCount(),0);
+    AssertEq(a.Fingerprint(),"");
+    Assert(!a.Position(0,0.0).ok);
+}
+
+fn Palette() -> List<float64> {
+    // Nonidentity affine: rotate x/y with scale, then translate.
+    // x'=-2*y+5, y'=3*x+7, z'=z-1.
+    const out:List<float64> = [0.0,3.0,0.0,0.0, -2.0,0.0,0.0,0.0,
+        0.0,0.0,1.0,0.0, 5.0,7.0,-1.0,1.0];
+    return out;
+}
+
+@Test
+fn PositionMorphBeforePaletteAndNoSilentStrip() {
+    const data=Data(Model());
+    const base=Skin.Read(data);
+    Assert(!base.ok && base.error.Contains("without morph targets"));
+    const original=Skin.Read(Fixture.Fixture(Fixture.Model()));
+    Assert(original.ok && original.positions.Len()==9);
+    const a=Skin.ReadPositionMorph(data);
+    if (!a.IsValid()) { Panic(a.ErrorText()); }
+    AssertEq(a.VertexCount(),3);
+    AssertEq(a.JointCount(),1);
+    AssertEq(a.InitialWeight(),0.0);
+    const zero=a.Position(0,0.0); Assert(zero.ok && zero.x==0.0 && zero.y==0.0 && zero.z==0.0);
+    const one=a.Position(0,1.0); Assert(one.ok && one.x==2.0 && one.y== -1.0 && one.z==0.5);
+    const neg=a.Position(0,-1.0); Assert(neg.ok && neg.x== -2.0 && neg.y==1.0 && neg.z== -0.5);
+    const plus=a.Position(0,2.0); Assert(plus.ok && plus.x==4.0 && plus.y== -2.0 && plus.z==1.0);
+    const second=a.Position(1,1.0); Assert(second.ok && second.x==0.5 && second.y==1.0 && second.z==0.0);
+    const raw=Palette();
+    const palette=a.PreparePalette(a.Fingerprint(),raw);
+    Assert(palette.IsValid());
+    raw.Set(12,99.0); // checked snapshot must not alias caller storage
+    const x=a.CoordinateWithPalette(0,0,1.0,palette);
+    const y=a.CoordinateWithPalette(0,1,1.0,palette);
+    const z=a.CoordinateWithPalette(0,2,1.0,palette);
+    Assert(x.ok && x.value==7.0 && y.ok && y.value==13.0 && z.ok && z.value== -0.5);
+    const x0=a.CoordinateWithPalette(0,0,0.0,palette);
+    Assert(x0.ok && x0.value==5.0);
+    Assert(!a.Position(-1,1.0).ok && !a.Position(3,1.0).ok);
+    Assert(!a.Position(0,1.0e40).ok);
+    Assert(!a.CoordinateWithPalette(0,3,1.0,palette).ok);
+    Assert(!a.PreparePalette("foreign",raw).IsValid());
+    const empty:List<float64> = List.New();
+    Assert(!a.PreparePalette(a.Fingerprint(),empty).IsValid());
+    raw.Set(0,1.0e40);
+    Assert(!a.PreparePalette(a.Fingerprint(),raw).IsValid());
+    raw.Set(0,0.0);
+    raw.Set(3,1.0);
+    Assert(!a.PreparePalette(a.Fingerprint(),raw).IsValid());
+}
+
+@Test
+fn PositionMorphInitialOverrideAndPrimitiveOrder() {
+    const text=Model().Replace(r#""meshes":[{"primitives""#,r#""meshes":[{"weights":[0.25],"primitives""#)
+        .Replace(r#"{"mesh":0,"skin":0}"#,r#"{"mesh":0,"skin":0,"weights":[-0.5]}"#);
+    const a=Skin.ReadPositionMorph(Data(text));
+    if (!a.IsValid()) { Panic(a.ErrorText()); }
+    AssertEq(a.InitialWeight(),-0.5);
+    const initial=a.Position(0,a.InitialWeight());
+    Assert(initial.ok && initial.x== -1.0 && initial.y==0.5 && initial.z== -0.25);
+    const single=Model().Replace(r#""meshes":[{"primitives""#,r#""meshes":[{"weights":[1.5],"primitives""#);
+    const b=Skin.ReadPositionMorph(Data(single));
+    Assert(b.IsValid() && b.InitialWeight()==1.5);
+    const part=Fixture.Part().Replace(r#""indices":4"#,r#""targets":[{"POSITION":9}],"indices":4"#);
+    const c=Skin.ReadPositionMorph(Data(Model().Replace(part,part+","+part)));
+    if (!c.IsValid()) { Panic(c.ErrorText()); }
+    AssertEq(c.VertexCount(),6);
+    const first=c.Position(0,1.0); const next=c.Position(3,1.0);
+    Assert(first.ok && next.ok && first.x==next.x && first.y==next.y && first.z==next.z);
+}
+
+@Test
+fn PositionMorphRefusalsAreAtomic() {
+    const text=Model();
+    Rejected(Data(text.Replace(r#""POSITION":9"#,r#""NORMAL":9"#)),"only POSITION");
+    Rejected(Data(text.Replace(r#"[{"POSITION":9}]"#,r#"[{"POSITION":9},{"POSITION":9}]"#)),"one target");
+    Rejected(Data(text.Replace(r#"{"POSITION":9}"#,r#"{"POSITION":9,"POSITION":9}"#)),"duplicate_key");
+    Rejected(Data(text.Replace(r#"{"POSITION":9}"#,r#"{"POSITION":9.5}"#)),"only POSITION");
+    Rejected(Data(text.Replace(r#"{"POSITION":9}"#,r#"{}"#)),"only POSITION");
+    Rejected(Data(text.Replace(r#""byteOffset":208,"componentType":5126,"count":3,"type":"VEC3"}"#,
+        r#""byteOffset":208,"componentType":5126,"count":3,"type":"VEC3","sparse":{"count":1,"indices":{"bufferView":0,"byteOffset":96,"componentType":5121},"values":{"bufferView":0,"byteOffset":208}}}"#)),"must be dense");
+    Rejected(Data(text.Replace(r#""byteOffset":208,"componentType":5126,"count":3"#,
+        r#""byteOffset":208,"componentType":5126,"count":2"#)),"format or count");
+    Rejected(Data(text.Replace(r#""byteOffset":208,"componentType":5126,"count":3"#,
+        r#""byteOffset":268,"componentType":5126,"count":3"#)),"POSITION range");
+    Rejected(Data(text.Replace(r#""meshes":[{"primitives""#,r#""meshes":[{"weights":[1,0],"primitives""#)),"one morph weight");
+    Rejected(Data(text.Replace(r#"{"name":"Hand""#,r#"{"weights":[0],"name":"Hand""#)),"mesh owner");
+    Rejected(Data(text.Replace(r#""path":"translation""#,r#""path":"weights""#)),"unsupported");
+    const bad=Data(text);
+    Binary.write_le(bad,bad.Len()-280+208,4,0x7fc00000);
+    Rejected(bad,"nonfinite morph POSITION");
+    Rejected(Data(text.Replace(r#""meshes":[{"primitives""#,r#""meshes":[{"weights":[1e40],"primitives""#)),"initial morph position");
+}

@@ -346,8 +346,8 @@ pub class Asset {
         return "";
     }
 
-    fn Primitive(doc:Gltf.Document,buffers:List<bytes>,p:Gltf.Primitive) -> string {
-        if (p.Mode!=4 || p.Targets.Len()>0) { return "only TRIANGLES without morph targets"; }
+    fn Primitive(doc:Gltf.Document,buffers:List<bytes>,p:Gltf.Primitive,positionMorph:bool) -> string {
+        if (p.Mode!=4 || (!positionMorph && p.Targets.Len()>0)) { return "only TRIANGLES without morph targets"; }
         const attrs=p.Attributes;
         const bin=buffers.Get(0);
         if (!attrs.Has("POSITION") || !attrs.Has("NORMAL") || !attrs.Has("JOINTS_0") || !attrs.Has("WEIGHTS_0")) {
@@ -656,10 +656,15 @@ fn TextureMetadata(root:json) -> string {
 // Json.Parse reports malformed JSON by aborting the caller. Validate the
 // exact UTF-8 window first, including a safe numeric range for float32 data.
 // Check properties the general-purpose loader otherwise defaults or drops.
-fn Syntax(data:bytes,length:int32) -> string {
+fn SkinScan(data:bytes,length:int32,limit:int32,positionMorph:bool) -> JsonWire.Scan {
+    if (positionMorph) { return JsonWire.scan_unique_keys_window(data,20,length,length,64,limit,4096); }
+    return JsonWire.scan_window(data,20,length,length,64,limit);
+}
+
+fn Syntax(data:bytes,length:int32,positionMorph:bool) -> string {
     var limit=length;
     if (limit>MAX_TOKENS) { limit=MAX_TOKENS; }
-    const scan=JsonWire.scan_window(data,20,length,length,64,limit);
+    const scan=SkinScan(data,length,limit,positionMorph);
     if (!scan.ok) {
         return "GLB JSON "+scan.code+" at byte "+ToString(scan.at)+" (max tokens "+ToString(limit)+", depth 64)";
     }
@@ -688,7 +693,7 @@ fn Syntax(data:bytes,length:int32) -> string {
     return "";
 }
 
-fn Metadata(root:json) -> string {
+fn Metadata(root:json,positionMorph:bool) -> string {
     if (Json.Type(root)!="object") { return "GLB root must be an object"; }
     if (Json.Has(root,"extensionsRequired") && Json.Len(Json.Get(root,"extensionsRequired"))>0) {
         return "required glTF extensions unsupported";
@@ -771,7 +776,7 @@ fn Metadata(root:json) -> string {
         if (Json.Has(n,"matrix") && (Json.Has(n,"translation") || Json.Has(n,"rotation") || Json.Has(n,"scale"))) {
             return "matrix and TRS cannot coexist";
         }
-        if (Json.Has(n,"weights") || (Json.Has(n,"children") && Json.Type(Json.Get(n,"children"))!="array")) {
+        if ((!positionMorph && Json.Has(n,"weights")) || (Json.Has(n,"children") && Json.Type(Json.Get(n,"children"))!="array")) {
             return "unsupported node weights or invalid children";
         }
         i+=1;
@@ -781,7 +786,7 @@ fn Metadata(root:json) -> string {
     while (i<Json.Len(meshes)) {
         const mesh=Json.Get(meshes,"["+ToString(i)+"]");
         const parts=Json.Get(mesh,"primitives");
-        if (Json.Has(mesh,"weights")) { return "unsupported morph mesh "+ToString(i); }
+        if (!positionMorph && Json.Has(mesh,"weights")) { return "unsupported morph mesh "+ToString(i); }
         if (Json.Type(parts)!="array" || Json.Len(parts)<1 || Json.Len(parts)>remaining) {
             return "empty, invalid or oversized primitives in mesh "+ToString(i);
         }
@@ -858,63 +863,90 @@ pub fn Read(data:bytes) -> Asset {
     return loaded.asset;
 }
 
+// Both profiles share the exact container and ordinary metadata gates.
+class ParsedSkin {
+    ok:bool; error:string; document:Gltf.Document; binStart:int32; weight:float64;
+}
+
+fn ParseReject(problem:string) -> ParsedSkin {
+    return new ParsedSkin {ok:false,error:problem,document:Gltf.InvalidDocument(problem),binStart:0,weight:0.0};
+}
+
 // Decode once when a client needs both the skin and material/mesh records.
 // The result owns neither the source byte buffer nor a copy of the BIN.
 pub fn ReadBundle(data:bytes) -> Bundle {
-    if (data.Len()>MAX_FILE) { return Reject("GLB exceeds "+ToString(MAX_FILE)+" bytes"); }
+    const parsed=ParseSkin(data,false);
+    if (!parsed.ok) { return Reject(parsed.error); }
+    const bin=data.Slice(parsed.binStart,data.Len());
+    const sizing=ValidateGeometry(parsed.document,bin);
+    if (sizing!="") { return Reject(sizing); }
+    const buffers:List<bytes> = List.New();
+    buffers.Push(bin);
+    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,false);
+    if (!asset.ok) { return Reject(asset.error); }
+    return new Bundle {asset:asset,document:parsed.document};
+}
+
+fn ParseSkin(data:bytes,positionMorph:bool) -> ParsedSkin {
+    if (data.Len()>MAX_FILE) { return ParseReject("GLB exceeds "+ToString(MAX_FILE)+" bytes"); }
     if (data.Len()<28 || Binary.read_le(data,0,4)!=0x46546c67 ||
         Binary.read_le(data,4,4)!=2 || Binary.read_le(data,8,4)!=data.Len() ||
         Binary.read_le(data,16,4)!=0x4e4f534a) {
-        return Reject("invalid GLB size or JSON chunk");
+        return ParseReject("invalid GLB size or JSON chunk");
     }
     const lengthJson=Binary.read_le(data,12,4);
-    if (lengthJson<4 || lengthJson%4!=0 || lengthJson>data.Len()-28) { return Reject("bad JSON chunk length"); }
-    if (lengthJson>MAX_JSON) { return Reject("GLB JSON exceeds "+ToString(MAX_JSON)+" bytes"); }
+    if (lengthJson<4 || lengthJson%4!=0 || lengthJson>data.Len()-28) { return ParseReject("bad JSON chunk length"); }
+    if (lengthJson>MAX_JSON) { return ParseReject("GLB JSON exceeds "+ToString(MAX_JSON)+" bytes"); }
     const binAt=20+lengthJson as int32;
     if (Binary.read_le(data,binAt+4,4)!=0x004e4942 ||
         Binary.read_le(data,binAt,4)!=data.Len()-binAt-8 || (data.Len()-binAt-8)%4!=0) {
-        return Reject("expected one aligned embedded BIN chunk");
+        return ParseReject("expected one aligned embedded BIN chunk");
     }
-    const syntax=Syntax(data,lengthJson as int32);
-    if (syntax!="") { return Reject(syntax); }
+    const syntax=Syntax(data,lengthJson as int32,positionMorph);
+    if (syntax!="") { return ParseReject(syntax); }
     const root=Json.Parse(data.Slice(20,binAt).AsString());
-    const issue=Metadata(root);
-    if (issue!="") { return Reject(issue); }
+    const issue=Metadata(root,positionMorph);
+    if (issue!="") { return ParseReject(issue); }
+    var weight=0.0;
+    if (positionMorph) {
+        const info=MorphMetadata(root);
+        if (!info.ok) { return ParseReject(info.error); }
+        weight=info.value;
+    }
     const doc=Gltf.ParseRoot(root);
-    if (!doc.Ok) { return Reject("invalid_glb_json:"+doc.Error); }
-    const asset=Decode(data,binAt+8,doc);
-    if (!asset.ok) { return Reject(asset.error); }
-    return new Bundle {asset:asset,document:doc};
+    if (!doc.Ok) { return ParseReject("invalid_glb_json:"+doc.Error); }
+    return new ParsedSkin {ok:true,error:"",document:doc,binStart:binAt+8,weight:weight};
 }
 
-fn Decode(data:bytes,binStart:int32,doc:Gltf.Document) -> Asset {
-    const bin=data.Slice(binStart,data.Len());
-    if (doc.Buffers.Len()!=1 || doc.Buffers.Get(0).Uri!="" || bin.Len()==0) { return Empty("expected a single embedded BIN"); }
+fn ValidateGeometry(doc:Gltf.Document,bin:bytes) -> string {
+    if (doc.Buffers.Len()!=1 || doc.Buffers.Get(0).Uri!="" || bin.Len()==0) { return "expected a single embedded BIN"; }
     const length=doc.Buffers.Get(0).ByteLength;
-    if (length<1 || length>bin.Len() || bin.Len()-length>3) { return Empty("invalid BIN length"); }
+    if (length<1 || length>bin.Len() || bin.Len()-length>3) { return "invalid BIN length"; }
     var i:int32=0;
     while (i<doc.BufferViews.Len()) {
         const v=doc.BufferViews.Get(i);
         if (v.Buffer!=0 || v.ByteOffset<0 || v.ByteOffset>length || v.ByteLength<1 ||
             v.ByteLength>length-v.ByteOffset || v.ByteStride<0 || v.ByteStride>252 ||
-            v.ByteStride%4!=0) { return Empty("invalid bufferView"); }
+            v.ByteStride%4!=0) { return "invalid bufferView"; }
         i+=1;
     }
     const sizing=GeometrySize(doc);
-    if (sizing!="") { return Empty(sizing); }
-    const buffers:List<bytes> = List.New();
-    buffers.Push(bin);
+    if (sizing!="") { return sizing; }
+    return "";
+}
+
+fn DecodeAdmitted(data:bytes,bin:bytes,doc:Gltf.Document,buffers:List<bytes>,positionMorph:bool) -> Asset {
     const asset=Empty("");
     const images=asset.Textures(doc,bin);
     if (images!="") { return Empty(images); }
     const err=asset.Skeleton(doc,buffers);
     if (err!="") { return Empty(err); }
-    i=0;
+    var i:int32=0;
     while (i<doc.Meshes.Len()) {
         const parts=doc.Meshes.Get(i).Primitives;
         var k:int32=0;
         while (k<parts.Len()) {
-            const problem=asset.Primitive(doc,buffers,parts.Get(k));
+            const problem=asset.Primitive(doc,buffers,parts.Get(k),positionMorph);
             if (problem!="") { return Empty("mesh "+ToString(i)+" primitive "+ToString(k)+": "+problem); }
             k+=1;
         }
@@ -927,4 +959,247 @@ fn Decode(data:bytes,binStart:int32,doc:Gltf.Document) -> Asset {
     asset.fingerprint=ToString(data.Len())+"-"+ToString(Checksum.crc32(data));
     asset.ok=true;
     return asset;
+}
+
+// PositionMorph/1 is an explicit headless CPU profile. The ordinary reader,
+// Asset, Bundle and existing renderer contracts are unchanged. One mesh,
+// one dense POSITION target per primitive, stable concatenated vertex order.
+const MORPH_MAX_VERTICES:int64=1048576;
+const MORPH_MAX_COMPONENT:float64=340282346638528859811704183484516925440.0;
+
+class MorphWeight {
+    ok:bool; error:string; value:float64;
+}
+
+fn WeightRef(what:json) -> MorphWeight {
+    if (Json.Type(what)!="array" || Json.Len(what)!=1) {
+        return new MorphWeight {ok:false,error:"expected exactly one morph weight",value:0.0};
+    }
+    const n=Json.Get(what,"[0]");
+    if (Json.Type(n)!="int" && Json.Type(n)!="float") {
+        return new MorphWeight {ok:false,error:"invalid morph weight",value:0.0};
+    }
+    const value=Json.AsF64(n);
+    if (!Finite(value)) { return new MorphWeight {ok:false,error:"nonfinite morph weight",value:0.0}; }
+    return new MorphWeight {ok:true,error:"",value:value};
+}
+
+// This is deliberately checked against raw JSON before generic ParseRoot.
+// Node weights are otherwise elided, and malformed targets may be defaulted.
+fn MorphMetadata(root:json) -> MorphWeight {
+    const meshes=Json.Get(root,"meshes");
+    if (Json.Len(meshes)!=1) { return new MorphWeight {ok:false,error:"position morph requires one mesh",value:0.0}; }
+    const mesh=Json.Get(meshes,"[0]");
+    const parts=Json.Get(mesh,"primitives");
+    var weight=0.0;
+    if (Json.Has(mesh,"weights")) {
+        const result=WeightRef(Json.Get(mesh,"weights"));
+        if (!result.ok) { return result; }
+        weight=result.value;
+    }
+    const nodes=Json.Get(root,"nodes");
+    var owners:int32=0;
+    var i:int32=0;
+    while (i<Json.Len(nodes)) {
+        const node=Json.Get(nodes,"["+ToString(i)+"]");
+        var owner=false;
+        if (Json.Has(node,"mesh") && Json.AsI64(Json.Get(node,"mesh"))==0) { owner=true; owners+=1; }
+        if (Json.Has(node,"weights")) {
+            if (!owner) { return new MorphWeight {ok:false,error:"morph weights require mesh owner",value:0.0}; }
+            const result=WeightRef(Json.Get(node,"weights"));
+            if (!result.ok) { return result; }
+            weight=result.value;
+        }
+        i+=1;
+    }
+    if (owners!=1) { return new MorphWeight {ok:false,error:"position morph requires one mesh owner",value:0.0}; }
+    i=0;
+    while (i<Json.Len(parts)) {
+        const part=Json.Get(parts,"["+ToString(i)+"]");
+        const targets=Json.Get(part,"targets");
+        if (Json.Type(targets)!="array" || Json.Len(targets)!=1) {
+            return new MorphWeight {ok:false,error:"position morph requires one target per primitive",value:0.0};
+        }
+        const target=Json.Get(targets,"[0]");
+        if (Json.Type(target)!="object" || Json.Keys(target).Len()!=1 ||
+            !Json.Has(target,"POSITION") || !Reference(target,"POSITION")) {
+            return new MorphWeight {ok:false,error:"only POSITION morph target supported",value:0.0};
+        }
+        i+=1;
+    }
+    return new MorphWeight {ok:true,error:"",value:weight};
+}
+
+class MorphDeltaRead {
+    ok:bool; error:string; values:List<float64>;
+}
+
+fn DeltaReject(error:string) -> MorphDeltaRead {
+    return new MorphDeltaRead {ok:false,error:error,values:List.New()};
+}
+
+fn DecodePositionDeltas(doc:Gltf.Document,bin:bytes,buffers:List<bytes>) -> MorphDeltaRead {
+    const parts=doc.Meshes.Get(0).Primitives;
+    var total:int64=0;
+    // Validate every range and aggregate before allocating delta values.
+    var i:int32=0;
+    while (i<parts.Len()) {
+        const part=parts.Get(i);
+        if (part.Targets.Len()!=1 || !part.Attributes.Has("POSITION")) { return DeltaReject("invalid position morph mapping"); }
+        const target=part.Targets.Get(0);
+        if (!target.Has("POSITION")) { return DeltaReject("missing POSITION morph target"); }
+        const baseIndex=part.Attributes.Get("POSITION");
+        if (!Format(doc,baseIndex,"VEC3","float",0)) { return DeltaReject("invalid base POSITION"); }
+        const count=doc.Accessors.Get(baseIndex as int32).Count;
+        if (count>MORPH_MAX_VERTICES-total) { return DeltaReject("position morph vertex budget exceeded"); }
+        total+=count;
+        const id=target.Get("POSITION");
+        if (!Format(doc,id,"VEC3","float",count)) { return DeltaReject("invalid morph POSITION format or count"); }
+        const accessor=doc.Accessors.Get(id as int32);
+        if (accessor.HasSparse || accessor.BufferView<0) { return DeltaReject("morph POSITION must be dense"); }
+        const stream=Open(doc,buffers,id);
+        if (stream.error!="") { return DeltaReject("invalid morph POSITION range"); }
+        i+=1;
+    }
+    const values:List<float64> = List.New();
+    i=0;
+    while (i<parts.Len()) {
+        const part=parts.Get(i);
+        const id=part.Targets.Get(0).Get("POSITION");
+        const stream=Open(doc,buffers,id);
+        const count=doc.Accessors.Get(id as int32).Count as int32;
+        var v:int32=0;
+        while (v<count) {
+            var k:int32=0;
+            while (k<3) {
+                const delta=stream.value(bin,v,k);
+                if (!FitsMorph(delta)) { return DeltaReject("nonfinite morph POSITION delta"); }
+                values.Push(delta);
+                k+=1;
+            }
+            v+=1;
+        }
+        i+=1;
+    }
+    return new MorphDeltaRead {ok:true,error:"",values:values};
+}
+
+fn FitsMorph(value:float64) -> bool { return Finite(value) && Math.Abs(value)<=MORPH_MAX_COMPONENT; }
+
+pub class MorphPoint {
+    ok:bool; error:string; x:float64; y:float64; z:float64;
+}
+
+pub class MorphCoordinate {
+    ok:bool; error:string; value:float64;
+}
+
+fn PointError(error:string) -> MorphPoint {
+    return new MorphPoint {ok:false,error:error,x:0.0,y:0.0,z:0.0};
+}
+fn CoordinateError(error:string) -> MorphCoordinate {
+    return new MorphCoordinate {ok:false,error:error,value:0.0};
+}
+
+pub class MorphPalette {
+    private valid:bool; private problem:string; private source:string;
+    private count:int32; private values:List<float64>;
+    pub fn IsValid() -> bool { return self.valid; }
+    pub fn ErrorText() -> string { return self.problem; }
+}
+
+fn PaletteError(error:string) -> MorphPalette {
+    return new MorphPalette {valid:false,problem:error,source:"",count:0,values:List.New()};
+}
+
+// No base Asset accessor: consumers must explicitly request morphed positions.
+// Palette snapshot is caller-supplied and checked once, not a pose provider.
+pub class PositionMorphAsset {
+    private valid:bool; private problem:string; private assetCore:Asset;
+    private deltas:List<float64>; private initial:float64;
+    pub fn IsValid() -> bool { return self.valid; }
+    pub fn ErrorText() -> string { return self.problem; }
+    pub fn Fingerprint() -> string { if (!self.valid) { return ""; } return self.assetCore.fingerprint; }
+    pub fn VertexCount() -> int32 { if (!self.valid) { return 0; } return self.assetCore.positions.Len()/3; }
+    pub fn JointCount() -> int32 { if (!self.valid) { return 0; } return self.assetCore.joints.Len(); }
+    pub fn InitialWeight() -> float64 { return self.initial; }
+
+    pub fn Position(vertex:int32,weight:float64) -> MorphPoint {
+        if (!self.valid || vertex<0 || vertex>=self.VertexCount() || !Finite(weight)) { return PointError("invalid morph position request"); }
+        const p=vertex*3;
+        const x=self.assetCore.positions.Get(p)+weight*self.deltas.Get(p);
+        const y=self.assetCore.positions.Get(p+1)+weight*self.deltas.Get(p+1);
+        const z=self.assetCore.positions.Get(p+2)+weight*self.deltas.Get(p+2);
+        if (!FitsMorph(x) || !FitsMorph(y) || !FitsMorph(z)) { return PointError("morph position outside finite float32 range"); }
+        return new MorphPoint {ok:true,error:"",x:x,y:y,z:z};
+    }
+
+    // Exact affine 4x4 matrices in glTF column-major order, copied once.
+    // The fingerprint is the existing runtime identity hint, not security.
+    pub fn PreparePalette(source:string,values:List<float64>) -> MorphPalette {
+        if (!self.valid || source!=self.Fingerprint()) { return PaletteError("invalid morph palette source"); }
+        const count=self.JointCount();
+        if (values.Len()!=count*16) { return PaletteError("invalid morph palette shape"); }
+        var i:int32=0;
+        while (i<values.Len()) {
+            if (!Affine(values,i)) { return PaletteError("invalid morph palette matrix"); }
+            var k:int32=0;
+            while (k<16) {
+                if (!FitsMorph(values.Get(i+k))) { return PaletteError("morph palette outside finite float32 range"); }
+                k+=1;
+            }
+            i+=16;
+        }
+        const owned:List<float64> = List.New();
+        i=0;
+        while (i<values.Len()) { owned.Push(values.Get(i)); i+=1; }
+        return new MorphPalette {valid:true,problem:"",source:source,count:count,values:owned};
+    }
+
+    // Apply bind-space position delta before the existing skin formula.
+    pub fn CoordinateWithPalette(vertex:int32,axis:int32,weight:float64,palette:MorphPalette) -> MorphCoordinate {
+        if (!self.valid || !palette.valid || palette.source!=self.Fingerprint() || palette.count!=self.JointCount() ||
+            axis<0 || axis>=3) { return CoordinateError("invalid morph palette or axis"); }
+        const point=self.Position(vertex,weight);
+        if (!point.ok) { return CoordinateError(point.error); }
+        var result=0.0;
+        var i=vertex*4;
+        while (i<vertex*4+4) {
+            const w=self.assetCore.weights.Get(i);
+            if (w>0.0) {
+                const j=self.assetCore.bones.Get(i)*16+axis;
+                result+=w*(point.x*palette.values.Get(j)+point.y*palette.values.Get(j+4)+point.z*palette.values.Get(j+8)+palette.values.Get(j+12));
+            }
+            i+=1;
+        }
+        if (!FitsMorph(result)) { return CoordinateError("morph coordinate outside finite float32 range"); }
+        return new MorphCoordinate {ok:true,error:"",value:result};
+    }
+}
+
+fn MorphReject(error:string) -> PositionMorphAsset {
+    return new PositionMorphAsset {valid:false,problem:error,assetCore:Empty(error),deltas:List.New(),initial:0.0};
+}
+
+pub fn ReadPositionMorph(data:bytes) -> PositionMorphAsset {
+    const parsed=ParseSkin(data,true);
+    if (!parsed.ok) { return MorphReject(parsed.error); }
+    const bin=data.Slice(parsed.binStart,data.Len());
+    const sizing=ValidateGeometry(parsed.document,bin);
+    if (sizing!="") { return MorphReject(sizing); }
+    const buffers:List<bytes> = List.New();
+    buffers.Push(bin);
+    const decoded=DecodePositionDeltas(parsed.document,bin,buffers);
+    if (!decoded.ok) { return MorphReject(decoded.error); }
+    const asset=DecodeAdmitted(data,bin,parsed.document,buffers,true);
+    if (!asset.ok) { return MorphReject(asset.error); }
+    if (decoded.values.Len()!=asset.positions.Len()) { return MorphReject("invalid position morph mapping"); }
+    var i:int32=0;
+    while (i<decoded.values.Len()) {
+        if (!FitsMorph(asset.positions.Get(i)+parsed.weight*decoded.values.Get(i))) {
+            return MorphReject("initial morph position outside finite float32 range");
+        }
+        i+=1;
+    }
+    return new PositionMorphAsset {valid:true,problem:"",assetCore:asset,deltas:decoded.values,initial:parsed.weight};
 }
