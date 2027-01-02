@@ -886,6 +886,60 @@ pub class CanvasSystem {
         return CanvasSystemParticleSimulation.SimImpulseCircle2D(fx.source,px as float64-fx.Origin(e.rect.x),py as float64-fx.Origin(e.rect.y),radius,strength,maxAffected,maxScans);
     }
 
+    // Optional input blocker policy for an already published solid-only
+    // pixel cohort. This is a point test of later opaque control rectangles,
+    // not per-pixel visibility or a test of the entire impulse radius.
+    // Do not solve layout or alter any state while deciding.
+    fn ImpulseParticleAtUnlessSolidControlBlocks(expectedFrame:int64,nodeId:int64,px:int64,py:int64,radius:float64,strength:float64,maxAffected:int64,maxScans:int64)->CanvasSystemParticleSimulation.CircleImpulseReceipt{
+        if(self.pixel_textured||self.pixel_scaled||self.pixel_glyphs||expectedFrame<=0||
+           !self.PixelReady(expectedFrame,self.PixelQuadCap(),self.PixelScanCap())||self.layout_dirty||self.paint_dirty||self.renderError!=""||
+           self.input_root!= -1||self.panels.Len()!=0||self.focus_id!= -1||self.pressed_id!= -1||self.capturedPanel!= -1||
+           self.models.Len()!=0||self.pictures.Len()!=0||self.bars.Len()!=0||
+           self.elements.Len()>128||self.order.Len()!=self.elements.Len()||self.canvases.Len()<1||self.canvases.Len()>4||
+           (!self.pixel_bounded&&self.canvases.Len()!=1)||nodeId<0||nodeId>=self.elements.Len()){
+            return RefusedSolidControlImpulse();
+        }
+        const target=self.canvases.Get(0);const w=target.w;const h=target.h;
+        if(w<1||h<1||w>self.PixelDimensionCap()||h>self.PixelDimensionCap()||px<0||py<0||px>=w||py>=h){
+            return RefusedSolidControlImpulse();
+        }
+        // Match the solid pixel admission's common target for ordered layers.
+        for i in 0..self.canvases.Len(){
+            const layer=self.canvases.Get(i);
+            if(layer.id!=i||!layer.enabled||layer.w!=w||layer.h!=h||layer.mode!=target.mode||
+               layer.scale!=1.0||layer.origin_x!=0.0||layer.origin_y!=0.0){return RefusedSolidControlImpulse();}
+        }
+        const selected=self.elements.Get(nodeId as int32);
+        if(selected.id!=nodeId||selected.kind!="particles"||selected.effect<0||selected.orderAt<0||
+           selected.orderAt>=self.order.Len()||self.order.Get(selected.orderAt)!=nodeId){return RefusedSolidControlImpulse();}
+        // A successful settled solid-only publication used this exact
+        // bottom-to-top order. Buttons/panels emit one opaque solid rect;
+        // groups, particle effects, hidden and empty clipped nodes do not
+        // independently block. Check only later solids, not later particles.
+        for i in 0..self.order.Len(){
+            const id=self.order.Get(i);
+            if(id<0||id>=self.elements.Len()){return RefusedSolidControlImpulse();}
+            const e=self.elements.Get(id as int32);
+            if(e.id!=id||e.orderAt!=i||e.canvas_id<0||e.canvas_id>=self.canvases.Len()||
+               (e.kind!="group"&&e.kind!="particles"&&e.kind!="button"&&e.kind!="panel")||
+               (e.kind=="particles")!=(e.effect>=0)||e.panel>=0||e.bar>=0||e.modelIndex>=0||e.imageIndex>=0){
+                return RefusedSolidControlImpulse();
+            }
+            const r=e.draw_rect;
+            if(!PixelFinite(r.x)||!PixelFinite(r.y)||!PixelFinite(r.w)||!PixelFinite(r.h)){return RefusedSolidControlImpulse();}
+            if(!e.eff_visible||r.w<=0.0||r.h<=0.0||e.kind=="group"){continue;}
+            if(!PixelInt(r.x,0.0,w as float64)||!PixelInt(r.y,0.0,h as float64)||
+               !PixelInt(r.w,1.0,w as float64)||!PixelInt(r.h,1.0,h as float64)||
+               r.x+r.w>w as float64||r.y+r.h>h as float64){return RefusedSolidControlImpulse();}
+            if(i>selected.orderAt&&e.effect<0&&CanvasSystemEvent.HitRect(px,py,r.x,r.y,r.w,r.h)){
+                return RefusedSolidControlImpulse();
+            }
+        }
+        // The existing selected-effect authority owns all remaining motion,
+        // frame and slot-budget admission. The old direct API stays intact.
+        return self.ImpulseParticleAt(expectedFrame,nodeId,px,py,radius,strength,maxAffected,maxScans);
+    }
+
     fn FeedParticles(e:CanvasElement) {
         const fx=self.effects.Get(e.effect);const p=fx.source;const r=e.draw_rect;
         const start=self.batch.cursor;
@@ -1618,6 +1672,19 @@ pub fn CanvasAddParticles(sys:CanvasSystem,layer:int64,parent:int64,rt:CanvasSys
 // published layout. No event routing, occlusion check, or implicit simulation.
 pub fn CanvasImpulseParticleAt(sys:CanvasSystem,expectedFrame:int64,nodeId:int64,px:int64,py:int64,radius:float64,strength:float64,maxAffected:int64,maxScans:int64)->CanvasSystemParticleSimulation.CircleImpulseReceipt{
     return sys.ImpulseParticleAt(expectedFrame,nodeId,px,py,radius,strength,maxAffected,maxScans);
+}
+
+// Explicit solid-control-blocked impulse policy. Requires the original
+// constructor-owned Canvas/batch/layout fields and original distinct pool SoA,
+// settled publication via normal APIs, exclusive synchronous owner access and
+// no untracked structural/layout mutation or concurrent pool changes. The prior direct effect API remains available.
+// Only a later visible panel/button's clipped opaque rectangle blocks the
+// point; no texture/glyph/particle alpha, physical raster or GPU guarantee.
+fn RefusedSolidControlImpulse()->CanvasSystemParticleSimulation.CircleImpulseReceipt{
+    return new CanvasSystemParticleSimulation.CircleImpulseReceipt{Ok:false,Affected:0,ScannedSlots:0};
+}
+pub fn CanvasImpulseParticleAtUnlessSolidControlBlocks(sys:CanvasSystem,expectedFrame:int64,nodeId:int64,px:int64,py:int64,radius:float64,strength:float64,maxAffected:int64,maxScans:int64)->CanvasSystemParticleSimulation.CircleImpulseReceipt{
+    return sys.ImpulseParticleAtUnlessSolidControlBlocks(expectedFrame,nodeId,px,py,radius,strength,maxAffected,maxScans);
 }
 
 // Explicit target-pixel simulation space: pool XY are already target pixels.
