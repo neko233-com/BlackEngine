@@ -63,3 +63,35 @@ exact RGB fixtures, not arbitrary fractional coverage, all hardware blend
 rounding, texture atlas, full Canvas planner, physical window or shipped
 provider, native allocation/RSS, real-time/FPS or throughput. Existing
 CanvasSystem, Render, batching and default renderer are unchanged.
+
+## Wang 1.1.0 active-record page qualification
+
+The separate `ParticlePixelEmitStock110.wang` maintainer fixture reconstructs
+the same four historical BPI1 packets from the current regular builder's
+active generation in pages of at most two records. The test supplies its
+known 8×6 header, checks every page's identity/count/cursor, stale-generation
+refusal and terminal empty page, and compares the tiny assembled packet with
+`Snapshot()` before emitting it. It does not promote a page to a standalone
+packet or promise a zero-copy production renderer.
+
+Actual on Apple M4 ARM64, official Wang 1.1.0 with CWANG=0: strict ownership
+5 modules / 125 functions / 13 structs, exact four emitted wire hashes and
+the independent historical oracle, then 4/4 completed offscreen Metal
+targets with every RGB byte identical, alpha/padding intact and zero channel
+delta. The same-size shader and packet tamper controls each refused before
+GPU device creation (exit 2, zero stdout). The existing Metal host, shader,
+manifest and independent oracle were unchanged; the developer-only SDK
+compiler/linked probe ran in disposable owned scratch and was cleaned.
+
+See `Stock110ActualReceipt.json` for exact stock, current source, fixture,
+command and RGB digests. The historical 1.0.11 verifier above remains pinned
+to its original sources/compiler and is intentionally not a 1.1.0 wrapper.
+For a fresh maintainer qualification of the 1.1.0 fixture, stage only its
+eight receipt-pinned files in independent owned scratch, run `wang check
+experiments/ParticleMetalPreview/ParticlePixelEmitStock110.wang --ownership`
+and `wang run experiments/ParticleMetalPreview/ParticlePixelEmitStock110.wang`
+with the verified 1.1.0 compiler and CWANG=0. Compare wire bytes and
+`python3 -I -B scripts/ParticlePixelReference.py` output to the unchanged
+manifest before constructing the private offscreen probe. Retain the same
+pre-GPU refusal controls, exact terminal checks and cleanup. This evidence
+is scoped to four tiny synthetic targets, not a released graphics provider.
