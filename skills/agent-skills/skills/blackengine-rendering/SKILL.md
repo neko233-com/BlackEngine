@@ -48,6 +48,14 @@ metadata:
 - `maxScans` 为 0..262144 个逻辑槽扫描预算（不是帧时、堆或吞吐保证）；有效非空 pool 需要两次 capacity 扫描，空 pool 一次。预检触及字段的列表长度、存活数、空闲前缀及本步运动结果，临时位集至多 16 KiB。在上述所有权契约下，检测到的逻辑拒绝发生在写槽之前，返回 `Ok=false` 且计数归零；成功返回本步后存活数、退役数和逻辑扫描数，不替换 pool，不重置发射器。
 - [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53239034447) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlesCheckedStep.test.wang` 三个新案例均通过 Source 3/3、Native 3/3，Sim / ParticleEffect / 测试文件严格所有权检查 3/3。直接相对源码闭包，最大四槽样本；未执行 WBC、旧全量测试、渲染器/设备或其他平台验证，不作为整个引擎或性能验收。
 
+### 可选 CPU 粒子存活方形包围盒
+
+- `SimLiveSquareBounds2D(pool,originX,originY,maxScans)`（`src/particles/Sim.wang`）只读计算存活槽的轴对齐、不旋转纯色方形并集；传入两个零坐标得到 pool 局部空间，或传入与 stock 预裁剪方形表达式一致的显式平移。使用当前尺寸曲线，并包含透明粒子和零尺寸点；不根据 alpha 排除存活槽。
+- 仅在构造器拥有的原始、彼此独立 SoA 字段保持原身份、调用者整个扫描期间同步独占读取 pool 的契约下使用。不允许结构替换/别名或并发修改；本接口不验证 backing-list 身份。返回脱离 pool 的标量样本，状态变化后须重算，不是帧或缓存令牌。
+- `maxScans` 为 0..131072 个逻辑槽扫描预算，容量不得超过它；成功返回 `Ok`、`HasBounds`、`Count`、`ScannedSlots` 和 Min/Max 坐标。空 pool 是成功且无包围盒；预算、存活数、触及字段长度或数值域等检查拒绝时返回 `Ok=false` 且全部计数/坐标归零。不是帧时、吞吐或整个 pool 一致性保证。
+- 此几何仅涵盖 stock 未裁剪方形，不能直接用于证明像素/光栅边界或安全剔除。旋转、缩放、自定义精灵、世界/相机变换、Shader 扩张、裁剪及后续计算均不覆盖；没有接入渲染器或修改默认模拟/提交绘制路径。
+- [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53241632425) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlesLiveBounds.test.wang` 两个新案例（稀疏槽/平移与空池/拒绝）通过 Source 2/2、Native 2/2，Sim / 测试文件严格所有权检查 2/2。只验证这一直接相对源码闭包，未执行 WBC、旧测试、实际绘制/剪裁/剔除、设备或其他平台验证。
+
 ## 3. 常用验证入口
 
 ```powershell
