@@ -198,3 +198,104 @@ pub fn SimImpulseCircle2D(p:ParticlePool.Pool,centerX:float64,centerY:float64,ra
     for i in 0..n{const slot=i as int32;if(p.state.Get(slot)==1){ImpulseSlot(p,slot,centerX,centerY,radius,strength,true);}}
     return new CircleImpulseReceipt{Ok:true,Affected:affected,ScannedSlots:2*p.capacity};
 }
+
+// Opt-in checked simulation for a caller that must preflight logical inputs
+// before stepping a frame. The ordinary SimStep above is unchanged.
+pub class CheckedStepReceipt {Ok:bool;Active:int64;Retired:int64;ScannedSlots:int64;}
+fn RefusedCheckedStep()->CheckedStepReceipt{return new CheckedStepReceipt{Ok:false,Active:0,Retired:0,ScannedSlots:0};}
+fn CheckedStepConfig(cfg:SimConfig,dt:float64)->bool{
+    return ParticlePool.IsBounded(dt,0.0,3600.0)&&
+        ParticlePool.IsFiniteBounded(cfg.gravity_y)&&ParticlePool.IsBounded(cfg.drag,0.0,1000000000.0)&&
+        ParticlePool.IsFiniteBounded(cfg.attractor_x)&&ParticlePool.IsFiniteBounded(cfg.attractor_y)&&
+        ParticlePool.IsFiniteBounded(cfg.attractor_z)&&ParticlePool.IsFiniteBounded(cfg.attractor_strength)&&
+        ParticlePool.IsFiniteBounded(cfg.ground_y)&&ParticlePool.IsBounded(cfg.bounce,0.0,1.0);
+}
+fn CheckedStepShape(p:ParticlePool.Pool)->bool{
+    if(!p.Ready()||p.capacity<0||p.capacity>131072||p.active<0||p.active>p.capacity||
+       p.free_top!=p.capacity-p.active){return false;}
+    const n=p.capacity as int32;
+    return p.state.Len()==n&&p.free.Len()==n&&p.life.Len()==n&&p.life_max.Len()==n&&p.tnorm.Len()==n&&
+        p.px.Len()==n&&p.py.Len()==n&&p.pz.Len()==n&&p.vx.Len()==n&&p.vy.Len()==n&&p.vz.Len()==n;
+}
+// Same scalar computations for preview and replay; no per-slot object.
+// -1 invalid, 0 survivor, 1 retirement. The exclusive constructor-owned pool
+// must keep its original, distinct SoA and free/state list identities for
+// both scans. Validate all live source motion/lifetime fields even on death.
+fn CheckedStepSlot(p:ParticlePool.Pool,cfg:SimConfig,dt:float64,slot:int32,apply:bool)->int32{
+    const x=p.px.Get(slot);const y=p.py.Get(slot);const z=p.pz.Get(slot);
+    var vx=p.vx.Get(slot);var vy=p.vy.Get(slot);var vz=p.vz.Get(slot);
+    const oldLife=p.life.Get(slot);const lifeMax=p.life_max.Get(slot);
+    var t=p.tnorm.Get(slot);
+    if(!ParticlePool.IsFiniteBounded(x)||!ParticlePool.IsFiniteBounded(y)||!ParticlePool.IsFiniteBounded(z)||
+       !ParticlePool.IsFiniteBounded(vx)||!ParticlePool.IsFiniteBounded(vy)||!ParticlePool.IsFiniteBounded(vz)||
+       !ParticlePool.IsBounded(lifeMax,0.0,1000000000.0)||!ParticlePool.IsBounded(oldLife,0.0,lifeMax)||
+       oldLife<=0.0||!ParticlePool.IsBounded(t,0.0,1.0)){return -1;}
+    const life=oldLife-dt;
+    if(life<=0.0){
+        if(apply){p.SetLifetime(slot,life,t);ParticlePool.PoolKill(p,slot as int64);}
+        return 1;
+    }
+    t=Clampf(1.0-life/lifeMax,0.0,1.0);
+    vy+=cfg.gravity_y*dt;
+    if(cfg.attractor_strength!=0.0){
+        const dx=cfg.attractor_x-x;const dy=cfg.attractor_y-y;const dz=cfg.attractor_z-z;
+        const dist2=dx*dx+dy*dy+dz*dz+0.01;const dist=Math.Sqrt(dist2);
+        const f=cfg.attractor_strength/dist2;
+        vx+=(dx/dist)*f*dt;vy+=(dy/dist)*f*dt;vz+=(dz/dist)*f*dt;
+    }
+    const damp=Clampf(1.0-cfg.drag*dt,0.0,1.0);
+    vx*=damp;vy*=damp;vz*=damp;
+    const nx=x+vx*dt;var ny=y+vy*dt;const nz=z+vz*dt;
+    if(ny<=cfg.ground_y){ny=cfg.ground_y;vy=-vy*cfg.bounce;}
+    // Existing bounded render/interaction paths require these same scalar
+    // ranges. An otherwise valid config can exceed them in one ordinary step.
+    if(!ParticlePool.IsFiniteBounded(nx)||!ParticlePool.IsFiniteBounded(ny)||!ParticlePool.IsFiniteBounded(nz)||
+       !ParticlePool.IsFiniteBounded(vx)||!ParticlePool.IsFiniteBounded(vy)||!ParticlePool.IsFiniteBounded(vz)){return -1;}
+    if(apply){p.SetLifetime(slot,life,t);p.SetMotion(slot,nx,ny,nz,vx,vy,vz);}
+    return 0;
+}
+// Contract: pass a Pool created by PoolNew/PoolNewWithCurves (or the same
+// ParticleEffect-owned source) whose constructor-owned backing lists remain
+// distinct and retain their original field identities. Preexisting structural
+// replacement or aliasing, including between state and free, is unsupported;
+// this API does not establish list identity or detect arbitrary raw aliases.
+// The caller must exclusively own the pool and config throughout both scans.
+// A nonempty pool requires two logical capacity scans; an empty pool needs
+// one. The only sized temporary is the free-ledger bitset (at most 16 KiB).
+// Under the owner contract, detected logical refusal occurs before stock slot
+// writes and reports zero counters; this is not universal atomicity or an
+// allocation/runtime-exception rollback guarantee. The field extents and
+// touched scalar checks do not establish general renderer readiness.
+pub fn SimStepChecked(p:ParticlePool.Pool,cfg:SimConfig,dt:float64,maxScans:int64)->CheckedStepReceipt{
+    if(!CheckedStepShape(p)||!CheckedStepConfig(cfg,dt)||maxScans<0||maxScans>262144||
+       p.capacity>maxScans||(p.active>0&&p.capacity>maxScans-p.capacity)){return RefusedCheckedStep();}
+    const n=p.capacity as int32;
+    const seen=Bytes.New((n+7)/8);var live:int64=0;var retired:int64=0;
+    for i in 0..n{
+        const slot=i as int32;const state=p.state.Get(slot);
+        if(state==1){
+            live+=1;const result=CheckedStepSlot(p,cfg,dt,slot,false);
+            if(result<0){return RefusedCheckedStep();}if(result==1){retired+=1;}
+        }else if(state!=0){return RefusedCheckedStep();}
+        if((slot as int64)<p.free_top){
+            const value=p.free.Get(slot);
+            if(value<0||value>=p.capacity){return RefusedCheckedStep();}
+            const freeSlot=value as int32;
+            if(p.state.Get(freeSlot)!=0){return RefusedCheckedStep();}
+            const at=freeSlot/8;var mask:int32=1;var bit:int32=0;
+            while(bit<freeSlot%8){mask*=2;bit+=1;}
+            if((seen[at]/mask)%2!=0){return RefusedCheckedStep();}
+            seen[at]=seen[at]+mask;
+        }
+    }
+    if(live!=p.active){return RefusedCheckedStep();}
+    if(live==0){return new CheckedStepReceipt{Ok:true,Active:0,Retired:0,ScannedSlots:p.capacity};}
+    // All checked live inputs and the logical free ledger are admitted. Under
+    // the stated distinct-list owner contract replay preserves old stock slot
+    // order, retirement order and free-stack behavior.
+    for i in 0..n{
+        const slot=i as int32;
+        if(p.state.Get(slot)==1){CheckedStepSlot(p,cfg,dt,slot,true);}
+    }
+    return new CheckedStepReceipt{Ok:true,Active:p.active,Retired:retired,ScannedSlots:2*p.capacity};
+}

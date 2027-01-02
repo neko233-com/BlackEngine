@@ -1,0 +1,93 @@
+// Direct stock0 logical checked-step contract; no Canvas/GPU/root package.
+// Fixtures keep every constructor-owned SoA list distinct and in its original
+// field. Deliberate ledger/scalar/extent faults below mutate contents only;
+// list replacement, structural aliasing and concurrent mutation are outside
+// the API contract and are not simulated as accepted owner inputs.
+import "../src/particles/Pool.wang" as Slots;
+import "../src/particles/Sim.wang" as Simulation;
+import "../src/particles/ParticleEffect.wang" as EffectRuntime;
+@Version("1")
+
+fn Style()->Slots.SpawnStyle{return Slots.StyleNew(2.0,2.0,255.0,0.0,0.0,255.0,255.0,0.0,0.0,255.0);}
+fn Config()->Simulation.SimConfig{
+    const cfg=Simulation.SimConfigDefault();
+    cfg.gravity_y= -2.0;cfg.drag=0.0;cfg.ground_y=0.0;cfg.bounce=0.5;
+    return cfg;
+}
+fn Sample()->Slots.Pool{
+    const p=Slots.PoolNew(4);
+    AssertEq(Slots.PoolSpawn(p,0.0,2.0,0.0,0.0,0.0,0.0,0.5,0.5,Style()),3);
+    AssertEq(Slots.PoolSpawn(p,1.0,0.25,2.0,2.0,0.0,-2.0,2.0,2.0,Style()),2);
+    p.TrackSamples();return p;
+}
+fn Refused(r:Simulation.CheckedStepReceipt){
+    Assert(!r.Ok&&r.Active==0&&r.Retired==0&&r.ScannedSlots==0);
+}
+@Test fn CheckedParticleStepStockParityAndBudget(){
+    const p=Sample();const reference=Sample();const cfg=Config();
+    Refused(Simulation.SimStepChecked(p,cfg,0.5,7));
+    Assert(p.active==2&&p.free_top==2&&p.sampleRevision==0&&p.life.Get(2)==2.0&&p.life.Get(3)==0.5&&p.px.Get(2)==1.0);
+    const accepted=Simulation.SimStepChecked(p,cfg,0.5,8);
+    Assert(accepted.Ok&&accepted.Active==1&&accepted.Retired==1&&accepted.ScannedSlots==8);
+    AssertEq(Simulation.SimStep(reference,cfg,0.5),1);
+    Assert(p.active==1&&p.free_top==3&&p.free.Get(2)==3&&p.state.Get(2)==1&&p.state.Get(3)==0);
+    Assert(p.px.Get(2)==2.0&&p.py.Get(2)==0.0&&p.pz.Get(2)==1.0&&p.vx.Get(2)==2.0&&p.vy.Get(2)==0.5&&p.vz.Get(2)== -2.0);
+    Assert(p.life.Get(2)==1.5&&p.tnorm.Get(2)==0.25&&p.life.Get(3)==0.0&&p.sampleRevision== -1);
+    for i in 0..4{
+        Assert(p.state.Get(i)==reference.state.Get(i)&&p.free.Get(i)==reference.free.Get(i));
+        Assert(p.px.Get(i)==reference.px.Get(i)&&p.py.Get(i)==reference.py.Get(i)&&p.pz.Get(i)==reference.pz.Get(i));
+        Assert(p.vx.Get(i)==reference.vx.Get(i)&&p.vy.Get(i)==reference.vy.Get(i)&&p.vz.Get(i)==reference.vz.Get(i));
+        Assert(p.life.Get(i)==reference.life.Get(i)&&p.tnorm.Get(i)==reference.tnorm.Get(i));
+    }
+    const zero=Slots.PoolNew(0);zero.TrackSamples();
+    const zr=Simulation.SimStepChecked(zero,cfg,0.5,0);
+    Assert(zr.Ok&&zr.Active==0&&zr.Retired==0&&zr.ScannedSlots==0&&zero.sampleRevision==0);
+    const empty=Slots.PoolNew(2);empty.TrackSamples();
+    Refused(Simulation.SimStepChecked(empty,cfg,0.5,1));
+    const er=Simulation.SimStepChecked(empty,cfg,0.5,2);
+    Assert(er.Ok&&er.Active==0&&er.Retired==0&&er.ScannedSlots==2&&empty.sampleRevision==0&&empty.free.Get(1)==1);
+}
+fn OverflowSample()->Slots.Pool{
+    const p=Slots.PoolNew(4);
+    // Ascending slot two is valid and would move before offending slot three.
+    AssertEq(Slots.PoolSpawn(p,1000000000.0,2.0,0.0,1.0,0.0,0.0,2.0,2.0,Style()),3);
+    AssertEq(Slots.PoolSpawn(p,1.0,2.0,0.0,1.0,0.0,0.0,2.0,2.0,Style()),2);
+    p.TrackSamples();return p;
+}
+@Test fn CheckedParticleStepLateOverflowAndMalformedLedgerNoMutation(){
+    const p=OverflowSample();const cfg=Config();cfg.gravity_y=0.0;
+    // Ordinary step still has its historical contract; bounded output can fail
+    // even though individual input scalars and dt are in the stated domains.
+    const ordinary=OverflowSample();AssertEq(Simulation.SimStep(ordinary,cfg,1.0),2);
+    AssertEq(ordinary.px.Get(3),1000000001.0);
+    Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    Assert(p.active==2&&p.free_top==2&&p.life.Get(2)==2.0&&p.life.Get(3)==2.0&&p.px.Get(2)==1.0&&p.px.Get(3)==1000000000.0&&p.sampleRevision==0);
+    // Now both motions are valid. Keep original constructor-owned list
+    // identities. Duplicate/live free entries, bad state or touched extent
+    // in these same lists refuse before a stock slot write.
+    p.SetMotion(3,3.0,2.0,0.0,1.0,0.0,0.0);p.TrackSamples();
+    p.free.Set(1,0);Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    Assert(p.free.Get(1)==0&&p.active==2&&p.px.Get(2)==1.0&&p.sampleRevision==0);
+    p.free.Set(1,3);Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    p.free.Set(1,1);p.state.Set(1,2);Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    p.state.Set(1,0);p.tnorm.Set(3,2.0);Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    p.tnorm.Set(3,0.0);const missing=p.vx.Pop();Refused(Simulation.SimStepChecked(p,cfg,1.0,8));
+    p.vx.Push(missing);Refused(Simulation.SimStepChecked(p,cfg,-1.0,8));
+    Refused(Simulation.SimStepChecked(p,cfg,1.0,262145));
+    Assert(p.sampleRevision==0&&p.life.Get(2)==2.0&&p.life.Get(3)==2.0&&p.px.Get(2)==1.0&&p.px.Get(3)==3.0);
+    const accepted=Simulation.SimStepChecked(p,cfg,1.0,8);
+    Assert(accepted.Ok&&accepted.Active==2&&accepted.Retired==0&&p.px.Get(2)==2.0&&p.px.Get(3)==4.0);
+}
+@Test fn CheckedParticleEffectRetainsOwnerAndEmitterState(){
+    const settings=EffectRuntime.ParticleEffectSettingsDefault();
+    settings.Capacity=2;settings.TargetPixels=true;settings.Additive=true;
+    const e=EffectRuntime.ParticleEffectNew(settings);Assert(e.Ready());
+    const live=e.Source();AssertEq(e.EmitBurst(1).Spawned,1);
+    const rng=e.RandomState();const phase=e.RatePhase();const tick=e.LastBurstTick();
+    live.TrackSamples();Refused(e.StepChecked(0.25,3));
+    Assert(live.sampleRevision==0&&live.life.Get(1)==1.0&&e.Active()==1);
+    const accepted=e.StepChecked(0.25,4);
+    Assert(accepted.Ok&&accepted.Active==1&&accepted.Retired==0&&accepted.ScannedSlots==4&&live.life.Get(1)==0.75);
+    Assert(e.RandomState()==rng&&e.RatePhase()==phase&&e.LastBurstTick()==tick&&e.TargetPixels()&&e.Additive());
+    settings.Capacity=0;Refused(EffectRuntime.ParticleEffectNew(settings).StepChecked(0.25,0));
+}
