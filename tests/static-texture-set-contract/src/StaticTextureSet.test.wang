@@ -1,0 +1,99 @@
+import "../../../src/tools/StaticTextureSet.wang" as StaticSet;
+import "../../../src/tools/WidePng.wang" as WidePng;
+import "../../../src/core/Png.wang" as Png;
+import Binary;
+@Version("1")
+
+fn Sample(w: int64,h: int64,seed: int32) -> bytes {
+    const n=(w*h*4) as int32;
+    const out=Bytes.New(12+n);
+    Binary.write_be(out,0,4,0x42545831);
+    Binary.write_le(out,4,4,w); Binary.write_le(out,8,4,h);
+    for i in 0..n { out[12+i]=((i+seed)%256) as int32; }
+    return out;
+}
+
+fn ShortSnapshot(w: int64,h: int64) -> bytes {
+    const out=Bytes.New(16);
+    Binary.write_be(out,0,4,0x42545831);
+    Binary.write_le(out,4,4,w); Binary.write_le(out,8,4,h);
+    return out;
+}
+
+fn PngInput(w: int64,h: int64,seed: int64) -> bytes {
+    const rgba: List<int64> = List.New();
+    for i in 0..(w*h*4) { rgba.Push((i+seed)%256); }
+    const source=Png.EncodeRgba(w,h,rgba);
+    const data=Bytes.New(source.Len());
+    for i in 0..source.Len() { data[i as int32]=source.Get(i as int32) as int32; }
+    return data;
+}
+
+@Test("two different PNG dimensions decode into the matching static layers")
+fn PngLayers() {
+    const a=WidePng.Cook(PngInput(3,2,7)); const b=WidePng.Cook(PngInput(2,4,19));
+    Assert(a.ok && b.ok);
+    const set=StaticSet.Pack(a.data,b.data); Assert(set.ok);
+    const view=StaticSet.Inspect(set.data); Assert(view.ok);
+    AssertEq(view.width0,3); AssertEq(view.height0,2);
+    AssertEq(view.width1,2); AssertEq(view.height1,4);
+    for i in 0..24 { AssertEq(set.data[(view.offset0 as int32)+i],(i+7)%256); }
+    for i in 0..32 { AssertEq(set.data[(view.offset1 as int32)+i],(i+19)%256); }
+    const corrupt=PngInput(1,1,0); corrupt[0]=0;
+    Assert(!WidePng.Cook(corrupt).ok);
+}
+
+@Test("static two-layer set retains independent extents and exact RGBA order")
+fn IndependentLayers() {
+    const a=Sample(3,2,7); const b=Sample(2,4,19);
+    const packed=StaticSet.Pack(a,b); Assert(packed.ok);
+    const view=StaticSet.Inspect(packed.data); Assert(view.ok);
+    AssertEq(view.width0,3); AssertEq(view.height0,2);
+    AssertEq(view.width1,2); AssertEq(view.height1,4);
+    for i in 0..24 { AssertEq(packed.data[(view.offset0 as int32)+i],a[12+i]); }
+    for i in 0..32 { AssertEq(packed.data[(view.offset1 as int32)+i],b[12+i]); }
+    AssertEq(packed.data.Len(),32+24+32);
+}
+
+@Test("static set rejects invalid snapshots and dimensions before writing")
+fn InvalidInputs() {
+    const good=Sample(1,1,0); const invalid=Bytes.New(16);
+    Assert(!StaticSet.Pack(good,invalid).ok);
+    const wrong=Sample(1,1,0); Binary.write_le(wrong,4,4,4097);
+    Assert(!StaticSet.Pack(good,wrong).ok);
+    const zero=Sample(1,1,0); Binary.write_le(zero,8,4,0);
+    Assert(!StaticSet.Pack(zero,good).ok);
+    const overflow=Sample(1,1,0); Binary.write_le(overflow,4,4,0xffffffff);
+    Assert(!StaticSet.Pack(overflow,good).ok);
+    const truncated=Bytes.New(15); Binary.write_be(truncated,0,4,0x42545831);
+    Binary.write_le(truncated,4,4,1); Binary.write_le(truncated,8,4,1);
+    Assert(!StaticSet.Pack(good,truncated).ok);
+}
+
+@Test("layer and aggregate limits are checked before copy or allocation")
+fn DimensionBudgets() {
+    const max=ShortSnapshot(4096,2048);
+    const quarter=ShortSnapshot(4096,1024);
+    const over=ShortSnapshot(4096,1025);
+    const one=ShortSnapshot(1,1);
+    // Legal dimensions pass budget screening and fail only the short input.
+    AssertEq(StaticSet.Pack(max,quarter).error,"snapshot size");
+    AssertEq(StaticSet.Pack(max,over).error,"extent or total budget");
+    AssertEq(StaticSet.Pack(ShortSnapshot(4096,2049),one).error,"extent or total budget");
+    AssertEq(StaticSet.Pack(ShortSnapshot(4097,1),one).error,"extent or total budget");
+}
+
+@Test("static set rejects corrupt headers lengths and trailing data")
+fn CorruptWire() {
+    const a=Sample(3,2,7); const b=Sample(2,4,19);
+    const packed=StaticSet.Pack(a,b); Assert(packed.ok);
+    const data=packed.data;
+    data[0]=0; Assert(!StaticSet.Inspect(data).ok); data[0]=66;
+    Binary.write_le(data,4,4,3); Assert(!StaticSet.Inspect(data).ok); Binary.write_le(data,4,4,2);
+    Binary.write_le(data,16,4,0xffffffff); Assert(!StaticSet.Inspect(data).ok); Binary.write_le(data,16,4,24);
+    const second=20+24;
+    Binary.write_le(data,second+8,4,31); Assert(!StaticSet.Inspect(data).ok);
+    Binary.write_le(data,second+8,4,32); Assert(StaticSet.Inspect(data).ok);
+    const longer=Bytes.New(data.Len()+1);
+    Assert(Binary.copy(longer,0,data,0,data.Len())); Assert(!StaticSet.Inspect(longer).ok);
+}

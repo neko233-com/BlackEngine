@@ -14,7 +14,8 @@ param([string]$Entry, [string]$ModuleDirectory, [string]$Version, [string]$OutDi
     [string]$SignedCodeUrl, [string]$SignedCodePublicKey, [string]$SignedCodeChannel, [long]$SignedCodeMinimumEpoch,
     [string]$PresentationUrl, [string]$PresentationPublicKey, [string]$PresentationChannel,
     [switch]$AdaptiveDisplay,
-    [switch]$Msaa4)
+    [switch]$Msaa4,
+    [switch]$StaticTwoTextures)
 
 $ErrorActionPreference = 'Stop'
 $GraphicsBackend=(& "$PSScriptRoot/graphics.ps1" -Backend $GraphicsBackend).Id
@@ -29,6 +30,10 @@ if (!$IsWindows -or [Runtime.InteropServices.RuntimeInformation]::ProcessArchite
 if ($Game -and (!$BaseScene -or !$Entry)) { throw 'Project gameplay requires a cooked BaseScene and staged Wang Entry' }
 if ($AdaptiveDisplay -and (!$Game -or $EditorPlay)) { throw 'AdaptiveDisplay requires a project game outside Editor Play' }
 if ($Msaa4 -and (!$Game -or $Sprites -or $EditorPlay)) { throw 'Msaa4 requires a 3D project game outside Editor Play' }
+if ($StaticTwoTextures -and (!$Game -or !$Project -or !$PreviewOnly -or !$BaseTexture -or $Sprites -or $EditorPlay -or
+    $VerifyInstall -or $FrameCount -or $MatrixCount -or $MainScene)) {
+    throw 'StaticTwoTextures is an experimental plain 3D preview only, with a two-layer BTS1 base texture'
+}
 if ($Hud -and !$Game) { throw 'Hud requires project gameplay' }
 if (!$Game -and $PSBoundParameters.ContainsKey('GamepadMap')) { throw 'GamepadMap requires a Wang game' }
 if (!$Game -and $PSBoundParameters.ContainsKey('KeyboardMap')) { throw 'KeyboardMap requires a Wang game' }
@@ -36,6 +41,7 @@ if ($Sprites -and (!$Game -or !$BaseTexture)) { throw 'Sprites requires a Wang g
 $hot=$PSBoundParameters.ContainsKey('HotSchema')
 $protected=$PSBoundParameters.ContainsKey('SignedCodeUrl') -or $PSBoundParameters.ContainsKey('SignedCodePublicKey') -or
     $PSBoundParameters.ContainsKey('SignedCodeChannel') -or $PSBoundParameters.ContainsKey('SignedCodeMinimumEpoch')
+if ($StaticTwoTextures -and $protected) { throw 'StaticTwoTextures does not support signed-code channels' }
 $signedCode=$null
 if ($protected) {
     if (!$Game -or !$Project -or $PreviewOnly -or $hot -or !$SignedCodeUrl -or !$SignedCodePublicKey -or
@@ -77,6 +83,7 @@ if ($FrameCount -and (!$PreviewOnly -or !$Game -or $VerifyInstall -or $hot)) {
 if ($hot) { throw 'Windows Wang Embed Player cannot yet reload project source or serve Editor Play sessions' }
 $presentationRequested=$PSBoundParameters.ContainsKey('PresentationUrl') -or
     $PSBoundParameters.ContainsKey('PresentationPublicKey') -or $PSBoundParameters.ContainsKey('PresentationChannel')
+if ($StaticTwoTextures -and $presentationRequested) { throw 'StaticTwoTextures does not support presentation channels' }
 $presentation=$null
 if($presentationRequested){
     if(!$Game -or !$Project -or !$Identity -or $PreviewOnly){
@@ -125,6 +132,7 @@ if ($Game) {
 }
 $postEnabled=$null -ne $postVolume -and $postVolume.enabled
 if ($Msaa4 -and ($postEnabled -or $presentationRequested)) { throw 'Msaa4 does not yet support post processing or presentation' }
+if ($StaticTwoTextures -and $postEnabled) { throw 'StaticTwoTextures does not support post processing' }
 if ($Game -or $Project -or $PSBoundParameters.ContainsKey('Identity')) {
     if (!$Game -or !$Project -or !$Identity -or $Version) { throw 'Project games require an identity, not a separate MSI version' }
     $layout=Get-PlayerLayout $Identity
@@ -183,6 +191,7 @@ try {
     $resources = @("/DBE_WIDTH=$Width","/DBE_HEIGHT=$Height")
     if ($AdaptiveDisplay) { $resources += '/DBE_ADAPTIVE_DISPLAY=1' }
     if ($Msaa4) { $resources += '/DBE_MSAA4=1' }
+    if ($StaticTwoTextures) { $resources += '/DBE_STATIC_TWO_TEXTURES=1' }
     Copy-Item -LiteralPath "$IconDir/app.ico" -Destination "$temp/app.ico"
     Copy-Item -LiteralPath "$PSScriptRoot/BlackEngine.manifest" -Destination "$temp/BlackEngine.manifest"
     $rcLines = @('1 24 "BlackEngine.manifest"','101 ICON "app.ico"')
@@ -198,10 +207,16 @@ try {
         # RCDATA keeps the exact BE3 bytes inside the PE. No separate file
         # to locate, install or accidentally leave behind on a downgrade.
         $inputTexture = Get-Item -LiteralPath $BaseTexture
-        if ($inputTexture.Length -gt 16777228) { throw 'Oversize base texture' }
+        $maxTexture=if($StaticTwoTextures){50331680}else{16777228}
+        if ($inputTexture.Length -gt $maxTexture) { throw 'Oversize base texture' }
         Copy-Item -LiteralPath $inputTexture.FullName -Destination "$temp/base.betex"
         $textureBytes=[IO.File]::ReadAllBytes("$temp/base.betex")
-        & "$root/tools/update-player.ps1" -Texture -EmbeddedPlatform windows -Sprites:$Sprites -ValidatePayload $textureBytes
+        if ($StaticTwoTextures) {
+            . "$PSScriptRoot/static-two-texture.ps1"
+            $textureDepth=Get-BeStaticTwoTextureDepth $textureBytes
+        } else {
+            & "$root/tools/update-player.ps1" -Texture -EmbeddedPlatform windows -Sprites:$Sprites -ValidatePayload $textureBytes
+        }
         $rcLines += '301 RCDATA "base.betex"'
         $resources += '/DBE_HAS_BASE_TEXTURE'
     }
@@ -225,9 +240,15 @@ try {
             $bytes = [byte[]]::new($stream.Length)
             $stream.ReadExactly($bytes,0,$bytes.Length)
         } finally { $stream.Dispose() }
-        $pair = if ($BaseTexture) { @{PairedTexture=[IO.File]::ReadAllBytes("$temp/base.betex")} }
-                else { @{Independent=$true} }
-        & "$root/tools/update-player.ps1" -Scene -EmbeddedPlatform windows -ValidatePayload $bytes @pair
+        if ($StaticTwoTextures) {
+            $required=0
+            & "$root/tools/update-player.ps1" -Scene -EmbeddedPlatform windows -ValidatePayload $bytes -LayerCount ([ref]$required)
+            if ($required -gt $textureDepth) { throw 'Insufficient static texture layers for scene' }
+        } else {
+            $pair = if ($BaseTexture) { @{PairedTexture=[IO.File]::ReadAllBytes("$temp/base.betex")} }
+                    else { @{Independent=$true} }
+            & "$root/tools/update-player.ps1" -Scene -EmbeddedPlatform windows -ValidatePayload $bytes @pair
+        }
         $BaseScene = "$temp/base.bemesh"
         [IO.File]::WriteAllBytes($BaseScene,$bytes)
         $digest = [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData($bytes))
@@ -270,7 +291,7 @@ try {
         Set-Content -LiteralPath "$temp/post.hlsl" -Encoding ascii -Value $shader
         $rcLines += '309 RCDATA "post-vs.cso"', '310 RCDATA "post-ps.cso"'
     }
-    & "$PSScriptRoot/emit-hlsl.ps1" -Post:$renderPost -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites
+    & "$PSScriptRoot/emit-hlsl.ps1" -Post:$renderPost -Directory $temp -Fxc (Join-Path (Split-Path $rc) 'fxc.exe') -Sprites:$Sprites -StaticTwoTextures:$StaticTwoTextures
     $rcLines += '305 RCDATA "vertex.cso"', '306 RCDATA "pixel.cso"'
     Add-Content -LiteralPath $hostUnit -Encoding utf8NoBOM -Value ('#define BE_BASE_SCENE_SHA256 "'+$digest+'"')
     if ($Game) {
