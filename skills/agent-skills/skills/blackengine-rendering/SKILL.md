@@ -41,6 +41,13 @@ metadata:
 4. **后处理**：明确是 CPU 软件后处理还是 GPU post volume；参数越界要拒绝，scratch 缓冲复用。
 5. **验证**：离屏/帧回读与像素对比，记录后端、硬件、分辨率与哈希；不同后端的数字不能互相替代。
 
+### 可选 CPU 粒子步进预检
+
+- 普通 `SimStep` / `ParticleEffect.Step(dt)` 语义不变。需在交互或提交绘制前确保本步存活粒子的运动结果仍处于已有数值域时，显式调用 `SimStepChecked(pool,cfg,dt,maxScans)`（`src/particles/Sim.wang`）或 `ParticleEffect.StepChecked(dt,maxScans)`。
+- 仅使用构造器拥有的原始、彼此独立的 SoA 列表（包括 state/free），同步独占 pool 与 config；不替换字段、不制造结构别名、不在调用期间并发修改。此接口不提供任意原始列表身份/别名验证，不保证分配失败、异常或任意未约束输入的回滚。
+- `maxScans` 为 0..262144 个逻辑槽扫描预算（不是帧时、堆或吞吐保证）；有效非空 pool 需要两次 capacity 扫描，空 pool 一次。预检触及字段的列表长度、存活数、空闲前缀及本步运动结果，临时位集至多 16 KiB。在上述所有权契约下，检测到的逻辑拒绝发生在写槽之前，返回 `Ok=false` 且计数归零；成功返回本步后存活数、退役数和逻辑扫描数，不替换 pool，不重置发射器。
+- [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53239034447) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlesCheckedStep.test.wang` 三个新案例均通过 Source 3/3、Native 3/3，Sim / ParticleEffect / 测试文件严格所有权检查 3/3。直接相对源码闭包，最大四槽样本；未执行 WBC、旧全量测试、渲染器/设备或其他平台验证，不作为整个引擎或性能验收。
+
 ## 3. 常用验证入口
 
 ```powershell
