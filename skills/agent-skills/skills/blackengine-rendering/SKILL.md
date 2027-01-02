@@ -56,6 +56,14 @@ metadata:
 - 此几何仅涵盖 stock 未裁剪方形，不能直接用于证明像素/光栅边界或安全剔除。旋转、缩放、自定义精灵、世界/相机变换、Shader 扩张、裁剪及后续计算均不覆盖；没有接入渲染器或修改默认模拟/提交绘制路径。
 - [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53241632425) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlesLiveBounds.test.wang` 两个新案例（稀疏槽/平移与空池/拒绝）通过 Source 2/2、Native 2/2，Sim / 测试文件严格所有权检查 2/2。只验证这一直接相对源码闭包，未执行 WBC、旧测试、实际绘制/剪裁/剔除、设备或其他平台验证。
 
+### 可选已发布粒子记录分页
+
+- `PixelInstanceBuilder.SnapshotRecordPage(expectedGeneration,offset,maxRecords)`（`src/particles/PixelInstances.wang`）仅适用于普通 builder；预期代际必须匹配同一个 builder 当前已发布的正数代际。调用者须在整个同步读取期间独占该 builder；代际不是跨实例身份或延迟操作授权。
+- Begin 后尚未 Finish 时仍只读取上一代已发布的 Active，不读 Stage；Abort 保持上一代。新代际发布后旧代际请求拒绝，已返回的页保持独立。scratch-only builder 可重复使用代际，因此明确拒绝分页；原有 scratch 和 Snapshot 路径不变。
+- `offset` 为 0..TotalRecords 的记录序号，`maxRecords` 为 1..1024；成功返回 Generation、TotalRecords、Offset、Count、NextOffset 和 Records。末尾/空发布是成功零记录，非法请求返回 Ok=false、零计数及空字节。保留原 BPI1 画家顺序，每项 32 字节、页至多 32 KiB；只复制选定已发布记录，不扫描或复制完整包。
+- Records 是独立、可修改的原始记录字节，不含 BPI1 头，不是完整实例包或可直接提交的 GPU 数据。可供显式检查裁剪后矩形、slot/sourceId 与 additive 等；不自动接入 Canvas/渲染器，不证明光栅、遮挡、GPU、设备或吞吐/总内存指标。
+- [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53244403868) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlePixelRecordPage.test.wang` 两个新案例（裁剪/顺序/代际与空发布/scratch 拒绝）通过 Source 2/2、Native 2/2，PixelInstances / 测试文件严格所有权检查 2/2。仅此直接相对源码闭包；未执行 WBC、旧测试、实际渲染、GPU/设备或其他平台。
+
 ## 3. 常用验证入口
 
 ```powershell
