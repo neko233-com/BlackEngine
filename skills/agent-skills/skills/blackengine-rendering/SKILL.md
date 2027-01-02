@@ -64,6 +64,13 @@ metadata:
 - Records 是独立、可修改的原始记录字节，不含 BPI1 头，不是完整实例包或可直接提交的 GPU 数据。可供显式检查裁剪后矩形、slot/sourceId 与 additive 等；不自动接入 Canvas/渲染器，不证明光栅、遮挡、GPU、设备或吞吐/总内存指标。
 - [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53244403868) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/ParticlePixelRecordPage.test.wang` 两个新案例（裁剪/顺序/代际与空发布/scratch 拒绝）通过 Source 2/2、Native 2/2，PixelInstances / 测试文件严格所有权检查 2/2。仅此直接相对源码闭包；未执行 WBC、旧测试、实际渲染、GPU/设备或其他平台。
 
+### 可选实体控件阻挡粒子交互
+
+- `CanvasImpulseParticleAtUnlessSolidControlBlocks`（`src/ui/CanvasSystem.wang`）为纯色、无纹理/字形的已发布 PixelQuads 提供显式点击点阻挡策略；原 `CanvasImpulseParticleAt` 仍是直接指定效果的接口，保持原有行为。
+- 使用相同 clean 已发布帧、相同 builder/Canvas 与目标像素；调用者须同步独占原构造器拥有的 Canvas、batch、布局与原始独立 pool SoA 字段，不允许未追踪的结构/布局修改或并发 pool 变化。不主动 Layout、不改视觉状态；模态、滚动面板、focus/press/capture 等原有拒绝条件保留。
+- 沿已发布稳定画家顺序，只有目标效果之后、可见且裁剪后非空的纯色不透明 panel/button 半开矩形包含点击点时阻挡；前面的控件、group、隐藏/空节点及后续粒子不独立阻挡。拒绝返回 Ok=false、零计数，不改速度/采样代际；通过时复用原显式冲量的目标、裁剪与运动预算检查。只检查点，不覆盖整个半径、纹理/字形/粒子 alpha、真实像素/光栅遮挡、GPU 或物理输入路由。
+- [定向验收](https://github.com/neko233-com/BlackEngine/actions/runs/53245886388) 使用官方 Wang 1.1.0、Linux x64、`CWANG=0`；`tests/CanvasSolidParticleImpulse.test.wang` 两个新案例通过 Source 2/2、Native 2/2，CanvasSystem / fixture 严格所有权检查 2/2。覆盖前景阻挡、原接口对照、后方/隐藏/裁剪边界、dirty 帧与纹理 profile 拒绝；仅合成 CPU 包数据/模拟，不代表实际渲染、GPU/设备、性能、WBC、旧全量测试或其他平台验收。
+
 ## 3. 常用验证入口
 
 ```powershell
