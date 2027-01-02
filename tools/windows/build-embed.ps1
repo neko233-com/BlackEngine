@@ -107,12 +107,16 @@ try {
         if ($ready) { return $ready }
     }
 
+    . "$PSScriptRoot/isolated-rust.ps1"
+    $rust=Get-BeWindowsIsolatedRust $env:BE_WINDOWS_ISOLATED_RUST_ROOT $env:BE_WINDOWS_RUST_TOOLCHAIN `
+        $env:BE_WINDOWS_RUST_CARGO_SHA256 $env:BE_WINDOWS_RUST_RUSTC_SHA256
     . "$PSScriptRoot/msvc.ps1"
-    $cargo=(Get-Command cargo -CommandType Application -ErrorAction Stop).Source
-    $rustc=(Get-Command rustc -CommandType Application -ErrorAction Stop).Source
-    $sysroot=(& $rustc --print sysroot | Out-String).Trim()
-    if ($LASTEXITCODE -or ![IO.Directory]::Exists((Join-Path $sysroot "lib/rustlib/$triple/lib"))) {
-        throw "Install the Rust target $triple before building Windows Wang Embed"
+    $cargo=$rust.Cargo
+    $rustc=$rust.Rustc
+    $sysroot=(Invoke-BeWindowsIsolatedRust $rust $rustc @('--print','sysroot') $wangRoot "$vc/bin/Hostx64/x64" -TimeoutSeconds 30 | Out-String).Trim()
+    if ([IO.Path]::GetFullPath($sysroot).TrimEnd('\','/') -ine $rust.Toolchain.TrimEnd('\','/') -or
+        ![IO.Directory]::Exists((Join-Path $sysroot "lib/rustlib/$triple/lib"))) {
+        throw "Selected isolated rustc sysroot or Rust target $triple does not match the prepared toolchain"
     }
 
     $work=[IO.Directory]::CreateTempSubdirectory('be-window-embed-').FullName
@@ -137,7 +141,7 @@ try {
         $flags=@('-C','target-feature=+crt-static')
         if ($Pack) {
             # Avoid host-specific paths from compiler diagnostics in the SDK.
-            foreach ($base in @($source,$target,$sysroot,$env:CARGO_HOME,$env:RUSTUP_HOME,$HOME,$work)) {
+            foreach ($base in @($source,$target,$sysroot,$rust.CargoHome,$rust.RustupHome,$HOME,$work)) {
                 if ($base) {$flags+="--remap-path-prefix=$base=/wang"}
             }
         }
@@ -147,22 +151,10 @@ try {
             CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER="$vc/bin/Hostx64/x64/link.exe"
             LIB=("$vc/lib/x64","$lib/ucrt/x64","$lib/um/x64" -join ';')
             INCLUDE=("$vc/include","$include/ucrt","$include/shared","$include/um","$include/winrt" -join ';')
-            PATH=("$vc/bin/Hostx64/x64"+ [IO.Path]::PathSeparator +$env:PATH)
         }
-        $original=@{}
-        foreach ($key in $variables.Keys) {
-            $original[$key]=[Environment]::GetEnvironmentVariable($key,'Process')
-            [Environment]::SetEnvironmentVariable($key,$variables[$key],'Process')
-        }
-        Push-Location -LiteralPath $source
-        try {
-            $cargoArgs=@('rustc','--color','never','--locked','-p','wang-embed','--lib','--release','--target',$triple)
-            if ($PublisherArchives) { $cargoArgs+=@('--features','publisher-archives') }
-            $log=@(Invoke-BeProcess $cargo ($cargoArgs+@('--','--print=native-static-libs')) 1200 -SlotWaitSeconds 30)
-        } finally {
-            Pop-Location
-            foreach ($key in $variables.Keys) { [Environment]::SetEnvironmentVariable($key,$original[$key],'Process') }
-        }
+        $cargoArgs=@('rustc','--color','never','--locked','--offline','-p','wang-embed','--lib','--release','--target',$triple)
+        if ($PublisherArchives) { $cargoArgs+=@('--features','publisher-archives') }
+        $log=@(Invoke-BeWindowsIsolatedRust $rust $cargo ($cargoArgs+@('--','--print=native-static-libs')) $source "$vc/bin/Hostx64/x64" -Extra $variables)
         $note=$log | Select-String -Pattern '^note: native-static-libs: (.+)$' | Select-Object -Last 1
         if (!$note -or ![IO.File]::Exists($library)) { throw 'Rust did not publish the Wang Embed library and native link requirements' }
         $dependencies=@(ConvertTo-BeWindowsLinkLibraries $note.Matches[0].Groups[1].Value | Select-Object -Unique)

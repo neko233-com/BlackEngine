@@ -1,0 +1,135 @@
+// Windows-only behavior test. The child is pwsh; Rust binaries are synthetic
+// and Invoke-BeProcess is mocked, so no real cargo or rustup is run.
+import OperatingSystem;
+@Version("1")
+
+@Test("Isolated Rust guard rejects proxies and restores process environment")
+fn SyntheticRustIsolation() {
+    if (OperatingSystem.platform() != "windows") { return; }
+    const script = r#"
+$ErrorActionPreference='Stop'
+$engine=(Get-Location).Path
+. "$engine/tools/windows/isolated-rust.ps1"
+$engine=Get-BePlainRustDirectory $engine
+$container=Join-Path $engine 'build'
+if (![IO.Path]::Exists($container)) { [IO.Directory]::CreateDirectory($container)|Out-Null }
+$container=Get-BePlainRustDirectory $container
+$root=Join-Path $container ('rust-isolation-fixture-'+[guid]::NewGuid().ToString('N'))
+if ([IO.Path]::Exists($root)) {throw 'Fixture exists'}
+[IO.Directory]::CreateDirectory($root)|Out-Null
+function Make-Toolchain([string]$Base,[bool]$Same) {
+    $tool='1.97.0-x86_64-pc-windows-msvc'
+    $bin=Join-Path $Base "rustup/toolchains/$tool/bin"
+    [IO.Directory]::CreateDirectory($bin)|Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $Base "rustup/toolchains/$tool/lib/rustlib/x86_64-pc-windows-msvc/lib"))|Out-Null
+    [IO.Directory]::CreateDirectory((Join-Path $Base 'cargo'))|Out-Null
+    $rustc=[byte[]]::new(256); $rustc[0]=0x4d; $rustc[1]=0x5a; $rustc[0x3c]=0x80
+    $rustc[0x80]=0x50; $rustc[0x81]=0x45; $rustc[0x84]=0x64; $rustc[0x85]=0x86
+    $cargo=[byte[]]$rustc.Clone(); if (!$Same) {$cargo[0xff]=1}
+    [IO.File]::WriteAllBytes((Join-Path $bin 'rustc.exe'),$rustc)
+    [IO.File]::WriteAllBytes((Join-Path $bin 'cargo.exe'),$cargo)
+    $lib=Join-Path $Base "rustup/toolchains/$tool/lib/rustlib"
+    [IO.File]::WriteAllLines("$lib/components",@('cargo-x86_64-pc-windows-msvc','rustc-x86_64-pc-windows-msvc','rust-std-x86_64-pc-windows-msvc'))
+    [IO.File]::WriteAllText("$lib/manifest-cargo-x86_64-pc-windows-msvc",'file:bin/cargo.exe')
+    [IO.File]::WriteAllText("$lib/manifest-rustc-x86_64-pc-windows-msvc",'file:bin/rustc.exe')
+    [IO.File]::WriteAllText("$lib/x86_64-pc-windows-msvc/lib/libstd-fake.rlib",'synthetic')
+    return $tool
+}
+function Select-Rust([string]$Base,[string]$Tool) {
+    $bin=Join-Path $Base "rustup/toolchains/$Tool/bin"
+    $cargo=(Get-FileHash -LiteralPath "$bin/cargo.exe").Hash.ToLowerInvariant()
+    $rustc=(Get-FileHash -LiteralPath "$bin/rustc.exe").Hash.ToLowerInvariant()
+    Get-BeWindowsIsolatedRust $Base $Tool $cargo $rustc
+}
+function Refuse([scriptblock]$Action,[string]$Name) {
+    try {$null=& $Action} catch {"PASS reject $Name"; return}
+    throw "Accepted $Name"
+}
+$old=@{}; foreach($name in 'PATH','RUSTUP_HOME','CARGO_HOME','RUSTUP_TOOLCHAIN','RUSTC','RUSTC_WRAPPER','RUSTC_WORKSPACE_WRAPPER','CARGO_BUILD_RUSTC','CARGO_BUILD_RUSTC_WRAPPER','CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER','CARGO_NET_OFFLINE','CARGO_TARGET_DIR','RUSTFLAGS','CARGO_BUILD_RUSTFLAGS','CARGO_ENCODED_RUSTFLAGS','RUSTC_BOOTSTRAP'){$old[$name]=[Environment]::GetEnvironmentVariable($name,'Process')}
+$global=@((Join-Path $HOME '.rustup/settings.toml'), (Join-Path $HOME '.rustup/toolchains/stable-x86_64-pc-windows-gnu/lib/rustlib/components'))
+$before=@{}; foreach($file in $global){if([IO.File]::Exists($file)){$before[$file]=(Get-FileHash -LiteralPath $file).Hash}}
+try {
+    $good=Join-Path $root 'isolated'; $tool=Make-Toolchain $good $false
+    $shim=Join-Path $root 'global-shim'; [IO.Directory]::CreateDirectory($shim)|Out-Null
+    [IO.File]::WriteAllText("$shim/cargo.exe",'fake-rustup-proxy')
+    [IO.File]::WriteAllText("$shim/rustc.exe",'fake-rustup-proxy')
+    $env:PATH=$shim+[IO.Path]::PathSeparator+$old.PATH
+    $env:RUSTUP_HOME=Join-Path $root 'global-rustup'
+    $env:CARGO_HOME=Join-Path $root 'global-cargo'
+    $oldCargo=@(Get-Command cargo -CommandType Application)[0].Source
+    if($oldCargo -ine (Join-Path $shim 'cargo.exe')){throw 'PATH proxy selection not reproduced'}
+    $new=Select-Rust $good $tool
+    if($new.Cargo -ine (Join-Path $good "rustup/toolchains/$tool/bin/cargo.exe") -or
+       $new.Rustc -ine (Join-Path $good "rustup/toolchains/$tool/bin/rustc.exe") -or
+       $new.RustupHome -ine (Join-Path $good 'rustup') -or $new.CargoHome -ine (Join-Path $good 'cargo')) {throw 'Wrong direct toolchain selection'}
+    'PASS simulated old PATH proxy vs explicit isolated toolchain (no executable run)'
+    $env:RUSTC_WRAPPER='untrusted-user-wrapper'; $env:CARGO_NET_OFFLINE='false'; $env:RUSTFLAGS='unexpected-global-flags'; $env:CARGO_ENCODED_RUSTFLAGS='unexpected-encoded-flags'
+    $script:inject=$false; $script:mockCalls=0
+    function Invoke-BeProcess([string]$FilePath,[string[]]$ArgumentList,[int]$TimeoutSeconds,[int]$SlotWaitSeconds) {
+        $script:mockCalls++
+        if ($FilePath -ine $new.Cargo -and $FilePath -ine $new.Rustc) {throw 'Unexpected executable'}
+        if ($env:RUSTUP_HOME -ine $new.RustupHome -or $env:CARGO_HOME -ine $new.CargoHome -or
+            $env:RUSTUP_TOOLCHAIN -ine $new.Toolchain -or $env:RUSTC -ine $new.Rustc -or
+            $env:CARGO_NET_OFFLINE -cne 'true' -or $env:RUSTC_WRAPPER -or $env:RUSTFLAGS -or
+            !$env:PATH.StartsWith($new.Bin+[IO.Path]::PathSeparator,[StringComparison]::OrdinalIgnoreCase) -or $PWD.Path -ine $root) {throw 'Wrong child isolation environment'}
+        if ($FilePath -ieq $new.Rustc -and $env:CARGO_ENCODED_RUSTFLAGS) {throw 'Unexpected inherited encoded rust flags'}
+        if ($FilePath -ieq $new.Cargo -and $env:CARGO_ENCODED_RUSTFLAGS -cne 'approved-flags') {throw 'Missing explicit encoded rust flags'}
+        if ($script:inject) {throw 'simulated child failure'}
+        return 'mock-output'
+    }
+    $probe=@(Invoke-BeWindowsIsolatedRust $new $new.Rustc @('--print','sysroot') $root $shim -TimeoutSeconds 30)
+    if($probe.Count -ne 1 -or $probe[0] -cne 'mock-output'){throw 'rustc mock failed'}
+    $probe=@(Invoke-BeWindowsIsolatedRust $new $new.Cargo @('rustc','--locked','--offline') $root $shim -Extra @{CARGO_TARGET_DIR=$root;CARGO_ENCODED_RUSTFLAGS='approved-flags'})
+    if($probe.Count -ne 1 -or $probe[0] -cne 'mock-output'){throw 'cargo mock failed'}
+    Refuse {Invoke-BeWindowsIsolatedRust $new $new.Cargo @('rustc','--locked') $root $shim} 'Cargo without offline'
+    $script:inject=$true
+    Refuse {Invoke-BeWindowsIsolatedRust $new $new.Cargo @('rustc','--locked','--offline') $root $shim -Extra @{CARGO_ENCODED_RUSTFLAGS='approved-flags'}} 'mock child error'
+    if($script:mockCalls -ne 3 -or $env:RUSTC_WRAPPER -cne 'untrusted-user-wrapper' -or $env:CARGO_NET_OFFLINE -cne 'false' -or $env:RUSTFLAGS -cne 'unexpected-global-flags' -or $env:CARGO_ENCODED_RUSTFLAGS -cne 'unexpected-encoded-flags' -or
+       $env:RUSTUP_HOME -ine (Join-Path $root 'global-rustup') -or $PWD.Path -ine $engine) {throw 'Environment or location not restored'}
+    'PASS isolated child environment and failure cleanup via mock only'
+    $cargoHash=(Get-FileHash -LiteralPath $new.Cargo).Hash.ToLowerInvariant(); $rustcHash=(Get-FileHash -LiteralPath $new.Rustc).Hash.ToLowerInvariant()
+    Refuse {Get-BeWindowsIsolatedRust '' $tool $cargoHash $rustcHash} 'missing root'
+    Refuse {Get-BeWindowsIsolatedRust $good '' $cargoHash $rustcHash} 'missing toolchain'
+    Refuse {Get-BeWindowsIsolatedRust 'relative' $tool $cargoHash $rustcHash} 'relative root'
+    Refuse {Get-BeWindowsIsolatedRust $good '../escape' $cargoHash $rustcHash} 'toolchain traversal'
+    Refuse {Get-BeWindowsIsolatedRust $HOME $tool $cargoHash $rustcHash} 'user home overlap'
+    Refuse {Get-BeWindowsIsolatedRust $good $tool ('a'*64) $rustcHash} 'incorrect pinned digest'
+    Refuse {Get-BeWindowsIsolatedRust $good $tool '' $rustcHash} 'missing pinned digest'
+    $savedCargo=$env:CARGO_HOME; $proxyHome=Join-Path $root 'known-proxy-home'
+    [IO.Directory]::CreateDirectory("$proxyHome/bin")|Out-Null
+    [IO.File]::Copy($new.Cargo,"$proxyHome/bin/rustup.exe",$false)
+    $env:CARGO_HOME=$proxyHome
+    try {Refuse {Select-Rust $good $tool} 'binary equals known rustup proxy'} finally {$env:CARGO_HOME=$savedCargo}
+    $previous=$env:RUSTUP_HOME; $env:RUSTUP_HOME=$good
+    try {Refuse {Get-BeWindowsIsolatedRust $good $tool $cargoHash $rustcHash} 'configured global overlap'} finally {$env:RUSTUP_HOME=$previous}
+    $same=Join-Path $root 'proxy'; $sameTool=Make-Toolchain $same $true
+    Refuse {Select-Rust $same $sameTool} 'identical proxy binaries'
+    $badManifest=Join-Path $root 'bad-manifest'; $badTool=Make-Toolchain $badManifest $false
+    [IO.File]::WriteAllText("$badManifest/rustup/toolchains/$badTool/lib/rustlib/manifest-cargo-x86_64-pc-windows-msvc",'not cargo')
+    Refuse {Select-Rust $badManifest $badTool} 'incomplete component manifest'
+    $badPe=Join-Path $root 'bad-pe'; $badTool=Make-Toolchain $badPe $false
+    $badPath=Join-Path $badPe "rustup/toolchains/$badTool/bin/cargo.exe"; $badBytes=[IO.File]::ReadAllBytes($badPath); $badBytes[0x85]=0x14; [IO.File]::WriteAllBytes($badPath,$badBytes)
+    Refuse {Select-Rust $badPe $badTool} 'non-x64 PE'
+    $missing=Join-Path $root 'missing-target'; [IO.Directory]::CreateDirectory("$missing/rustup/toolchains/$tool/bin")|Out-Null
+    [IO.Directory]::CreateDirectory("$missing/cargo")|Out-Null
+    Refuse {Get-BeWindowsIsolatedRust $missing $tool $cargoHash $rustcHash} 'missing target'
+    $link=Join-Path $root 'linked'; New-Item -ItemType Junction -Path $link -Target $good |Out-Null
+    Refuse {Get-BeWindowsIsolatedRust $link $tool $cargoHash $rustcHash} 'linked root'
+    $goodChain=Join-Path $good "rustup/toolchains/$tool"
+    New-Item -ItemType Junction -Path (Join-Path $good 'rustup/toolchains/link') -Target $goodChain |Out-Null
+    Refuse {Get-BeWindowsIsolatedRust $good 'link' $cargoHash $rustcHash} 'linked toolchain'
+    foreach($file in $before.Keys){if((Get-FileHash -LiteralPath $file).Hash -cne $before[$file]){throw 'Global Rust input changed'}}
+    'PASS protected global configuration inputs unchanged'
+} finally {foreach($name in $old.Keys){[Environment]::SetEnvironmentVariable($name,$old[$name],'Process')}}
+
+"#;
+    const result = OperatingSystem.exec("pwsh", ["-NoProfile", "-NonInteractive", "-Command", script], "");
+    if (Json.AsI64(Json.Get(result, "code")) != 0) {
+        Io.Println(Json.AsString(Json.Get(result, "stderr")));
+    }
+    AssertEq(Json.AsI64(Json.Get(result, "code")), 0);
+    const out = Json.AsString(Json.Get(result, "stdout"));
+    Assert(out.Contains("PASS simulated old PATH proxy vs explicit isolated toolchain"));
+    Assert(out.Contains("PASS isolated child environment and failure cleanup via mock only"));
+    Assert(out.Contains("PASS protected global configuration inputs unchanged"));
+}
