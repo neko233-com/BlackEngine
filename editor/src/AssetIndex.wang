@@ -1,4 +1,4 @@
-import "ImportQueue.wang" as work;
+import "ImportQueue.wang" as Work;
 // Persistent incremental asset index. Entries are kept sorted by path so
 // paging is stable across scans, unchanged files are skipped, and every
 // mutation bumps a revision used to invalidate downstream caches.
@@ -25,16 +25,28 @@ pub class Index {
     updated_at:int64;
     pub fn Upsert(path:string,hash:string,size:int64,stamp:int64,kind:string)->string{
         if(path==""){return "rejected";}
-        const e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
         const at=IndexOf(self,path);
         if(at>=0){
+            const e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
             const old=self.entries.Get(at);
             if(Same(old,e)){return "unchanged";}
             self.entries.Set(at,e);
             self.revision+=1;
             return "updated";
         }
+        self.InsertSorted(path,hash,size,stamp,kind);
+        self.revision+=1;
+        return "added";
+    }
+    // Keep the same normalized sorted invariant when restoring persisted
+    // records. Insertion is receiver-owned and does not alter revision.
+    fn InsertSorted(path:string,hash:string,size:int64,stamp:int64,kind:string){
+        // Own the Entry in this receiver method; never store a borrowed class.
+        const e=new Entry{path:path,hash:hash,size:size,stamp:stamp,kind:kind};
         const key=LowerPath(path);
+        if(self.entries.Len()==0 || LowerPath(self.entries.Get(self.entries.Len()-1).path)<key){
+            self.entries.Push(e);return;
+        }
         var lo:int32=0;
         var hi:int32=self.entries.Len();
         while(lo<hi){
@@ -42,8 +54,6 @@ pub class Index {
             if(LowerPath(self.entries.Get(mid).path)<key){lo=mid+1;}else{hi=mid;}
         }
         self.entries.Insert(lo,e);
-        self.revision+=1;
-        return "added";
     }
     pub fn Apply(scan:List<Entry>,now:int64)->Delta{
         const seen:Map<string,bool> = Map.New();
@@ -212,15 +222,10 @@ pub fn Decode(text:string)->Index{
     var i:int64=0;
     while(i<n){
         const row=Json.Get(arr,"["+ToString(i)+"]");
-        const e=new Entry{
-            path:Json.AsString(Json.Get(row,"path")),
-            hash:Json.AsString(Json.Get(row,"hash")),
-            size:Json.AsI64(Json.Get(row,"size")),
-            stamp:Json.AsI64(Json.Get(row,"stamp")),
-            kind:Json.AsString(Json.Get(row,"kind"))
-        };
-        if(e.path!="" && !Has(ix,e.path)){
-            ix.entries.Push(e);
+        const path=Json.AsString(Json.Get(row,"path"));
+        if(path!="" && !Has(ix,path)){
+            ix.InsertSorted(path,Json.AsString(Json.Get(row,"hash")),Json.AsI64(Json.Get(row,"size")),
+                Json.AsI64(Json.Get(row,"stamp")),Json.AsString(Json.Get(row,"kind")));
         }
         i+=1;
     }
@@ -229,12 +234,21 @@ pub fn Decode(text:string)->Index{
 
 // Applies a fresh scan and feeds changed entries to the import queue.
 // Unchanged completed jobs are skipped by the queue via matching content hash.
-pub fn EnqueueChanged(q: work.Queue, ix: Index, scan: List<Entry>, now:int64, max_attempts:int64) -> Delta{
+pub fn EnqueueChanged(q: Work.Queue, ix: Index, scan: List<Entry>, now:int64, max_attempts:int64) -> Delta{
     const delta=Apply(ix,scan,now);
+    // Apply admits only the first nonempty normalized path in scan order.
+    // Feed that same record to the queue, not a later duplicate hash.
+    const seen:Map<string,bool> = Map.New();
     var i:int32=0;
     while(i<scan.Len()){
         const e=scan.Get(i);
-        if(e.path!=""){work.Enqueue(q,e.path,e.hash,max_attempts);}
+        if(e.path!=""){
+            const key=LowerPath(e.path);
+            if(!seen.Has(key)){
+                seen.Set(key,true);
+                Work.Enqueue(q,e.path,e.hash,max_attempts);
+            }
+        }
         i+=1;
     }
     return delta;
